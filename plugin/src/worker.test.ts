@@ -4,16 +4,20 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, assert, describe, mockHost, mount, mountWorker, test, type MockHost, type TestWorker } from "orca/testing";
+import { afterEach, assert, describe, hostError, mockHost, mount, mountWorker, test, type MockHost, type TestWorker } from "orca/testing";
 import { orcaArgs, runnerArgs } from "./adapter/allowlist.ts";
 import { childEnv } from "./adapter/child-env.ts";
 import { locateCli } from "./adapter/cli-locator.ts";
+import { createRunnerClient } from "./adapter/runner-client.ts";
+import { createActions, type Actions } from "./actions.ts";
+import { createMonitor, type Monitor } from "./monitor.ts";
 import type { InstanceState } from "./contract.ts";
 import type { ActionReply, ActiveWorkspace, RunnerSnapshot } from "./protocol.ts";
 import { fitSnapshot } from "./budget.ts";
 import * as panel from "./panel.tsx";
 import { workspaceKeyOf } from "./workspace-key.ts";
 import * as main from "./worker.ts";
+import type { OrcaWorkerApi } from "orca/worker";
 
 const WORKTREE = "C:\\work\\fake\\erp-gg";
 
@@ -41,9 +45,18 @@ describe("allowlist", () => {
     });
   });
 
+  test("DB 사전 진단은 doctor --json 하나로만 바꾼다", () => {
+    assert.deepEqual(runnerArgs({ kind: "doctor", workspacePath: WORKTREE }), {
+      ok: true,
+      args: ["doctor", "--workspace", WORKTREE, "--json"],
+    });
+  });
+
   test("목록 밖의 명령·인자 형태는 실행하지 않는다", () => {
     const rejected: unknown[] = [
-      { kind: "doctor", workspacePath: WORKTREE },
+      { kind: "doctor" },
+      { kind: "doctor", workspacePath: "erp-gg" },
+      { kind: "doctor", workspacePath: WORKTREE, json: true },
       { kind: "status" },
       { kind: "toString" },
       { kind: "start", workspacePath: WORKTREE },
@@ -166,6 +179,57 @@ describe("cli-locator", () => {
   });
 });
 
+describe("runner-client doctor", () => {
+  function client() {
+    const clock = new FakeClock();
+    const children: { args: string[]; options: Record<string, unknown>; child: FakeChild }[] = [];
+    const runner = createRunnerClient({
+      locate: () => ({ ok: true, node: "C:\\fake\\node.exe", cli: "C:\\fake\\orca-tomcat-runner.mjs" }),
+      spawn: (_file, args, options) => {
+        const child = new FakeChild();
+        children.push({ args: [...args], options: { ...options }, child });
+        return child as never;
+      },
+      env: {},
+      home: "C:\\fake\\home",
+      otrRoot: "C:\\fake\\otr",
+      clock,
+    });
+    return { clock, children, runner };
+  }
+
+  test("doctor는 stdout만 잇고 셸 없이 띄워 결과 문서를 돌려준다", async () => {
+    const { clock, children, runner } = client();
+    const launched = runner.launch({ kind: "doctor", workspacePath: WORKTREE });
+    assert.ok(launched.ok);
+    const [{ args, options, child }] = children as [(typeof children)[number]];
+    assert.deepEqual(args.slice(1), ["doctor", "--workspace", WORKTREE, "--json"]);
+    assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
+    assert.equal(options.shell, false);
+    assert.equal(options.windowsHide, true);
+    assert.deepEqual(clock.delays(), [10_000]);
+    child.stdout.emit("data", Buffer.from(JSON.stringify({})));
+    child.emit("close", 0);
+    assert.deepEqual(await launched.exit, { code: 0, stdout: "{}", spawnError: null, timedOut: false });
+    assert.deepEqual(clock.delays(), []);
+    assert.equal(child.killed, false);
+  });
+
+  test("doctor가 10초 안에 끝나지 않으면 그 자식만 끝내고 타임아웃으로 답한다", async () => {
+    const { clock, children, runner } = client();
+    const slow = runner.launch({ kind: "doctor", workspacePath: WORKTREE });
+    const start = runner.launch({ kind: "start", workspacePath: WORKTREE, debug: false });
+    assert.ok(slow.ok && start.ok);
+    clock.advance(9_999);
+    assert.equal(children[0]!.child.killed, false);
+    clock.advance(1);
+    assert.deepEqual(await slow.exit, { code: null, stdout: null, spawnError: null, timedOut: true });
+    assert.deepEqual(children.map(({ child }) => child.killed), [true, false]);
+    children[0]!.child.emit("close", null);
+    assert.deepEqual(clock.delays(), []);
+  });
+});
+
 const DEAD_PID = 99_999_996;
 const ID = "0123456789ab";
 const UUID = "00000000-0000-4000-8000-000000000001";
@@ -241,22 +305,28 @@ class Harness {
   readonly root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-plugin-")));
   otrHome = path.join(this.root, "otr");
   readonly clock = new FakeClock();
-  readonly spawned: SpawnCall[] = [];
+  readonly commandRuns: SpawnCall[] = [];
+  readonly doctorRuns: SpawnCall[] = [];
   readonly orcaCalls: { file: string; args: readonly string[]; env: Record<string, string> }[] = [];
   orcaAnswer: (args: readonly string[]) => { ok: boolean; stdout: string } = () => ({ ok: false, stdout: "" });
   rows: Row[] = [];
   truncated = false;
   focused: string | null = null;
   settings: Record<string, string | number> = {};
+  storage: Record<string, string> = {};
+  storageSets: string[] = [];
+  failingSets = 0;
   host!: MockHost;
   worker!: TestWorker;
   realSpawn = false;
   failingPosts = 0;
   contextFails = false;
+  listFails = false;
   env: Record<string, string> | null = null;
   private servers: http.Server[] = [];
   private probeGate: Gate | null = null;
   private contextGate: Gate | null = null;
+  private listGate: Gate | null = null;
 
   holdOneProbeAfter(passing: number): Gate {
     this.probeGate = new Gate(passing);
@@ -266,6 +336,11 @@ class Harness {
   holdNextContext(): Gate {
     this.contextGate = new Gate(0);
     return this.contextGate;
+  }
+
+  holdNextList(): Gate {
+    this.listGate = new Gate(0);
+    return this.listGate;
   }
 
   constructor() {
@@ -390,9 +465,10 @@ class Harness {
       home: path.join(this.root, "home"),
       execPath: path.join(this.root, "Orca", "Orca.exe"),
       spawn: (file, args, options) => {
-        if (this.realSpawn) return spawn(file, args, options);
+        const doctor = args[1] === "doctor";
+        if (this.realSpawn && !doctor) return spawn(file, args, options);
         const child = new FakeChild();
-        this.spawned.push({ file, args: [...args], options: { ...options }, child });
+        (doctor ? this.doctorRuns : this.commandRuns).push({ file, args: [...args], options: { ...options }, child });
         return child as never;
       },
       runOrca: async (file, args, env) => {
@@ -402,13 +478,26 @@ class Harness {
     });
     this.host = mockHost({
       settings: this.settings,
+      storage: this.storage,
       results: {
         "workspace.readContext": async () => {
           if (this.contextFails) throw new Error("readContext failed");
           await this.contextGate?.pass();
           return this.context();
         },
-        "workspace.list": () => this.list(),
+        "storage.get": ({ key }: { key: string }) => ({ value: this.storage[key] ?? null }),
+        "storage.set": ({ key, value }: { key: string; value: string }) => {
+          this.storageSets.push(value);
+          if (this.failingSets-- > 0) throw hostError("unavailable", "storage refused");
+          this.storage[key] = value;
+          return { ok: true };
+        },
+        "workspace.list": async () => {
+          if (this.listFails) throw new Error("list failed");
+          const rows = this.list();
+          await this.listGate?.pass();
+          return rows;
+        },
       },
     });
     const failable: typeof main = {
@@ -541,6 +630,775 @@ describe("활성 워크트리", () => {
   });
 });
 
+describe("로컬 ERP 작업트리 선택", () => {
+  function botChat(h: Harness) {
+    const bots = path.join(h.root, "Bots");
+    fs.mkdirSync(bots);
+    const main = h.erpWorktree("erp-main");
+    const feat = h.erpWorktree(path.join("Bots", "erp-feat"));
+    const ids = {
+      bots: h.addWorkspace(bots, { kind: "folder", hostId: null, name: "Bots", branch: null }),
+      main: h.addWorkspace(main, { name: "erp-gg", branch: "main" }),
+      feat: h.addWorkspace(feat, { name: "erp-gg", branch: "feat/sr-333" }),
+    };
+    h.addWorkspace(main, { id: "ssh", hostId: "ssh:fake", name: "erp-gg", branch: "remote" });
+    h.addWorkspace(`${main.toUpperCase()}\\`, { id: "again", name: "erp-gg", branch: "main" });
+    h.addWorkspace(h.erpWorktree("fac", "erp-ggfac"), { id: "fac" });
+    h.focused = ids.bots;
+    return { main, feat, ids };
+  }
+
+  const remembered = (h: Harness) => h.storage.selectedWorkspaceKey;
+
+  test("봇 채팅에 있어도 로컬 erp-gg 작업트리만 모아 실행 중인 것을 먼저 고른다", async () => {
+    const h = harness();
+    const { main, feat } = botChat(h);
+    const state = await h.running(feat);
+    await h.start();
+    const snapshot = await h.snapshot();
+    assert.equal(snapshot.active.kind, "non-erp");
+    assert.deepEqual(
+      snapshot.workspaces.map(({ workspaceKey, label, running, httpPort }) => ({ workspaceKey, label, running, httpPort })),
+      [
+        {
+          workspaceKey: workspaceKeyOf(feat),
+          label: `erp-gg · feat/sr-333 [실행 중 :${state.ports.http}]`,
+          running: true,
+          httpPort: state.ports.http,
+        },
+        { workspaceKey: workspaceKeyOf(main), label: "erp-gg · main", running: false, httpPort: null },
+      ],
+    );
+    assert.equal(snapshot.workspacesTotal, 2);
+    assert.equal(snapshot.workspacesTruncated, false);
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(snapshot.selected?.branch, "feat/sr-333");
+    assert.equal(snapshot.selected?.instance?.status, "running");
+    assert.equal(snapshot.instances[0]?.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(remembered(h), undefined);
+    assert.deepEqual(h.worker.refusals, []);
+  });
+
+  test("실행 중끼리는 활성 워크트리, 기억한 작업트리, 이름·브랜치 순으로 늘어선다", async () => {
+    const h = harness();
+    const dirs = ["erp-a", "erp-b", "erp-c", "erp-d"].map((name) => h.erpWorktree(name));
+    const ids = dirs.map((dir, at) => h.addWorkspace(dir, { name: "erp-gg", branch: `feat/${"abcd"[at]}` }));
+    for (const [at, dir] of dirs.entries()) {
+      await h.running(dir, { id: `${at}`.repeat(12), instanceUuid: `00000000-0000-4000-8000-00000000000${at}` });
+    }
+    h.focused = ids[3]!;
+    await h.start();
+    const chosen = await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(dirs[2]!) });
+    assert.ok(!("ok" in chosen));
+    assert.equal(chosen.active.workspaceKey, workspaceKeyOf(dirs[3]!));
+    assert.deepEqual(chosen.workspaces.map(({ branch }) => branch), ["feat/d", "feat/c", "feat/a", "feat/b"]);
+  });
+
+  test("이름이 길어도 main과 기능 브랜치가 선택기 라벨에서 갈린다", async () => {
+    const h = harness();
+    const long = "긴".repeat(255);
+    const main = h.erpWorktree("erp-main");
+    const feat = h.erpWorktree("erp-feat");
+    h.addWorkspace(main, { name: long, branch: "main" });
+    h.addWorkspace(feat, { name: long, branch: "feat/demo" });
+    await h.running(feat);
+    await h.start();
+    const labels = (await h.snapshot()).workspaces.map(({ label }) => label);
+    assert.equal(labels.length, 2);
+    assert.match(labels[0]!, / · feat\/demo \[실행 중 :\d+\]$/);
+    assert.match(labels[1]!, / · main$/);
+    for (const label of labels) assert.ok(Buffer.byteLength(label, "utf8") <= 256, label);
+  });
+
+  test("인스턴스가 있는 작업트리를 골라도 selected에 작업트리 경로 원문과 폴더 이름이 없다", async () => {
+    const h = harness();
+    const { main, feat } = botChat(h);
+    await h.running(feat);
+    await h.start();
+    const { workspaces, selected, instances } = await h.snapshot();
+    assert.equal(selected?.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(selected?.instance?.status, "running");
+    const sent = JSON.stringify({ workspaces, selected }).toLowerCase();
+    for (const dir of [main, feat]) {
+      assert.equal(sent.includes(JSON.stringify(dir.toLowerCase()).slice(1, -1)), false, dir);
+      assert.equal(sent.includes(path.basename(dir).toLowerCase()), false, dir);
+    }
+    assert.equal(instances[0]?.displayPath.toLowerCase(), feat.toLowerCase());
+  });
+
+  test("선택기 옵션과 selected에는 작업트리 경로 원문을 싣지 않는다", async () => {
+    const h = harness();
+    const { main, feat } = botChat(h);
+    await h.start();
+    const { workspaces, selected } = await h.snapshot();
+    assert.equal(selected?.instance, null);
+    const sent = JSON.stringify({ workspaces, selected }).toLowerCase();
+    for (const dir of [main, feat]) {
+      assert.equal(sent.includes(JSON.stringify(dir.toLowerCase()).slice(1, -1)), false, dir);
+      assert.equal(sent.includes(path.basename(dir).toLowerCase()), false, dir);
+    }
+  });
+
+  test("기억한 작업트리를 복원하고, 목록에서 사라지면 실행 중인 것과 첫 작업트리로 넘어간다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    h.storage.selectedWorkspaceKey = workspaceKeyOf(main);
+    await h.running(feat);
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(main));
+    h.rows = h.rows.filter(({ id }) => id !== ids.main && id !== "again");
+    assert.equal((await h.worker.request("runner.refresh")).selected?.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(remembered(h), workspaceKeyOf(main));
+    await h.closeServers();
+    h.writeState(h.state(feat, { status: "stopped" }));
+    h.rows.push({ id: "z", kind: "worktree", name: "erp-gg", path: h.erpWorktree("erp-z"), branch: "zeta", hostId: "local" });
+    h.rows = h.rows.filter(({ id }) => id !== ids.feat);
+    const fallback = await h.worker.request("runner.refresh");
+    assert.equal(fallback.selected?.branch, "zeta");
+  });
+
+  test("기억한 작업트리가 잠시 없어 다른 것을 골랐어도 다시 열리면 기억한 것으로 돌아간다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    h.storage.selectedWorkspaceKey = workspaceKeyOf(main);
+    const away = h.rows.filter(({ id }) => id === ids.main || id === "again");
+    h.rows = h.rows.filter((row) => !away.includes(row));
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(feat));
+    h.rows.push(...away);
+    const back = await h.worker.request("runner.refresh");
+    assert.equal(back.active.kind, "non-erp");
+    assert.equal(back.selected?.workspaceKey, workspaceKeyOf(main));
+    assert.equal(remembered(h), workspaceKeyOf(main));
+  });
+
+  test("기억이 없어 중지된 작업트리를 임시로 골랐다면 실행 중인 작업트리가 생길 때 그쪽으로 옮긴다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    const featRow = h.rows.find(({ id }) => id === ids.feat)!;
+    h.rows = h.rows.filter((row) => row !== featRow);
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(main));
+    h.rows.push(featRow);
+    h.writeState(h.state(feat, { status: "starting", phase: "building", pid: process.pid }));
+    const moved = await h.worker.request("runner.refresh");
+    assert.deepEqual(moved.workspaces.map(({ workspaceKey, running }) => [workspaceKey, running]), [
+      [workspaceKeyOf(feat), true],
+      [workspaceKeyOf(main), false],
+    ]);
+    assert.equal(moved.selected?.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(remembered(h), undefined);
+  });
+
+  test("기억이 없으면 실행 중인 작업트리가 여럿일 때 목록 순서상 첫 실행 중 작업트리를 고른다", async () => {
+    const h = harness();
+    const bots = path.join(h.root, "Bots");
+    fs.mkdirSync(bots);
+    h.focused = h.addWorkspace(bots, { kind: "folder", hostId: null, name: "Bots", branch: null });
+    const a = h.erpWorktree("erp-a");
+    const b = h.erpWorktree("erp-b");
+    h.addWorkspace(b, { name: "erp-gg", branch: "feat/b" });
+    h.writeState(h.state(a, { id: "aaaaaaaaaaaa", status: "starting", phase: "building", pid: process.pid }));
+    h.writeState(h.state(b, { id: "bbbbbbbbbbbb", status: "starting", phase: "building", pid: process.pid, instanceUuid: OTHER_UUID }));
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(b));
+    h.addWorkspace(a, { name: "erp-gg", branch: "feat/a" });
+    const both = await h.worker.request("runner.refresh");
+    assert.deepEqual(both.workspaces.map(({ workspaceKey }) => workspaceKey), [workspaceKeyOf(a), workspaceKeyOf(b)]);
+    assert.equal(both.selected?.workspaceKey, workspaceKeyOf(a));
+    await settle(h);
+    assert.deepEqual(h.storageSets, []);
+  });
+
+  test("로컬 ERP 탭으로 옮기면 그 작업트리를 고르고 기억하며, 비-ERP로 옮겨도 선택은 남는다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    await h.running(feat);
+    await h.start();
+    await h.focus(ids.main);
+    let snapshot = await h.snapshot();
+    assert.equal(snapshot.active.kind, "erp");
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(main));
+    assert.equal(remembered(h), workspaceKeyOf(main));
+    assert.equal((h.worker.posts.at(-1)?.payload as RunnerSnapshot).selected?.workspaceKey, workspaceKeyOf(main));
+    await h.focus(ids.bots);
+    snapshot = await h.snapshot();
+    assert.equal(snapshot.active.kind, "non-erp");
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(main));
+    await h.focus("ssh");
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(main));
+    assert.equal(snapshot.workspaces[0]?.workspaceKey, workspaceKeyOf(feat));
+  });
+
+  test("처음 활성 워크트리가 로컬 ERP면 그것을 고르고 기억한다", async () => {
+    const h = harness();
+    const { main, ids } = botChat(h);
+    h.storage.selectedWorkspaceKey = "f".repeat(64);
+    h.focused = ids.main;
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(main));
+    await settle(h);
+    assert.equal(remembered(h), workspaceKeyOf(main));
+    assert.match(String(remembered(h)), /^[0-9a-f]{64}$/);
+  });
+
+  test("목록 응답을 기다리는 동안 ERP 탭으로 옮긴 이벤트는 늦게 온 앞 조회에 묻히지 않는다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(feat));
+    const gate = h.holdNextList();
+    const refreshed = h.worker.request("runner.refresh");
+    await gate.held.promise;
+    const moved = h.focus(ids.main);
+    gate.release();
+    await refreshed;
+    await moved;
+    const snapshot = await h.snapshot();
+    assert.equal(snapshot.active.kind, "erp");
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(main));
+    assert.equal(remembered(h), workspaceKeyOf(main));
+  });
+
+  test("포커스를 읽지 못해도 로컬 ERP 목록은 모아 고르고, 목록을 읽지 못하면 그 사실을 알린다", async () => {
+    const h = harness();
+    const { feat } = botChat(h);
+    h.contextFails = true;
+    await h.start();
+    let snapshot = await h.snapshot();
+    assert.equal(snapshot.active.kind, "none");
+    assert.equal(snapshot.workspacesTotal, 2);
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(snapshot.workspacesError, null);
+    h.contextFails = false;
+    h.listFails = true;
+    snapshot = await h.worker.request("runner.refresh");
+    assert.match(snapshot.workspacesError ?? "", /작업공간 목록을 읽지 못했습니다/);
+    assert.equal(snapshot.selected, null);
+    h.listFails = false;
+    snapshot = await h.worker.request("runner.refresh");
+    assert.equal(snapshot.workspacesError, null);
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(feat));
+  });
+
+  test("ERP 탭으로 옮길 때 목록 조회가 실패해도 복구 뒤 그 탭을 고르고 앞 카드 명령은 거절한다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    h.storage.selectedWorkspaceKey = workspaceKeyOf(main);
+    await h.start();
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(main));
+    h.listFails = true;
+    await h.focus(ids.feat);
+    assert.match((await h.snapshot()).workspacesError ?? "", /목록을 읽지 못했습니다/);
+    h.listFails = false;
+    const recovered = await h.worker.request("runner.refresh");
+    assert.equal(recovered.active.workspaceKey, workspaceKeyOf(feat));
+    assert.equal(recovered.selected?.workspaceKey, workspaceKeyOf(feat));
+    await settle(h);
+    assert.equal(remembered(h), workspaceKeyOf(feat));
+    const stale = await h.worker.request("runner.start", startOf(main));
+    assert.equal(!stale.ok && stale.code, "STALE_TARGET");
+    assert.equal(h.commandRuns.length, 0);
+  });
+
+  test("runner.selectWorkspace는 지금 목록에 있는 키만 골라 기억하고 새 상태를 민다", async () => {
+    const h = harness();
+    const { main, feat } = botChat(h);
+    await h.running(feat);
+    await h.start();
+    const request = h.worker.request as (name: string, input: unknown) => Promise<ActionReply | RunnerSnapshot>;
+    for (const input of [null, "x", { workspaceKey: 1 }, { workspaceKey: "not-a-key" }]) {
+      const reply = await request("runner.selectWorkspace", input);
+      assert.equal("ok" in reply && !reply.ok && reply.code, "INVALID_INPUT", JSON.stringify(input));
+    }
+    for (const workspaceKey of ["f".repeat(64), workspaceKeyOf(path.join(h.root, "fac"))]) {
+      const reply = await request("runner.selectWorkspace", { workspaceKey });
+      assert.equal("ok" in reply && !reply.ok && reply.code, "WORKSPACE_NOT_FOUND");
+    }
+    assert.equal(remembered(h), undefined);
+    const chosen = await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(main) });
+    assert.ok(!("ok" in chosen));
+    assert.equal(chosen.selected?.workspaceKey, workspaceKeyOf(main));
+    assert.equal(chosen.selected?.instance, null);
+    assert.equal(remembered(h), workspaceKeyOf(main));
+    assert.equal((h.worker.posts.at(-1)?.payload as RunnerSnapshot).selected?.workspaceKey, workspaceKeyOf(main));
+    assert.equal((await h.worker.request("runner.refresh")).selected?.workspaceKey, workspaceKeyOf(main));
+  });
+
+  test("봇 채팅에서 고른 작업트리를 카드로 기동·동기화·재시작·중지한다", async () => {
+    const h = harness();
+    const { main, feat } = botChat(h);
+    const state = await h.running(feat);
+    await h.start();
+    assert.equal((await h.worker.request("runner.start", startOf(main))).ok, false);
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(main) });
+    assert.equal((await h.worker.request("runner.start", startOf(main, true))).ok, true);
+    h.commandRuns[0]!.child.emit("close", 0);
+    await settle(h);
+    const card = targetOf(state);
+    const outcome = (reply: ActionReply) => (reply.ok ? "ok" : reply.code);
+    assert.equal(outcome(await h.worker.request("runner.sync", card)), "STALE_TARGET");
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(feat) });
+    assert.equal(outcome(await h.worker.request("runner.sync", card)), "ok");
+    h.commandRuns[1]!.child.emit("close", 0);
+    await settle(h);
+    assert.equal(outcome(await h.worker.request("runner.restart", card)), "ok");
+    h.commandRuns[2]!.child.emit("close", 0);
+    await settle(h);
+    assert.equal(outcome(await h.worker.request("runner.stop", { ...card, from: "card" })), "ok");
+    assert.deepEqual(h.commandRuns.map(({ args }) => args.slice(1)), [
+      ["start", "--workspace", main, "--debug"],
+      ["sync", "--workspace", feat, "--json"],
+      ["restart", "--workspace", feat],
+      ["stop", "--id", ID, "--json"],
+    ]);
+    assert.equal((await h.snapshot()).active.kind, "non-erp");
+  });
+
+  for (const kind of ["stop", "restart", "sync"] as const) {
+    test(`확인을 기다리는 동안 선택을 바꾸면 카드의 ${kind}는 STALE_TARGET이다`, async () => {
+      const h = harness();
+      const { main, feat } = botChat(h);
+      const state = await h.running(feat);
+      await h.start();
+      await h.snapshot();
+      const gate = h.holdOneProbeAfter(1);
+      const reply =
+        kind === "stop"
+          ? h.worker.request("runner.stop", { ...targetOf(state), from: "card" })
+          : h.worker.request(kind === "restart" ? "runner.restart" : "runner.sync", targetOf(state));
+      await gate.held.promise;
+      await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(main) });
+      gate.release();
+      const settled = await reply;
+      assert.equal(!settled.ok && settled.code, "STALE_TARGET");
+      assert.equal(h.commandRuns.length, 0);
+    });
+  }
+
+  test("갔다가 같은 작업트리로 다시 골라도 그 사이에 누른 카드 명령은 실행하지 않는다", async () => {
+    const h = harness();
+    const { main, feat } = botChat(h);
+    const state = await h.running(feat);
+    await h.start();
+    await h.snapshot();
+    const gate = h.holdOneProbeAfter(1);
+    const reply = h.worker.request("runner.sync", targetOf(state));
+    await gate.held.promise;
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(main) });
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(feat) });
+    gate.release();
+    const settled = await reply;
+    assert.equal(!settled.ok && settled.code, "STALE_TARGET");
+    assert.equal(h.commandRuns.length, 0);
+  });
+
+  test("팔레트 명령은 봇 채팅에서 패널 선택을 안내하고, ERP 탭에서는 패널 선택이 아닌 활성 워크트리에 실행한다", async () => {
+    const h = harness();
+    const { main, feat, ids } = botChat(h);
+    await h.running(feat);
+    await h.start();
+    for (const command of ["startCurrent", "startDebugCurrent", "stopCurrent", "restartCurrent"]) {
+      assert.match(String(await h.worker.command(command)), /Tomcat 패널에서 작업트리를 선택해 실행하세요/);
+    }
+    assert.equal(h.commandRuns.length, 0);
+    await h.focus(ids.main);
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(feat) });
+    assert.equal(await h.worker.command("stopCurrent"), "이 워크트리에서 기동한 Tomcat이 없습니다.");
+    assert.match(String(await h.worker.command("startCurrent")), /요청을 보냈습니다/);
+    assert.deepEqual(h.commandRuns.map(({ args }) => args.slice(1)), [["start", "--workspace", main]]);
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(feat));
+  });
+
+  test("기억에 한 번 실패한 작업트리를 다시 고르면 다시 저장한다", async () => {
+    const h = harness();
+    const { main } = botChat(h);
+    await h.start();
+    h.failingSets = 1;
+    const select = () => h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(main) });
+    const first = await select();
+    assert.ok(!("ok" in first));
+    await settle(h);
+    assert.equal(remembered(h), undefined);
+    assert.ok(h.worker.logs.some((line) => /기억하지 못했습니다/.test(line)));
+    await select();
+    await settle(h);
+    assert.equal(remembered(h), workspaceKeyOf(main));
+    assert.deepEqual(h.storageSets, [workspaceKeyOf(main), workspaceKeyOf(main)]);
+    await select();
+    await settle(h);
+    assert.equal(h.storageSets.length, 2);
+  });
+
+  test("로컬 ERP 작업트리가 없으면 선택이 없고, 잘린 목록에서도 잡힌 작업트리는 고를 수 있다", async () => {
+    const h = harness();
+    const plain = path.join(h.root, "plain");
+    fs.mkdirSync(plain);
+    h.focused = h.addWorkspace(plain);
+    h.addWorkspace(h.erpWorktree("erp-gg"), { id: "remote", hostId: "runtime:fake" });
+    await h.start();
+    let snapshot = await h.snapshot();
+    assert.deepEqual([snapshot.selected, snapshot.workspaces, snapshot.workspacesTotal], [null, [], 0]);
+    const dir = h.erpWorktree("erp-local");
+    h.addWorkspace(dir);
+    h.truncated = true;
+    snapshot = await h.worker.request("runner.refresh");
+    assert.equal(snapshot.workspacesTruncated, true);
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(dir));
+  });
+});
+
+describe("DB 사전 진단", () => {
+  const doctors = (h: Harness) => h.doctorRuns;
+  const preflight = async (h: Harness) => (await h.snapshot()).selected?.dbPreflight;
+  const doctorOk = (dir: string) =>
+    JSON.stringify({
+      schemaVersion: 1,
+      ok: true,
+      command: "doctor",
+      data: {
+        id: ID,
+        workspacePath: dir,
+        erpType: "erp-gg",
+        checks: [],
+        dbSummary: [{ name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" }],
+        dbConnectivity: "unverified",
+      },
+      warnings: [],
+    });
+  const doctorFailed = (code: string, message: string) =>
+    JSON.stringify({ schemaVersion: 1, ok: false, command: "doctor", error: { code, message } });
+
+  function answer(h: Harness, at: number, stdout: string): Promise<RunnerSnapshot> {
+    const { child } = doctors(h)[at]!;
+    child.stdout.emit("data", Buffer.from(stdout));
+    child.emit("close", 0);
+    return settle(h);
+  }
+
+  async function shown(h: Harness, visible = true): Promise<void> {
+    await h.worker.request("runner.visibility", { visible });
+    await h.snapshot();
+  }
+
+  function oneErp(h: Harness): string {
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    return dir;
+  }
+
+  test("패널이 보일 때만 고른 작업트리를 doctor --json으로 진단하고 폴링에서는 다시 띄우지 않는다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    assert.equal(doctors(h).length, 0);
+    assert.equal((await preflight(h))?.status, "checking");
+    await shown(h);
+    assert.equal(doctors(h).length, 1);
+    const { args, options } = doctors(h)[0]!;
+    assert.deepEqual(args.slice(1), ["doctor", "--workspace", dir, "--json"]);
+    assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
+    assert.equal(options.shell, false);
+    assert.deepEqual(await preflight(h), { status: "checking", label: "DB 확인 중…", detail: "" });
+
+    const ready = await answer(h, 0, doctorOk(dir));
+    assert.deepEqual(ready.selected?.dbPreflight, {
+      status: "dev_ready",
+      label: "DEV 준비됨",
+      detail: "HYPERTEXERP · DEV ***:1521/dev",
+    });
+    assert.equal((h.worker.posts.at(-1)?.payload as RunnerSnapshot).selected?.dbPreflight.status, "dev_ready");
+    for (let tick = 0; tick < 3; tick++) {
+      h.clock.advance(10_000);
+      await h.snapshot();
+    }
+    await shown(h, false);
+    await shown(h, true);
+    await h.worker.command("refresh");
+    assert.equal(doctors(h).length, 1);
+    assert.equal((await preflight(h))?.status, "dev_ready");
+  });
+
+  test("가시성 통지를 받지 못했어도 패널에서 새로고침하거나 고르면 진단하고, 폴링·팔레트 새로고침은 진단하지 않는다", async () => {
+    const h = harness();
+    const a = h.erpWorktree("erp-a");
+    const b = h.erpWorktree("erp-b");
+    h.focused = h.addWorkspace(a);
+    h.addWorkspace(b);
+    await h.start();
+    h.clock.advance(60_000);
+    await h.worker.command("refresh");
+    assert.equal(doctors(h).length, 0);
+    await h.worker.request("runner.refresh");
+    assert.equal(doctors(h).length, 1);
+    const ready = await answer(h, 0, doctorOk(a));
+    assert.equal(ready.selected?.dbPreflight.status, "dev_ready");
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(b) });
+    assert.deepEqual(doctors(h).map(({ args }) => args[3]), [a, b]);
+  });
+
+  test("이미 고른 작업트리를 패널에서 다시 고르면 가시성 통지 없이도 진단하고, 지문이 같으면 다시 띄우지 않는다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    const key = workspaceKeyOf(dir);
+    assert.equal(doctors(h).length, 0);
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: key });
+    assert.equal(doctors(h).length, 1);
+    await answer(h, 0, doctorOk(dir));
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: key });
+    assert.equal(doctors(h).length, 1);
+    assert.equal((await preflight(h))?.status, "dev_ready");
+  });
+
+  test("진단 파일 지문이 바뀌거나 새로고침하면 다시 진단하고, 진단 중에는 겹쳐 띄우지 않는다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    await shown(h);
+    await answer(h, 0, doctorOk(dir));
+
+    for (const file of [
+      ["src", "main", "webapp", "META-INF", "context.xml"],
+      ["src", "main", "webapp", "WEB-INF", "config", "sfw_conf.xml"],
+    ]) {
+      fs.mkdirSync(path.join(dir, ...file.slice(0, -1)), { recursive: true });
+      fs.writeFileSync(path.join(dir, ...file), "<Context/>");
+    }
+    await shown(h, false);
+    await shown(h, true);
+    assert.equal(doctors(h).length, 2);
+    await answer(h, 1, doctorOk(dir));
+    fs.mkdirSync(h.otrHome, { recursive: true });
+    fs.writeFileSync(path.join(h.otrHome, "config.json"), "{}");
+    await shown(h, false);
+    await shown(h, true);
+    assert.equal(doctors(h).length, 3);
+    await answer(h, 2, doctorOk(dir));
+
+    await h.worker.request("runner.refresh");
+    assert.equal(doctors(h).length, 4);
+    assert.equal((await preflight(h))?.status, "checking");
+    await h.worker.request("runner.refresh");
+    await shown(h, false);
+    await shown(h, true);
+    assert.equal(doctors(h).length, 4);
+    await answer(h, 3, doctorOk(dir));
+    assert.equal(doctors(h).length, 5);
+    await answer(h, 4, doctorOk(dir));
+    assert.equal((await preflight(h))?.status, "dev_ready");
+    assert.equal(doctors(h).length, 5);
+  });
+
+  test("doctor 실패 코드를 배지로 바꾸고 접속 정보를 가린다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    await shown(h);
+    const leaky = "jdbc:oracle:thin:@db.example:1521/orcl password=fake-secret 198.51.100.7 에서 막힘";
+    const cases: [string, string, string][] = [
+      [doctorFailed("PROD_DB_BLOCKED", leaky), "prod_blocked", "운영 DB 차단 예정"],
+      [doctorFailed("CONTEXT_XML_MISSING", "context.xml이 없습니다."), "context_missing", "context.xml 없음"],
+      [doctorFailed("CONFIG_MISSING", "config.json이 없습니다."), "config_issue", "DB 설정 확인 필요"],
+      [doctorFailed("CONFIG_INVALID", "x"), "config_issue", "DB 설정 확인 필요"],
+      [doctorFailed("SFW_CONF_MISSING", "x"), "config_issue", "DB 설정 확인 필요"],
+      [doctorFailed("XML_REJECTED", "x"), "config_issue", "DB 설정 확인 필요"],
+      [doctorFailed("URL_UNRECOGNIZED", "x"), "config_issue", "DB 설정 확인 필요"],
+      [doctorFailed("DEFAULT_JNDI_MISSING", "x"), "config_issue", "DB 설정 확인 필요"],
+      [doctorFailed("INTERNAL", "x"), "unknown", "사전 진단 불가"],
+      ["not json", "unknown", "사전 진단 불가"],
+      [envelope("sync", { id: ID, instanceDir: "C:\\x", copied: 0, skipped: 0, removed: 0 }), "unknown", "사전 진단 불가"],
+    ];
+    for (const [at, [stdout, status, label]] of cases.entries()) {
+      if (at > 0) await h.worker.request("runner.refresh");
+      const { selected } = await answer(h, at, stdout);
+      assert.equal(selected?.dbPreflight.status, status, stdout);
+      assert.equal(selected?.dbPreflight.label, label, stdout);
+      assert.ok(selected!.dbPreflight.detail.length <= 1_024);
+      assert.equal(/fake-secret|198\.51\.100\.7|db\.example/.test(selected!.dbPreflight.detail), false);
+    }
+    await h.worker.request("runner.refresh");
+    const long = doctorFailed("CONFIG_INVALID", "긴".repeat(5_000));
+    const { selected } = await answer(h, cases.length, long);
+    assert.ok(Buffer.byteLength(selected!.dbPreflight.detail, "utf8") <= 1_024);
+  });
+
+  test("배지 detail에는 오류 원문 대신 코드별 고정 안내와 허용 형식의 DB 요약만 싣는다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    await shown(h);
+    const token = "ab".repeat(32);
+    const host = "db-host.example.invalid";
+    const leaked = new RegExp(`${token}|${host.replaceAll(".", "\\.")}|UnknownHostException`);
+    const failures = ["PROD_DB_BLOCKED", "CONTEXT_XML_MISSING", "CONFIG_MISSING", "CONFIG_INVALID", "SFW_CONF_MISSING", "XML_REJECTED", "URL_UNRECOGNIZED", "DEFAULT_JNDI_MISSING", "INTERNAL"];
+    for (const [at, code] of failures.entries()) {
+      if (at > 0) await h.worker.request("runner.refresh");
+      const message = `java.net.UnknownHostException: ${host} shutdown=${token}`;
+      const { selected } = await answer(h, at, doctorFailed(code, message));
+      assert.equal(leaked.test(selected!.dbPreflight.detail), false, code);
+      assert.ok(selected!.dbPreflight.detail.length > 0, code);
+    }
+    await h.worker.request("runner.refresh");
+    const summary = JSON.parse(doctorOk(dir));
+    summary.data.dbSummary = [
+      { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+      { name: "SUB", source: "sfw_conf.xml", target: `${host}:1521/orcl` },
+      { name: token, source: "context.xml", target: "DEV ***:1521/dev" },
+    ];
+    const { selected } = await answer(h, failures.length, JSON.stringify(summary));
+    assert.equal(selected?.dbPreflight.status, "dev_ready");
+    assert.equal(leaked.test(selected!.dbPreflight.detail), false);
+    assert.match(selected!.dbPreflight.detail, /^HYPERTEXERP · DEV \*\*\*:1521\/dev, /);
+
+    await h.worker.request("runner.refresh");
+    doctors(h)[failures.length + 1]!.child.emit("error", new Error(`spawn ${host} ${token}`));
+    const spawnFailed = await settle(h);
+    assert.equal(spawnFailed.selected?.dbPreflight.status, "unknown");
+    assert.equal(leaked.test(spawnFailed.selected!.dbPreflight.detail), false);
+  });
+
+  test("성공 요약의 SID 자리에 든 hex 토큰·도메인·CLI 문법 밖 문자는 배지에 싣지 않는다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    await shown(h);
+    const token = "ef".repeat(32);
+    const summary = JSON.parse(doctorOk(dir));
+    summary.data.dbSummary = [
+      { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+      { name: "TOKEN", source: "context.xml", target: `DEV ***:1521/${token}` },
+      { name: "DOMAIN", source: "sfw_conf.xml", target: "DEV ***:1521/db.example.invalid" },
+      { name: "DASH", source: "sfw_conf.xml", target: "DEV ***:1521/dev-1" },
+      { name: "ALLOWED", source: "sfw_conf.xml", target: "DEV ***:1521/dev_2$#" },
+    ];
+    const { selected } = await answer(h, 0, JSON.stringify(summary));
+    const detail = selected!.dbPreflight.detail;
+    assert.equal(new RegExp(`${token}|db\.example\.invalid|dev-1`).test(detail), false, detail);
+    assert.equal(
+      detail,
+      "HYPERTEXERP · DEV ***:1521/dev, (형식 확인 불가), (형식 확인 불가), (형식 확인 불가), ALLOWED · DEV ***:1521/dev_2$#",
+    );
+  });
+
+  test("doctor가 10초 안에 끝나지 않거나 CLI가 없으면 사전 진단 불가다", async () => {
+    const h = harness();
+    oneErp(h);
+    await h.start();
+    await shown(h);
+    h.clock.advance(10_000);
+    const late = await settle(h);
+    assert.equal(doctors(h)[0]!.child.killed, true);
+    assert.equal(late.selected?.dbPreflight.status, "unknown");
+    assert.match(late.selected?.dbPreflight.detail ?? "", /10초/);
+
+    const missing = harness();
+    missing.settings.cliPath = "D:\\missing\\orca-tomcat-runner.mjs";
+    oneErp(missing);
+    await missing.start();
+    await shown(missing);
+    const snapshot = await settle(missing);
+    assert.equal(doctors(missing).length, 0);
+    assert.equal(snapshot.selected?.dbPreflight.status, "unknown");
+    assert.match(snapshot.selected?.dbPreflight.detail ?? "", /CLI/);
+  });
+
+  test("A→B→A로 돌아오면 처음 A의 늦은 결과는 버리고 지금 선택용으로 한 번만 다시 진단한다", async () => {
+    const h = harness();
+    const a = h.erpWorktree("erp-a");
+    const b = h.erpWorktree("erp-b");
+    h.focused = h.addWorkspace(a);
+    h.addWorkspace(b);
+    await h.start();
+    await shown(h);
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(b) });
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(a) });
+    assert.deepEqual(doctors(h).map(({ args }) => args[3]), [a, b]);
+    const late = await answer(h, 0, doctorFailed("PROD_DB_BLOCKED", "운영"));
+    assert.equal(late.selected?.workspaceKey, workspaceKeyOf(a));
+    assert.equal(late.selected?.dbPreflight.status, "checking");
+    assert.deepEqual(doctors(h).map(({ args }) => args[3]), [a, b, a]);
+    const fresh = await answer(h, 2, doctorOk(a));
+    assert.equal(fresh.selected?.dbPreflight.status, "dev_ready");
+    assert.equal(doctors(h).length, 3);
+  });
+
+  test("숨긴 동안 탭 이동으로 A→B→A가 되면 처음 A의 늦은 결과는 버리고 다시 열 때 한 번만 다시 진단한다", async () => {
+    const h = harness();
+    const a = h.erpWorktree("erp-a");
+    const b = h.erpWorktree("erp-b");
+    const idA = h.addWorkspace(a);
+    const idB = h.addWorkspace(b);
+    h.focused = idA;
+    await h.start();
+    await shown(h);
+    assert.deepEqual(doctors(h).map(({ args }) => args[3]), [a]);
+    await shown(h, false);
+    await h.focus(idB);
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(b));
+    await h.focus(idA);
+    assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(a));
+    assert.equal(doctors(h).length, 1);
+    await shown(h, true);
+    const late = await answer(h, 0, doctorFailed("PROD_DB_BLOCKED", "운영"));
+    assert.equal(late.selected?.workspaceKey, workspaceKeyOf(a));
+    assert.equal(late.selected?.dbPreflight.status, "checking");
+    assert.deepEqual(doctors(h).map(({ args }) => args[3]), [a, a]);
+    const fresh = await answer(h, 1, doctorOk(a));
+    assert.equal(fresh.selected?.dbPreflight.status, "dev_ready");
+    assert.equal(doctors(h).length, 2);
+  });
+
+  test("앞 선택 세대에서 건 재확인 예약은 숨긴 동안 doctor를 띄우지 않고, 다시 열 때 한 번 진단한다", async () => {
+    const h = harness();
+    const a = h.erpWorktree("erp-a");
+    const b = h.erpWorktree("erp-b");
+    const idA = h.addWorkspace(a);
+    const idB = h.addWorkspace(b);
+    h.focused = idA;
+    await h.start();
+    await shown(h);
+    await h.worker.request("runner.refresh");
+    assert.equal(doctors(h).length, 1);
+    await shown(h, false);
+    await h.focus(idB);
+    await h.focus(idA);
+    const late = await answer(h, 0, doctorFailed("PROD_DB_BLOCKED", "운영"));
+    assert.equal(doctors(h).length, 1);
+    assert.equal(late.selected?.workspaceKey, workspaceKeyOf(a));
+    assert.equal(late.selected?.dbPreflight.status, "checking");
+    await shown(h, true);
+    assert.equal(doctors(h).length, 2);
+    const fresh = await answer(h, 1, doctorOk(a));
+    assert.equal(fresh.selected?.dbPreflight.status, "dev_ready");
+    assert.equal(doctors(h).length, 2);
+  });
+
+  test("선택을 바꾸면 앞 작업트리의 늦은 진단 결과는 버리고 새 작업트리를 진단한다", async () => {
+    const h = harness();
+    const a = h.erpWorktree("erp-a");
+    const b = h.erpWorktree("erp-b");
+    h.focused = h.addWorkspace(a);
+    h.addWorkspace(b);
+    await h.start();
+    await shown(h);
+    assert.equal(doctors(h).length, 1);
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(b) });
+    assert.deepEqual(doctors(h).map(({ args }) => args[3]), [a, b]);
+    let snapshot = await answer(h, 0, doctorFailed("PROD_DB_BLOCKED", "운영"));
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(b));
+    assert.equal(snapshot.selected?.dbPreflight.status, "checking");
+    snapshot = await answer(h, 1, doctorOk(b));
+    assert.equal(snapshot.selected?.dbPreflight.status, "dev_ready");
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(a) });
+    assert.equal(doctors(h).length, 3);
+    assert.equal((await preflight(h))?.status, "checking");
+    await h.worker.request("runner.selectWorkspace", { workspaceKey: workspaceKeyOf(b) });
+    assert.equal(doctors(h).length, 3);
+    assert.equal((await preflight(h))?.status, "dev_ready");
+  });
+});
+
 describe("state.json 조회", () => {
   test("생존 여부와 이번 기동의 응답을 확인해 상태를 정한다", async () => {
     const h = harness();
@@ -647,12 +1505,12 @@ describe("state.json 조회", () => {
   test("오류와 DB 요약에 남은 접속 정보를 가린다", async () => {
     const h = harness();
     const dir = h.erpWorktree("erp-gg");
-    const message = `failed jdbc:oracle:thin:@db.example:1521:x ${["password", "=fake-pw"].join("")} at 192.0.2.7`;
+    const message = `failed jdbc:oracle:thin:@db.example:1521:x ${["password", "=fake-pw"].join("")} at 192.0.2.7 UnknownHostException: db-host.example.invalid ${"cd".repeat(32)}`;
     h.focused = h.addWorkspace(dir);
     h.writeState(h.state(dir, { status: "failed", lastError: { code: "JNDI_FAILED", message } }));
     await h.start();
     const view = (await h.snapshot()).active.instance;
-    assert.equal(view?.lastError?.message, "failed jdbc:*** password=*** at ***");
+    assert.equal(view?.lastError?.message, "failed jdbc:*** password=*** at *** UnknownHostException: *** ***");
     assert.equal(view?.db, "HYPERTEXERP · DEV ***:1521/dev");
   });
 
@@ -675,7 +1533,7 @@ describe("state.json 조회", () => {
     assert.equal(posts.length, 1);
     assert.equal(posts[0]?.event, "runner.changed");
     assert.equal((posts[0]?.payload as RunnerSnapshot).active.instance?.status, "running");
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
     assert.deepEqual(h.orcaCalls, []);
   });
 });
@@ -820,8 +1678,8 @@ describe("기동과 재시작", () => {
     await h.start();
     const reply = await h.worker.request("runner.start", startOf(dir));
     assert.equal(reply.ok, true);
-    assert.equal(h.spawned.length, 1);
-    const { file, args, options, child } = h.spawned[0]!;
+    assert.equal(h.commandRuns.length, 1);
+    const { file, args, options, child } = h.commandRuns[0]!;
     assert.equal(file, h.settings.nodePath);
     assert.deepEqual(args, [h.settings.cliPath, "start", "--workspace", dir]);
     assert.equal(options.detached, true);
@@ -851,13 +1709,13 @@ describe("기동과 재시작", () => {
     h.clock.advance(1_000);
     assert.equal((await h.snapshot()).active.instance?.phase, "building");
     await h.running(dir);
-    h.spawned[0]!.child.emit("close", 0);
+    h.commandRuns[0]!.child.emit("close", 0);
     const done = await settle(h);
     assert.deepEqual(done.pending, []);
     assert.deepEqual(done.notices, []);
     assert.equal(done.active.instance?.status, "running");
     assert.equal(h.clock.delays().includes(1_000), false);
-    assert.equal(h.spawned.length, 1);
+    assert.equal(h.commandRuns.length, 1);
   });
 
   test("CLI가 state.json을 남기지 못하고 실패하면 원인을 확인할 방법을 알린다", async () => {
@@ -866,7 +1724,7 @@ describe("기동과 재시작", () => {
     h.focused = h.addWorkspace(dir);
     await h.start();
     await h.worker.request("runner.start", startOf(dir));
-    h.spawned[0]!.child.emit("close", 1);
+    h.commandRuns[0]!.child.emit("close", 1);
     const [notice] = (await settle(h)).notices;
     assert.equal(notice?.tone, "danger");
     assert.ok(notice?.message.includes(`orca-tomcat-runner doctor --workspace "${dir}"`), notice?.message);
@@ -881,7 +1739,7 @@ describe("기동과 재시작", () => {
     h.focused = h.addWorkspace(dir);
     await h.start();
     await h.worker.request("runner.start", startOf(dir));
-    h.spawned[0]!.child.emit("close", 1);
+    h.commandRuns[0]!.child.emit("close", 1);
     const [notice] = (await settle(h)).notices;
     assert.equal(notice?.tone, "danger");
     assert.equal(/--workspace|…/.test(notice?.message ?? ""), false);
@@ -897,7 +1755,7 @@ describe("기동과 재시작", () => {
     h.writeState(
       h.state(dir, { instanceUuid: OTHER_UUID, status: "failed", phase: "building", lastError: { code: "BUILD_FAILED", message: "빌드 실패" } }),
     );
-    h.spawned[0]!.child.emit("close", 1);
+    h.commandRuns[0]!.child.emit("close", 1);
     const snapshot = await settle(h);
     assert.deepEqual(snapshot.notices, []);
     assert.equal(snapshot.active.instance?.lastError?.code, "BUILD_FAILED");
@@ -909,7 +1767,7 @@ describe("기동과 재시작", () => {
     h.focused = h.addWorkspace(dir);
     await h.start();
     await h.worker.request("runner.start", startOf(dir));
-    h.spawned[0]!.child.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }));
+    h.commandRuns[0]!.child.emit("error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }));
     const snapshot = await settle(h);
     assert.deepEqual(snapshot.pending, []);
     assert.match(snapshot.notices[0]?.message ?? "", /ENOENT/);
@@ -923,13 +1781,13 @@ describe("기동과 재시작", () => {
     h.addWorkspace(other, { id: "other" });
     await h.start();
     await h.worker.request("runner.start", startOf(dir, true));
-    assert.deepEqual(h.spawned[0]?.args.slice(1), ["start", "--workspace", dir, "--debug"]);
+    assert.deepEqual(h.commandRuns[0]?.args.slice(1), ["start", "--workspace", dir, "--debug"]);
     await h.focus("other");
     const state = await h.running(other, { id: "aaaaaaaaaaaa" });
     const reply = await h.worker.request("runner.restart", targetOf(state));
     assert.equal(reply.ok, true);
-    assert.deepEqual(h.spawned[1]?.args.slice(1), ["restart", "--workspace", other]);
-    assert.equal(h.spawned[1]?.options.stdio, "ignore");
+    assert.deepEqual(h.commandRuns[1]?.args.slice(1), ["restart", "--workspace", other]);
+    assert.equal(h.commandRuns[1]?.options.stdio, "ignore");
   });
 
   test("같은 워크트리의 명령이 끝나기 전에는 다음 명령을 받지 않는다", async () => {
@@ -942,7 +1800,7 @@ describe("기동과 재시작", () => {
       h.worker.request("runner.start", startOf(dir, true)),
     ]);
     assert.deepEqual(replies.map((reply) => (reply.ok ? "ok" : reply.code)), ["ok", "BUSY"]);
-    assert.equal(h.spawned.length, 1);
+    assert.equal(h.commandRuns.length, 1);
   });
 
   test("이미 실행 중이거나 활성 워크트리가 아니면 기동하지 않는다", async () => {
@@ -966,7 +1824,7 @@ describe("기동과 재시작", () => {
     assert.equal(await start(plain), "STALE_TARGET");
     h.focused = "ssh";
     assert.equal(await start(dir), "STALE_TARGET");
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 
   test("CLI를 찾지 못하면 실행하지 않고 이유를 답한다", async () => {
@@ -977,7 +1835,7 @@ describe("기동과 재시작", () => {
     await h.start();
     const reply = await h.worker.request("runner.start", startOf(dir));
     assert.equal(!reply.ok && reply.code, "CLI_NOT_FOUND");
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 });
 
@@ -1004,7 +1862,7 @@ describe("오래된 액션 차단", () => {
         assert.equal(!reply.ok && reply.code, "STALE_TARGET");
       }
     }
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 
   test("카드에서 누른 명령은 워크트리를 바꾼 뒤에는 거부한다", async () => {
@@ -1024,7 +1882,7 @@ describe("오래된 액션 차단", () => {
     ]) {
       assert.equal(!reply.ok && reply.code, "STALE_TARGET");
     }
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
     const listed = await h.worker.request("runner.stop", { ...target, from: "list" });
     assert.equal(listed.ok, true);
   });
@@ -1048,7 +1906,7 @@ describe("오래된 액션 차단", () => {
       assert.equal(reply.ok, false, name);
       assert.equal(reply.code, "INVALID_INPUT", name);
     }
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 });
 
@@ -1082,7 +1940,7 @@ describe("조회 실패 격리", () => {
     h.writeState({ ...state, instanceUuid: OTHER_UUID });
     breakState(h, "aaaaaaaaaaaa");
     assert.deepEqual(await replies(h, state), ["STALE_TARGET", "STALE_TARGET", "STALE_TARGET"]);
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
 
     const snapshot = await h.worker.request("runner.refresh");
     assert.equal(snapshot.active.instance?.instanceUuid, OTHER_UUID);
@@ -1113,7 +1971,7 @@ describe("조회 실패 격리", () => {
     fs.writeFileSync(path.join(h.otrHome, "instances", ID, "state.json"), "{");
     assert.deepEqual(await replies(h, state), ["STATE_UNREADABLE", "STATE_UNREADABLE", "STATE_UNREADABLE"]);
     assert.equal((await h.snapshot()).invalidStates, 1);
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
 
     h.writeState(state);
     const reply = await h.worker.request("runner.stop", { ...targetOf(state), from: "card" });
@@ -1149,6 +2007,150 @@ describe("조회 실패 격리", () => {
   });
 });
 
+interface ReconfirmHookRig {
+  monitor: Monitor;
+  actions: Actions;
+  afterReconfirm: (() => void) | null;
+}
+
+function wireWithReconfirmHook(
+  h: Harness,
+  storage: { remembered: string | null; remember(workspaceKey: string): Promise<void> } = {
+    remembered: null,
+    remember: async () => undefined,
+  },
+): ReconfirmHookRig {
+  const host = {
+    has: () => false,
+    call: async (method: string) => (method === "workspace.readContext" ? h.context() : h.list()),
+  } as unknown as OrcaWorkerApi["host"];
+  const client = createRunnerClient({
+    locate: () => ({ ok: true, node: "C:\fake\node.exe", cli: "C:\fake\orca-tomcat-runner.mjs" }),
+    spawn: (file, args, options) => {
+      const child = new FakeChild();
+      h.commandRuns.push({ file, args: [...args], options: { ...options }, child });
+      return child as never;
+    },
+    env: {},
+    home: path.join(h.root, "home"),
+    otrRoot: h.otrHome,
+    clock: h.clock,
+  });
+  const wired = { afterReconfirm: null } as ReconfirmHookRig;
+  wired.actions = createActions({
+    client,
+    refreshStates: () => wired.monitor.refreshStates(),
+    refreshWorkspaceAndStates: () => wired.monitor.refreshWorkspaceAndStates(),
+    inspectOnDisk: (id) => wired.monitor.inspectOnDisk(id),
+    find: (workspaceKey) => wired.monitor.find(workspaceKey),
+    workspaceOf: (scope) => wired.monitor.workspaceOf(scope),
+    takeTicket: (scope) => {
+      const ticket = wired.monitor.takeTicket(scope);
+      return {
+        async reconfirm() {
+          const confirmed = await ticket.reconfirm();
+          wired.afterReconfirm?.();
+          return confirmed;
+        },
+      };
+    },
+    selectWorkspace: (workspaceKey) => wired.monitor.selectWorkspace(workspaceKey),
+  });
+  wired.monitor = createMonitor({
+    host,
+    clock: h.clock,
+    otrRoot: h.otrHome,
+    pollSeconds: () => 10,
+    cliError: () => null,
+    activity: wired.actions.activity,
+    publish: () => undefined,
+    log: () => undefined,
+    remembered: storage.remembered,
+    remember: (workspaceKey) => storage.remember(workspaceKey),
+    preflightOf: () => ({ status: "checking", label: "DB 확인 중…", detail: "" }),
+    diagnose: () => undefined,
+    selectionChanged: () => undefined,
+  });
+  return wired;
+}
+
+describe("선택 기억 저장 순서", () => {
+  test("저장 중에 앞서 저장된 작업트리로 되돌리면 저장값도 마지막 선택으로 수렴한다", async () => {
+    const h = harness();
+    const bots = path.join(h.root, "Bots");
+    fs.mkdirSync(bots);
+    h.focused = h.addWorkspace(bots, { kind: "folder", hostId: null, name: "Bots", branch: null });
+    const a = workspaceKeyOf(h.erpWorktree("erp-a"));
+    const b = workspaceKeyOf(h.erpWorktree("erp-b"));
+    h.addWorkspace(path.join(h.root, "erp-a"));
+    h.addWorkspace(path.join(h.root, "erp-b"));
+    let stored = a;
+    const writes: string[] = [];
+    const firstWrite = Promise.withResolvers<void>();
+    const wired = wireWithReconfirmHook(h, {
+      remembered: a,
+      async remember(workspaceKey) {
+        writes.push(workspaceKey);
+        if (writes.length === 1) await firstWrite.promise;
+        stored = workspaceKey;
+      },
+    });
+    await wired.monitor.refreshWorkspaceAndStates();
+    assert.equal((await wired.monitor.selectWorkspace(b))?.selected?.workspaceKey, b);
+    assert.deepEqual(writes, [b]);
+    assert.equal((await wired.monitor.selectWorkspace(a))?.selected?.workspaceKey, a);
+    firstWrite.resolve();
+    for (let wait = 0; wait < 20 && writes.length < 2; wait++) await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [b, a]);
+    assert.equal(stored, a);
+    wired.monitor.dispose();
+  });
+});
+
+describe("마지막 포커스 확인 직후의 전환", () => {
+  async function prepared(running: boolean) {
+    const h = harness();
+    const dirA = h.erpWorktree("erp-a");
+    const a = h.addWorkspace(dirA);
+    const b = h.addWorkspace(h.erpWorktree("erp-b"));
+    h.focused = a;
+    const state = running ? await h.running(dirA) : null;
+    const wired = wireWithReconfirmHook(h);
+    await wired.monitor.refreshWorkspaceAndStates();
+    wired.afterReconfirm = () => {
+      wired.afterReconfirm = null;
+      h.focused = b;
+      wired.monitor.noteFocus(b);
+    };
+    return { h, dirA, state, wired };
+  }
+  const outcome = (reply: ActionReply) => (reply.ok ? "ok" : reply.code);
+
+  test("카드 기동은 마지막 readContext 응답 뒤 실행 직전에 포커스가 옮겨지면 실행하지 않는다", async () => {
+    const { h, dirA, wired } = await prepared(false);
+    assert.equal(outcome(await wired.actions.start(startOf(dirA))), "STALE_TARGET");
+    assert.equal(h.commandRuns.length, 0);
+    wired.monitor.dispose();
+  });
+
+  test("카드 동기화도 같은 틈의 포커스 전환을 실행 직전에 알아챈다", async () => {
+    const { h, state, wired } = await prepared(true);
+    assert.equal(outcome(await wired.actions.sync(targetOf(state!))), "STALE_TARGET");
+    assert.equal(h.commandRuns.length, 0);
+    wired.monitor.dispose();
+  });
+
+  for (const kind of ["start", "stop"] as const) {
+    test(`팔레트 ${kind}도 같은 틈의 포커스 전환을 실행 직전에 알아챈다`, async () => {
+      const { h, wired } = await prepared(kind === "stop");
+      assert.match(await wired.actions.runCurrent(kind), /대상이 바뀌어 실행하지 않았습니다/);
+      assert.equal(h.commandRuns.length, 0);
+      wired.monitor.dispose();
+    });
+  }
+});
+
 describe("확인 중 포커스 전환", () => {
   async function twoWorktrees(): Promise<{ h: Harness; state: InstanceState; a: string; b: string }> {
     const h = harness();
@@ -1180,7 +2182,7 @@ describe("확인 중 포커스 전환", () => {
       assert.equal(published.active.displayName, "erp-b");
       gate.release();
       assert.equal(outcome(await reply), "STALE_TARGET");
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`카드의 ${kind}는 다른 워크트리에 갔다가 돌아와도 실행하지 않는다`, async () => {
@@ -1192,7 +2194,7 @@ describe("확인 중 포커스 전환", () => {
       await h.focus(a);
       gate.release();
       assert.equal(outcome(await reply), "STALE_TARGET");
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`카드의 ${kind}는 이벤트가 아직 오지 않은 전환도 실행 직전에 알아챈다`, async () => {
@@ -1203,7 +2205,7 @@ describe("확인 중 포커스 전환", () => {
       h.focused = b;
       gate.release();
       assert.equal(outcome(await reply), "STALE_TARGET");
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`카드의 ${kind}는 같은 워크트리의 터미널만 바뀌면 그대로 실행한다`, async () => {
@@ -1214,7 +2216,7 @@ describe("확인 중 포커스 전환", () => {
       await h.focus(a);
       gate.release();
       assert.equal(outcome(await reply), "ok");
-      assert.equal(h.spawned.length, 1);
+      assert.equal(h.commandRuns.length, 1);
     });
   }
 
@@ -1226,7 +2228,7 @@ describe("확인 중 포커스 전환", () => {
     h.beforeNextContext = () => h.writeState({ ...state, instanceUuid: OTHER_UUID });
     gate.release();
     assert.equal(outcome(await reply), "STALE_TARGET");
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 
   test("목록에서 지정한 중지는 포커스를 옮겨도 그 인스턴스를 멈춘다", async () => {
@@ -1237,7 +2239,7 @@ describe("확인 중 포커스 전환", () => {
     await h.focus(b);
     gate.release();
     assert.equal(outcome(await reply), "ok");
-    assert.deepEqual(h.spawned[0]?.args.slice(1), ["stop", "--id", ID, "--json"]);
+    assert.deepEqual(h.commandRuns[0]?.args.slice(1), ["stop", "--id", ID, "--json"]);
   });
 
   test("기동은 상태를 읽는 동안 다른 워크트리로 옮기면 실행하지 않는다", async () => {
@@ -1251,7 +2253,7 @@ describe("확인 중 포커스 전환", () => {
     gate.release();
     assert.equal(outcome(await reply), "STALE_TARGET");
     await moved;
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 });
 
@@ -1290,7 +2292,7 @@ describe("팔레트 명령의 첫 조회 중 포커스 전환", () => {
       gate.release();
       assert.match(String(await message), /대상이 바뀌어 실행하지 않았습니다/);
       await moved;
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`${command}는 다른 워크트리에 갔다가 돌아와도 실행하지 않는다`, async () => {
@@ -1299,7 +2301,7 @@ describe("팔레트 명령의 첫 조회 중 포커스 전환", () => {
       gate.release();
       assert.match(String(await message), /대상이 바뀌어 실행하지 않았습니다/);
       await Promise.all(moved);
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`${command}는 이벤트가 아직 오지 않은 전환도 알아챈다`, async () => {
@@ -1307,7 +2309,7 @@ describe("팔레트 명령의 첫 조회 중 포커스 전환", () => {
       h.focused = b;
       gate.release();
       assert.match(String(await message), /대상이 바뀌어 실행하지 않았습니다/);
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`${command}는 포커스를 아직 모를 때 누른 뒤 옮겨도 실행하지 않는다`, async () => {
@@ -1316,7 +2318,7 @@ describe("팔레트 명령의 첫 조회 중 포커스 전환", () => {
       gate.release();
       assert.match(String(await message), /대상이 바뀌어 실행하지 않았습니다/);
       await moved;
-      assert.equal(h.spawned.length, 0);
+      assert.equal(h.commandRuns.length, 0);
     });
 
     test(`${command}는 같은 워크트리의 터미널만 바뀌면 그대로 실행한다`, async () => {
@@ -1325,7 +2327,7 @@ describe("팔레트 명령의 첫 조회 중 포커스 전환", () => {
       gate.release();
       assert.match(String(await message), /요청을 보냈습니다/);
       await moved;
-      assert.equal(h.spawned.length, 1);
+      assert.equal(h.commandRuns.length, 1);
     });
   }
 });
@@ -1340,19 +2342,19 @@ describe("중지와 동기화", () => {
     const [view] = (await h.snapshot()).instances;
     assert.equal(view?.workspaceMissing, true);
     assert.equal(view?.status, "running");
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
 
     const reply = await h.worker.request("runner.stop", { ...targetOf(state), from: "list" });
     assert.equal(reply.ok, true);
-    const { args, options } = h.spawned[0]!;
+    const { args, options } = h.commandRuns[0]!;
     assert.deepEqual(args.slice(1), ["stop", "--id", ID, "--json"]);
     assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
     assert.equal(options.shell, false);
     assert.equal(options.detached, true);
 
     h.writeState({ ...state, status: "stopped", phase: "idle", pid: null, webReady: false });
-    h.spawned[0]!.child.stdout.emit("data", Buffer.from(envelope("stop", { ...state, status: "stopped", pid: null })));
-    h.spawned[0]!.child.emit("close", 0);
+    h.commandRuns[0]!.child.stdout.emit("data", Buffer.from(envelope("stop", { ...state, status: "stopped", pid: null })));
+    h.commandRuns[0]!.child.emit("close", 0);
     const done = await settle(h);
     assert.deepEqual(done.pending, []);
     assert.deepEqual(done.notices, []);
@@ -1373,9 +2375,9 @@ describe("중지와 동기화", () => {
       error: { code: "INSTANCE_BUSY", message: "다른 명령이 처리 중입니다." },
     });
     const bytes = Buffer.from(failure);
-    h.spawned[0]!.child.stdout.emit("data", bytes.subarray(0, 90));
-    h.spawned[0]!.child.stdout.emit("data", bytes.subarray(90));
-    h.spawned[0]!.child.emit("close", 1);
+    h.commandRuns[0]!.child.stdout.emit("data", bytes.subarray(0, 90));
+    h.commandRuns[0]!.child.stdout.emit("data", bytes.subarray(90));
+    h.commandRuns[0]!.child.emit("close", 1);
     const { notices } = await settle(h);
     assert.deepEqual(notices.map(({ tone, message }) => [tone, message]), [["danger", "다른 명령이 처리 중입니다. (INSTANCE_BUSY)"]]);
   });
@@ -1387,10 +2389,10 @@ describe("중지와 동기화", () => {
     const state = await h.running(dir);
     await h.start();
     await h.worker.request("runner.sync", targetOf(state));
-    assert.deepEqual(h.spawned[0]?.args.slice(1), ["sync", "--workspace", dir, "--json"]);
+    assert.deepEqual(h.commandRuns[0]?.args.slice(1), ["sync", "--workspace", dir, "--json"]);
     const data = { id: ID, instanceDir: state.instanceDir, copied: 3, skipped: 10, removed: 1 };
-    h.spawned[0]!.child.stdout.emit("data", Buffer.from(envelope("sync", data)));
-    h.spawned[0]!.child.emit("close", 0);
+    h.commandRuns[0]!.child.stdout.emit("data", Buffer.from(envelope("sync", data)));
+    h.commandRuns[0]!.child.emit("close", 0);
     const { notices } = await settle(h);
     assert.deepEqual(notices.map(({ tone, message }) => [tone, message]), [["success", "복사 3 · 건너뜀 10 · 정리 1"]]);
     assert.match(h.statusBar().at(-1)!.text, /^Tomcat :\d+$/);
@@ -1406,8 +2408,8 @@ describe("중지와 동기화", () => {
     const state = await h.running(dir);
     await h.start();
     await h.worker.request("runner.sync", targetOf(state));
-    h.spawned[0]!.child.stdout.emit("data", Buffer.from(envelope("sync", null).slice(1)));
-    h.spawned[0]!.child.emit("close", 0);
+    h.commandRuns[0]!.child.stdout.emit("data", Buffer.from(envelope("sync", null).slice(1)));
+    h.commandRuns[0]!.child.emit("close", 0);
     assert.equal((await settle(h)).notices[0]?.tone, "danger");
   });
 
@@ -1421,12 +2423,12 @@ describe("중지와 동기화", () => {
     await h.worker.request("runner.start", startOf(dir));
     await h.worker.request("runner.stop", { ...targetOf(state), from: "list" });
     await h.worker.deactivate();
-    assert.deepEqual(h.spawned.map(({ child }) => child.killed), [false, false]);
-    assert.equal(h.spawned.length, 2);
+    assert.deepEqual(h.commandRuns.map(({ child }) => child.killed), [false, false]);
+    assert.equal(h.commandRuns.length, 2);
     assert.equal(JSON.parse(fs.readFileSync(path.join(h.otrHome, "instances", "aaaaaaaaaaaa", "state.json"), "utf8")).status, "running");
     const calls = h.host.calls.length;
-    h.spawned[0]!.child.emit("close", 0);
-    h.spawned[1]!.child.emit("close", 0);
+    h.commandRuns[0]!.child.emit("close", 0);
+    h.commandRuns[1]!.child.emit("close", 0);
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(h.host.calls.length, calls);
     assert.deepEqual(h.clock.delays(), []);
@@ -1493,7 +2495,7 @@ describe("실제 자식 프로세스", () => {
     h.focused = h.addWorkspace(dir);
     await h.start();
     await h.worker.request("runner.start", startOf(dir));
-    const cli = h.spawned[0]!.args[0]!;
+    const cli = h.commandRuns[0]!.args[0]!;
     assert.equal(cli, path.resolve(import.meta.dirname, "..", "..", "bin", "orca-tomcat-runner.mjs"));
     assert.equal(fs.statSync(cli).isFile(), true);
   });
@@ -1512,7 +2514,7 @@ describe("상태 홈", () => {
     await h.start();
     assert.equal((await h.snapshot()).active.instance?.id, ID);
     await h.worker.request("runner.start", startOf(dir));
-    const env = h.spawned[0]?.options.env as Record<string, string>;
+    const env = h.commandRuns[0]?.options.env as Record<string, string>;
     assert.equal(env.OTR_HOME, h.otrHome);
     assert.equal(env.USERPROFILE, path.join(h.root, "home"));
   });
@@ -1526,7 +2528,7 @@ describe("상태 홈", () => {
     await h.start();
     assert.equal((await h.snapshot()).active.instance?.id, ID);
     await h.worker.request("runner.start", startOf(dir));
-    const env = h.spawned[0]?.options.env as Record<string, string>;
+    const env = h.commandRuns[0]?.options.env as Record<string, string>;
     const homes = Object.entries(env).filter(([name]) => name.toUpperCase() === "OTR_HOME");
     assert.deepEqual(homes, [["OTR_HOME", h.otrHome]]);
   });
@@ -1700,12 +2702,12 @@ describe("목록 한도와 전송 예산", () => {
     ]) {
       assert.equal(!reply.ok && reply.code, "STALE_TARGET");
     }
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
 
     const { id, instanceUuid, workspaceKey } = snapshot.instances[0]!;
     const stopped = await h.worker.request("runner.stop", { workspaceKey, instanceId: id, instanceUuid, from: "list" });
     assert.equal(stopped.ok, true);
-    assert.deepEqual(h.spawned.map(({ args }) => args.slice(1)), [["stop", "--id", ID, "--json"]]);
+    assert.deepEqual(h.commandRuns.map(({ args }) => args.slice(1)), [["stop", "--id", ID, "--json"]]);
   });
 
   test("호스트 한도 안의 긴 한글 경로는 활성 카드에서 판정·조회·기동·중지가 모두 된다", async () => {
@@ -1725,8 +2727,8 @@ describe("목록 한도와 전송 예산", () => {
     assert.equal(stopped.invalidStates, 0);
     const key = stopped.active.workspaceKey ?? "";
     assert.equal((await h.worker.request("runner.start", { workspaceKey: key, debug: false })).ok, true);
-    assert.deepEqual(h.spawned[0]?.args.slice(1), ["start", "--workspace", dir]);
-    h.spawned[0]!.child.emit("close", 0);
+    assert.deepEqual(h.commandRuns[0]?.args.slice(1), ["start", "--workspace", dir]);
+    h.commandRuns[0]!.child.emit("close", 0);
 
     await h.running(dir);
     const running = await settle(h);
@@ -1734,10 +2736,10 @@ describe("목록 한도와 전송 예산", () => {
     const row = running.instances[0]!;
     const target = { workspaceKey: row.workspaceKey, instanceId: row.id, instanceUuid: row.instanceUuid };
     assert.equal((await h.worker.request("runner.stop", { ...target, from: "card" })).ok, true);
-    h.spawned[1]!.child.emit("close", 0);
+    h.commandRuns[1]!.child.emit("close", 0);
     await settle(h);
     assert.equal((await h.worker.request("runner.restart", target)).ok, true);
-    assert.deepEqual(h.spawned[2]?.args.slice(1), ["restart", "--workspace", dir]);
+    assert.deepEqual(h.commandRuns[2]?.args.slice(1), ["restart", "--workspace", dir]);
 
     const snapshot = await h.snapshot();
     assert.ok(bytes(snapshot) <= SNAPSHOT_BUDGET, String(bytes(snapshot)));
@@ -1783,6 +2785,42 @@ describe("목록 한도와 전송 예산", () => {
     assert.equal(fitted.active.instance?.id, snapshot.active.instance?.id);
   });
 
+  test("로컬 ERP 작업트리 60개는 선택기에 50개만 싣되 고른 것은 빼지 않고 이름을 한도 안으로 줄인다", async () => {
+    const h = harness();
+    const dirs = Array.from({ length: 60 }, (_, at) => h.erpWorktree(`erp-${String(at).padStart(2, "0")}`));
+    for (const dir of dirs) h.addWorkspace(dir, { name: "긴".repeat(400), branch: `feat/${"가".repeat(400)}` });
+    h.storage.selectedWorkspaceKey = workspaceKeyOf(dirs[59]!);
+    const plain = path.join(h.root, "Bots");
+    fs.mkdirSync(plain);
+    h.focused = h.addWorkspace(plain);
+    await h.start();
+    const snapshot = await h.snapshot();
+    assert.equal(snapshot.workspacesTotal, 60);
+    assert.equal(snapshot.workspaces.length, 50);
+    assert.equal(snapshot.selected?.workspaceKey, workspaceKeyOf(dirs[59]!));
+    assert.ok(snapshot.workspaces.some(({ workspaceKey }) => workspaceKey === workspaceKeyOf(dirs[59]!)));
+    for (const option of snapshot.workspaces) {
+      assert.ok(Buffer.byteLength(option.label, "utf8") <= 256, option.label);
+      assert.ok(option.label.length <= 1_024);
+    }
+    assert.ok(Buffer.byteLength(snapshot.selected?.displayName ?? "", "utf8") <= 256);
+    assert.ok(bytes(snapshot) <= SNAPSHOT_BUDGET, String(bytes(snapshot)));
+
+    const options = dirs.map((dir, at) => ({
+      workspaceKey: workspaceKeyOf(dir),
+      label: `erp-gg · feat/${at}`,
+      displayName: "erp-gg",
+      branch: `feat/${at}`,
+      running: true,
+      httpPort: 18_000 + at,
+    }));
+    const last = { ...snapshot.selected!, workspaceKey: options[59]!.workspaceKey };
+    const fitted = fitSnapshot({ ...snapshot, workspaces: options, selected: last }, snapshot.instances);
+    assert.equal(fitted.workspaces.length, 50);
+    assert.equal(fitted.workspaces.at(-1)?.workspaceKey, options[59]!.workspaceKey);
+    assert.deepEqual(fitted.workspaces.slice(0, 49), options.slice(0, 49));
+  });
+
   test("기동 식별자가 UUID가 아닌 상태는 계약 위반으로 센다", async () => {
     const h = harness();
     h.writeState(h.state(path.join(h.root, "x"), { instanceUuid: "x".repeat(100_000) }));
@@ -1820,14 +2858,14 @@ describe("명령 팔레트", () => {
     assert.equal(await h.worker.command("stopCurrent"), "이 워크트리에서 기동한 Tomcat이 없습니다.");
     assert.equal(await h.worker.command("startDebugCurrent"), "erp-gg: Tomcat 기동 요청을 보냈습니다.");
     assert.match(String(await h.worker.command("startCurrent")), /아직 끝나지 않았습니다/);
-    h.spawned[0]!.child.emit("close", 0);
+    h.commandRuns[0]!.child.emit("close", 0);
     await h.running(dir);
     await settle(h);
     await h.worker.command("restartCurrent");
-    h.spawned[1]!.child.emit("close", 0);
+    h.commandRuns[1]!.child.emit("close", 0);
     await settle(h);
     await h.worker.command("stopCurrent");
-    assert.deepEqual(h.spawned.map(({ args }) => args.slice(1)), [
+    assert.deepEqual(h.commandRuns.map(({ args }) => args.slice(1)), [
       ["start", "--workspace", dir, "--debug"],
       ["restart", "--workspace", dir],
       ["stop", "--id", ID, "--json"],
@@ -1842,7 +2880,7 @@ describe("명령 팔레트", () => {
     for (const command of ["startCurrent", "startDebugCurrent", "stopCurrent", "restartCurrent"]) {
       assert.match(String(await h.worker.command(command)), /로컬 ERP 워크트리/);
     }
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 
   test("refresh는 실행 중 개수를 알리고 CLI를 띄우지 않는다", async () => {
@@ -1850,7 +2888,7 @@ describe("명령 팔레트", () => {
     await h.running(h.erpWorktree("erp-gg"));
     await h.start();
     assert.equal(await h.worker.command("refresh"), "Tomcat 실행 중 1개");
-    assert.equal(h.spawned.length, 0);
+    assert.equal(h.commandRuns.length, 0);
   });
 });
 

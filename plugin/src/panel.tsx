@@ -9,6 +9,7 @@ import {
   List,
   ListItem,
   Row,
+  Select,
   Skeleton,
   Spinner,
   Stack,
@@ -31,13 +32,15 @@ import {
   type ActionReply,
   type ActionTarget,
   type ActiveWorkspace,
-  type InstanceDetail,
+  type DbPreflightStatus,
+  type CardInstance,
+  type InstanceCore,
   type InstanceSummary,
   type PendingAction,
   type RunnerSnapshot,
+  type SelectedWorkspace,
 } from "./protocol.ts";
 
-type ErpWorkspace = Extract<ActiveWorkspace, { kind: "erp" }>;
 type Origin = "card" | "list";
 
 const CONFIRM_MS = 3_000;
@@ -48,7 +51,7 @@ const sending = atom(false);
 const armedStop = atom<string | null>(null);
 
 let visible: ReadonlyAtom<boolean>;
-let reported: boolean | null = null;
+let visibility = createVisibilityReporter();
 let disarmTimer: ReturnType<typeof setTimeout> | undefined;
 
 function cancelDisarm(): void {
@@ -77,30 +80,84 @@ const STATUS_TONES: Record<InstanceSummary["status"], Tone> = {
   unknown: "warning",
 };
 
+const PREFLIGHT_TONES: Record<DbPreflightStatus, Tone> = {
+  checking: "neutral",
+  dev_ready: "success",
+  prod_blocked: "danger",
+  context_missing: "warning",
+  config_issue: "warning",
+  unknown: "warning",
+};
+
+/** CLI가 기동을 거절할 것이 분명한 판정. 실행 중인 인스턴스의 중지·브라우저 열기는 막지 않는다. */
+const BLOCKS_START: ReadonlySet<DbPreflightStatus> = new Set(["prod_blocked", "context_missing"]);
+
 function messageOf(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
 }
 
-function reportVisibility(now: boolean): void {
-  if (now === reported) return;
-  reported = now;
-  queueMicrotask(() => void plugin.request("runner.visibility", { visible: now }).catch(() => undefined));
+interface VisibilityReporter {
+  want(visible: boolean): void;
+  forgetAcknowledgement(): void;
+  close(): void;
+}
+
+function createVisibilityReporter(): VisibilityReporter {
+  let desired: boolean | null = null;
+  let acknowledged: boolean | null = null;
+  let inFlight = false;
+  let snapshotGeneration = 0;
+  let closed = false;
+
+  function sendUntilAcknowledged(): void {
+    if (inFlight || desired === null || desired === acknowledged) return;
+    const value = desired;
+    const sentIn = snapshotGeneration;
+    inFlight = true;
+    const delivered = () => {
+      inFlight = false;
+      if (sentIn === snapshotGeneration) acknowledged = value;
+      sendUntilAcknowledged();
+    };
+    const failed = () => {
+      inFlight = false;
+      if (desired !== value) sendUntilAcknowledged();
+    };
+    queueMicrotask(() => void plugin.request("runner.visibility", { visible: value }).then(delivered, failed));
+  }
+
+  return {
+    want(visible) {
+      if (closed) return;
+      desired = visible;
+      sendUntilAcknowledged();
+    },
+    forgetAcknowledgement() {
+      snapshotGeneration++;
+      acknowledged = null;
+    },
+    close() {
+      closed = true;
+      desired = false;
+      sendUntilAcknowledged();
+    },
+  };
 }
 
 export function setup(ctx: PanelContext): () => void {
   visible = ctx.visible;
-  reported = null;
+  visibility = createVisibilityReporter();
   ctx.subscriptions.push(
     plugin.on("runner.changed", (next) => {
       set(snapshot, next);
-      reported = null;
-      reportVisibility(read(visible));
+      visibility.forgetAcknowledgement();
+      visibility.want(read(visible));
     }),
   );
   void load("runner.snapshot");
   return () => {
     cancelDisarm();
-    void plugin.request("runner.visibility", { visible: false }).catch(() => undefined);
+    visibility.close();
   };
 }
 
@@ -126,6 +183,18 @@ async function send(request: () => Promise<ActionReply>): Promise<void> {
   }
 }
 
+async function choose(workspaceKey: string): Promise<void> {
+  if (workspaceKey === read(snapshot)?.selected?.workspaceKey) return;
+  set(failure, null);
+  try {
+    const reply = await plugin.request("runner.selectWorkspace", { workspaceKey });
+    if (!("ok" in reply)) set(snapshot, reply);
+    else if (!reply.ok) set(failure, reply.message);
+  } catch (error) {
+    set(failure, messageOf(error));
+  }
+}
+
 async function openUrl(url: string): Promise<void> {
   try {
     await host.call("shell.openExternal", { url });
@@ -134,7 +203,7 @@ async function openUrl(url: string): Promise<void> {
   }
 }
 
-function targetOf({ workspaceKey, id, instanceUuid }: InstanceSummary): ActionTarget {
+function targetOf({ workspaceKey, id, instanceUuid }: InstanceCore): ActionTarget {
   return { workspaceKey, instanceId: id, instanceUuid };
 }
 
@@ -149,7 +218,7 @@ function arm(key: string): void {
   disarmTimer = setTimeout(disarm, CONFIRM_MS);
 }
 
-function StopButton({ instance, from }: { instance: InstanceSummary; from: Origin }) {
+function StopButton({ instance, from }: { instance: InstanceCore; from: Origin }) {
   const key = `${from}:${instance.id}:${instance.instanceUuid}`;
   const confirming = read(armedStop) === key;
   const press = () => {
@@ -171,7 +240,7 @@ function StopButton({ instance, from }: { instance: InstanceSummary; from: Origi
   );
 }
 
-function OpenButton({ instance, from }: { instance: InstanceSummary; from: Origin }) {
+function OpenButton({ instance, from }: { instance: InstanceCore; from: Origin }) {
   const url = instance.openableUrl === null ? null : openableUrlOf(instance.openableUrl, instance.httpPort);
   if (url === null) return null;
   return (
@@ -186,19 +255,20 @@ function OpenButton({ instance, from }: { instance: InstanceSummary; from: Origi
   );
 }
 
-function Controls({ workspace, busy }: { workspace: ErpWorkspace; busy: boolean }) {
+function Controls({ workspace, busy }: { workspace: SelectedWorkspace; busy: boolean }) {
   const { instance, workspaceKey } = workspace;
   const control = controlOf(instance, busy);
   const disabled = read(sending);
   if (control === "busy" || control === "unverified") return null;
   if (control === "start" || instance === null) {
+    const blocked = disabled || BLOCKS_START.has(workspace.dbPreflight.status);
     const start = (debug: boolean) => () => send(() => plugin.request("runner.start", { workspaceKey, debug }));
     return (
       <Row gap="xs" wrap>
-        <Button size="sm" icon="play" disabled={disabled} onPress={start(false)}>
+        <Button size="sm" icon="play" disabled={blocked} onPress={start(false)}>
           기동
         </Button>
-        <Button size="sm" variant="outline" icon="bug" disabled={disabled} onPress={start(true)}>
+        <Button size="sm" variant="outline" icon="bug" disabled={blocked} onPress={start(true)}>
           디버그 기동
         </Button>
       </Row>
@@ -239,7 +309,7 @@ const PENDING_LABELS: Record<PendingAction["kind"], string> = {
   sync: "동기화하는 중",
 };
 
-function Progress({ instance, action }: { instance: InstanceSummary | null; action: PendingAction | undefined }) {
+function Progress({ instance, action }: { instance: InstanceCore | null; action: PendingAction | undefined }) {
   if (action === undefined && !instance?.transitioning) return null;
   const doing = action === undefined ? (instance?.phase === "stopping" ? "중지하는 중" : "기동하는 중") : PENDING_LABELS[action.kind];
   const phase = instance?.transitioning ? ` · ${PHASES[instance.phase]}` : "";
@@ -251,7 +321,7 @@ function fitFact(value: string): string {
   return value.length <= 1_024 ? value : `${value.slice(0, 800)}…${value.slice(-200)}`.toWellFormed();
 }
 
-function Facts({ instance }: { instance: InstanceDetail }) {
+function Facts({ instance }: { instance: CardInstance }) {
   const { ports } = instance;
   return (
     <KeyValue
@@ -277,7 +347,28 @@ function Notice({ notice }: { notice: ActionNotice }) {
   );
 }
 
-function ErpCard({ workspace, state }: { workspace: ErpWorkspace; state: RunnerSnapshot }) {
+function Preflight({ workspace }: { workspace: SelectedWorkspace }) {
+  const { status, label, detail } = workspace.dbPreflight;
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" align="center" wrap>
+        <Badge tone={PREFLIGHT_TONES[status]}>{label}</Badge>
+        {detail === "" ? null : (
+          <Text muted size="sm">
+            {detail}
+          </Text>
+        )}
+      </Row>
+      {BLOCKS_START.has(status) ? (
+        <Callout tone="warning" title={label}>
+          <Text size="sm">CLI가 기동을 거절할 설정입니다. 설정을 고친 뒤 새로고침하세요.</Text>
+        </Callout>
+      ) : null}
+    </Stack>
+  );
+}
+
+function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: RunnerSnapshot }) {
   const { instance, workspaceKey } = workspace;
   const mine = (entry: { workspaceKey: string }) => entry.workspaceKey === workspaceKey;
   const action = state.pending.find(mine);
@@ -290,6 +381,7 @@ function ErpCard({ workspace, state }: { workspace: ErpWorkspace; state: RunnerS
           {instance === null || instance.stateReadable ? null : <Badge tone="warning">조회 실패</Badge>}
           <Progress instance={instance} action={action} />
         </Row>
+        <Preflight workspace={workspace} />
         <Controls workspace={workspace} busy={action !== undefined} />
         {state.cliError === null ? null : (
           <Callout tone="warning" title="CLI를 쓸 수 없음">
@@ -310,38 +402,73 @@ function ErpCard({ workspace, state }: { workspace: ErpWorkspace; state: RunnerS
   );
 }
 
-function Current({ state }: { state: RunnerSnapshot }): OrcaNode {
-  const { active } = state;
+const OPEN_ONE = "Orca에서 erp-gg 작업트리를 열면 여기서 고를 수 있습니다.";
+
+function whyEmpty(active: ActiveWorkspace): string {
   switch (active.kind) {
-    case "erp":
-      return <ErpCard workspace={active} state={state} />;
     case "non-erp":
-      return (
-        <EmptyState
-          icon="folder"
-          title="지원하는 ERP 워크트리가 아닙니다"
-          description={`${active.displayName}: 지금은 erp-gg만 기동할 수 있습니다.`}
-        />
-      );
+      return `${active.displayName}: 지원하는 ERP 워크트리가 아닙니다. ${OPEN_ONE}`;
     case "remote":
-      return (
-        <EmptyState
-          icon="cloud"
-          title="원격·WSL 작업공간입니다"
-          description={`${active.displayName}: 이 컴퓨터의 로컬 워크트리에서만 기동할 수 있습니다.`}
-        />
-      );
+      return `${active.displayName}: 원격·WSL 작업공간에서는 기동할 수 없습니다. ${OPEN_ONE}`;
     case "truncated":
-      return (
-        <EmptyState
-          icon="warning"
-          title="작업공간 목록이 잘렸습니다"
-          description={`${active.displayName}: 경로를 확인하지 못해 실행하지 않습니다.`}
-        />
-      );
+      return `작업공간 목록이 잘려 로컬 ERP 작업트리를 찾지 못했습니다. ${OPEN_ONE}`;
+    case "erp":
     case "none":
-      return <EmptyState icon="rocket" title="워크트리를 선택하세요" description="열린 작업공간을 확인하지 못했습니다." />;
+      return OPEN_ONE;
   }
+}
+
+function Picker({ state, selected }: { state: RunnerSnapshot; selected: SelectedWorkspace }) {
+  const omitted = state.workspacesTotal - state.workspaces.length;
+  return (
+    <Stack gap="xs">
+      <Select
+        label="로컬 ERP 작업트리"
+        value={selected.workspaceKey}
+        options={state.workspaces.map(({ workspaceKey, label }) => ({ value: workspaceKey, label }))}
+        onChange={(workspaceKey) => void choose(workspaceKey)}
+      />
+      {omitted <= 0 ? null : (
+        <Text muted size="xs">
+          {`외 ${omitted}개는 선택기에 싣지 못했습니다.`}
+        </Text>
+      )}
+    </Stack>
+  );
+}
+
+function ListWarnings({ state }: { state: RunnerSnapshot }) {
+  return (
+    <>
+      {state.workspacesError === null ? null : (
+        <Callout tone="warning">
+          <Text size="sm">{state.workspacesError}</Text>
+        </Callout>
+      )}
+      {state.workspacesTruncated ? (
+        <Callout tone="warning">
+          <Text size="sm">작업공간 목록이 잘려 일부 작업트리가 빠졌을 수 있습니다.</Text>
+        </Callout>
+      ) : null}
+    </>
+  );
+}
+
+function Current({ state }: { state: RunnerSnapshot }): OrcaNode {
+  const { selected } = state;
+  return (
+    <Stack gap="sm">
+      <ListWarnings state={state} />
+      {selected === null ? (
+        <EmptyState icon="rocket" title="열려 있는 로컬 ERP 작업트리가 없습니다" description={whyEmpty(state.active)} />
+      ) : (
+        <>
+          <Picker state={state} selected={selected} />
+          <ErpCard workspace={selected} state={state} />
+        </>
+      )}
+    </Stack>
+  );
 }
 
 function InstanceRow({ instance, busy }: { instance: InstanceSummary; busy: boolean }) {
@@ -361,9 +488,9 @@ function InstanceRow({ instance, busy }: { instance: InstanceSummary; busy: bool
 }
 
 function Instances({ state }: { state: RunnerSnapshot }) {
-  const { instances, pending, notices, active, invalidStates, readError, totals } = state;
+  const { instances, pending, notices, invalidStates, readError, totals } = state;
   const omitted = totals.instances - instances.length;
-  const elsewhere = notices.filter((notice) => notice.workspaceKey !== active.workspaceKey);
+  const elsewhere = notices.filter((notice) => notice.workspaceKey !== state.selected?.workspaceKey);
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
@@ -410,7 +537,7 @@ function Instances({ state }: { state: RunnerSnapshot }) {
 }
 
 export default function Panel() {
-  reportVisibility(read(visible));
+  visibility.want(read(visible));
   const state = read(snapshot);
   const problem = read(failure);
   return (

@@ -1,4 +1,12 @@
-import { isActive, type ActiveWorkspace, type InstanceDetail, type RunnerSnapshot } from "./protocol.ts";
+import {
+  isActive,
+  type ActiveWorkspace,
+  type DbPreflight,
+  type InstanceDetail,
+  type RunnerSnapshot,
+  type SelectedWorkspace,
+  type WorkspaceOption,
+} from "./protocol.ts";
 
 const WORKSPACE = "C:\\work\\fake\\erp-gg";
 const BASE = "C:\\otr\\instances\\0123456789ab";
@@ -33,7 +41,7 @@ export function stoppedInstance(patch: Partial<InstanceDetail> = {}): InstanceDe
   return instance({ status: "stopped", phase: "idle", alive: false, pid: null, openableUrl: null, ...patch });
 }
 
-export function erp(own: InstanceDetail | null): ActiveWorkspace {
+export function erp(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind: "erp" }> {
   return {
     kind: "erp",
     workspacePath: WORKSPACE,
@@ -42,6 +50,28 @@ export function erp(own: InstanceDetail | null): ActiveWorkspace {
     branch: "feat/fake",
     erpType: "erp-gg",
     instance: own,
+  };
+}
+
+export const DEV_READY: DbPreflight = { status: "dev_ready", label: "DEV 준비됨", detail: "HYPERTEXERP · DEV ***:1521/dev" };
+
+export function selectedOf(active: Extract<ActiveWorkspace, { kind: "erp" }>, dbPreflight = DEV_READY): SelectedWorkspace {
+  const { workspaceKey, displayName, branch, erpType, instance } = active;
+  if (instance === null) return { workspaceKey, displayName, branch, erpType, instance, dbPreflight };
+  const { displayPath: _path, workspaceName: _name, ...card } = instance;
+  return { workspaceKey, displayName, branch, erpType, instance: card, dbPreflight };
+}
+
+export function optionOf({ workspaceKey, displayName, branch, instance }: SelectedWorkspace): WorkspaceOption {
+  const running = instance !== null && ["running", "starting", "degraded"].includes(instance.status);
+  const base = branch === null ? displayName : `${displayName} · ${branch}`;
+  return {
+    workspaceKey,
+    label: running ? `${base} [실행 중 :${instance.httpPort}]` : base,
+    displayName,
+    branch,
+    running,
+    httpPort: running ? instance.httpPort : null,
   };
 }
 
@@ -56,8 +86,15 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     instance: null,
   };
   const instances = patch.instances ?? (active.instance === null ? [] : [active.instance]);
+  const selected = patch.selected !== undefined ? patch.selected : active.kind === "erp" ? selectedOf(active) : null;
+  const workspaces = patch.workspaces ?? (selected === null ? [] : [optionOf(selected)]);
   return {
     active,
+    workspaces,
+    workspacesTotal: workspaces.length,
+    workspacesTruncated: false,
+    workspacesError: null,
+    selected,
     instances,
     totals: { instances: instances.length, active: instances.filter(isActive).length },
     invalidStates: 0,
@@ -68,6 +105,30 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     updatedAt: "2026-01-01T00:00:00.000Z",
     ...patch,
   };
+}
+
+export const BOTS: ActiveWorkspace = {
+  kind: "non-erp",
+  workspacePath: "C:\\work\\fake\\Bots",
+  workspaceKey: null,
+  displayName: "Bots",
+  branch: null,
+  erpType: null,
+  instance: null,
+};
+
+const MAIN_KEY = "key-erp-gg-main";
+
+export function botChatSelecting(dbPreflight: DbPreflight, chosen: "feat" | "main" = "feat"): RunnerSnapshot {
+  const running = instance();
+  const feat: SelectedWorkspace = { ...selectedOf(erp(running), dbPreflight), branch: "feat/sr-333-fake" };
+  const main: SelectedWorkspace = { ...feat, workspaceKey: MAIN_KEY, branch: "main", instance: null };
+  return snapshot({
+    active: BOTS,
+    instances: [running],
+    workspaces: [optionOf(feat), optionOf(main)],
+    selected: chosen === "feat" ? feat : main,
+  });
 }
 
 export const scenarios = {
@@ -103,6 +164,11 @@ export const scenarios = {
       }),
     ),
   }),
+  "bot-chat-picker": botChatSelecting(DEV_READY),
+  "bot-chat-prod-blocked": botChatSelecting(
+    { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "DEV 화이트리스트 밖의 Oracle 접속 (PROD_DB_BLOCKED)" },
+    "main",
+  ),
   "non-erp": snapshot({
     active: {
       kind: "non-erp",

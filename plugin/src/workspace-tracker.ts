@@ -49,14 +49,61 @@ export async function readFocusedId(host: OrcaWorkerApi["host"]): Promise<string
   return (await host.call("workspace.readContext"))?.workspaceId ?? null;
 }
 
-export async function readActiveWorkspace(
+/** 패널에서 고를 수 있는 이 컴퓨터의 erp-gg 작업트리. 경로는 worker 안에만 두고 선택기 옵션과 selected에는 싣지 않는다. */
+export type LocalErp = { workspaceKey: string; workspacePath: string; displayName: string; branch: string | null };
+
+export type Located = {
+  active: ActiveWorkspace;
+  erps: LocalErp[];
+  truncated: boolean;
+  contextError: unknown;
+  listError: unknown;
+};
+
+function localErps(rows: readonly Row[]): LocalErp[] {
+  const found = new Map<string, LocalErp>();
+  for (const row of rows) {
+    if (!isLocal(row)) continue;
+    const workspacePath = physicalPath(row.path);
+    const workspaceKey = workspaceKeyOf(workspacePath);
+    if (found.has(workspaceKey) || !isSupportedErp(workspacePath)) continue;
+    found.set(workspaceKey, {
+      workspaceKey,
+      workspacePath,
+      displayName: clampText(row.name, MAX_LABEL_BYTES),
+      branch: row.branch === null ? null : clampText(row.branch, MAX_LABEL_BYTES) || null,
+    });
+  }
+  return [...found.values()];
+}
+
+export async function locateWorkspaces(
   host: OrcaWorkerApi["host"],
   noteFocus: (workspaceId: string | null) => void,
-): Promise<ActiveWorkspace> {
-  const context = await host.call("workspace.readContext");
-  noteFocus(context?.workspaceId ?? null);
+): Promise<Located> {
+  let context: HostResult<"workspace.readContext"> = null;
+  let contextError: unknown = null;
+  try {
+    context = await host.call("workspace.readContext");
+    noteFocus(context?.workspaceId ?? null);
+  } catch (error) {
+    contextError = error;
+  }
+  try {
+    const { workspaces, truncated } = await host.call("workspace.list");
+    const active = contextError === null ? activeOf(context, workspaces, truncated) : NO_WORKSPACE;
+    return { active, erps: localErps(workspaces), truncated, contextError, listError: null };
+  } catch (listError) {
+    return { active: NO_WORKSPACE, erps: [], truncated: false, contextError, listError };
+  }
+}
+
+function activeOf(
+  context: HostResult<"workspace.readContext">,
+  workspaces: readonly Row[],
+  truncated: boolean,
+): ActiveWorkspace {
   if (context?.workspaceId === undefined) return NO_WORKSPACE;
-  const { workspaces, truncated } = await host.call("workspace.list");
   const rows = workspaces.filter(({ id }) => id === context.workspaceId);
   const labels = {
     displayName: clampText(context.displayName, MAX_LABEL_BYTES),

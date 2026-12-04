@@ -1,9 +1,9 @@
 import { mock } from "node:test";
 import { afterEach, assert, describe, hostError, mockHost, mount, test, type MockHost, type TestElement, type TestPanel } from "orca/testing";
 import { clampList } from "./budget.ts";
-import { erp, instance, scenarios, snapshot, stoppedInstance } from "./panel.fixtures.ts";
+import { botChatSelecting, DEV_READY, erp, instance, scenarios, selectedOf, snapshot, stoppedInstance } from "./panel.fixtures.ts";
 import * as panel from "./panel.tsx";
-import type { ActionReply, RunnerSnapshot } from "./protocol.ts";
+import type { ActionReply, DbPreflight, RunnerSnapshot } from "./protocol.ts";
 
 const ACCEPTED: ActionReply = { ok: true, accepted: true, actionId: "00000000-0000-4000-8000-00000000000a" };
 const TARGET = {
@@ -29,6 +29,7 @@ async function show(state: RunnerSnapshot, requests: Record<string, unknown> = {
       "runner.stop": ACCEPTED,
       "runner.restart": ACCEPTED,
       "runner.sync": ACCEPTED,
+      "runner.selectWorkspace": state,
       ...requests,
     },
     results: { "shell.openExternal": { opened: true } },
@@ -125,16 +126,18 @@ describe("현재 워크트리 카드", () => {
     assertClean(view);
   });
 
-  test("비-ERP·원격·잘린 목록·포커스 없음은 안내만 보인다", async () => {
+  test("로컬 ERP 작업트리가 없을 때만 지금 탭의 사정과 함께 빈 안내를 보인다", async () => {
     const labels = { displayName: "x", branch: "main", erpType: null, instance: null };
-    for (const [active, title] of [
+    for (const [active, reason] of [
       [scenarios["non-erp"].active, /지원하는 ERP/],
       [{ kind: "remote", workspacePath: "/home/fake", workspaceKey: null, ...labels }, /원격/],
-      [{ kind: "truncated", workspacePath: null, workspaceKey: null, ...labels }, /목록/],
-      [scenarios.empty.active, /워크트리/],
+      [{ kind: "truncated", workspacePath: null, workspaceKey: null, ...labels }, /목록이 잘려/],
+      [scenarios.empty.active, /erp-gg 작업트리를 열면/],
     ] as const) {
       const { view } = await show(snapshot({ active, instances: [] }));
-      assert.ok(view.find({ type: "EmptyState", label: title }), String(title));
+      const empty = view.find({ type: "EmptyState", label: "열려 있는 로컬 ERP 작업트리가 없습니다" });
+      assert.match(String(empty?.props.description), reason);
+      assert.equal(view.find({ type: "Select" }), null);
       assert.deepEqual(buttons(view), ["새로고침"]);
       assertClean(view);
       await view.unmount();
@@ -148,6 +151,116 @@ describe("현재 워크트리 카드", () => {
       },
     });
     assert.match(view.find({ type: "Callout" })?.text ?? "", /worker가 없습니다/);
+  });
+});
+
+describe("작업트리 선택기", () => {
+  const FEAT_KEY = "key-erp-gg";
+  const MAIN_KEY = "key-erp-gg-main";
+
+  test("봇 채팅에서도 선택기와 고른 작업트리 카드, DEV 준비됨 배지를 보인다", async () => {
+    const { view } = await show(scenarios["bot-chat-picker"]);
+    const select = view.find({ type: "Select", label: "로컬 ERP 작업트리" });
+    assert.ok(select);
+    assert.deepEqual(select.props.options, [
+      { value: FEAT_KEY, label: "erp-gg · feat/sr-333-fake [실행 중 :18080]" },
+      { value: MAIN_KEY, label: "erp-gg · main" },
+    ]);
+    assert.equal(view.valueOf(select), FEAT_KEY);
+    assert.equal(view.find({ type: "EmptyState" }), null);
+    assert.equal(view.find({ type: "Badge", text: "DEV 준비됨" })?.props.tone, "success");
+    assert.ok(view.find({ text: "HYPERTEXERP · DEV ***:1521/dev" }));
+    assert.equal(only(view.findAll({ type: "Card" })).label, "erp-gg");
+    assert.deepEqual(buttons(view), ["동기화", "재시작", "중지", "브라우저 열기 ↗", "새로고침", "브라우저", "중지"]);
+    assertClean(view);
+  });
+
+  test("선택기에서 고르면 runner.selectWorkspace를 보내고 답한 상태를 그린다", async () => {
+    const chosen = scenarios["bot-chat-prod-blocked"];
+    const { view, host } = await show(scenarios["bot-chat-picker"], { "runner.selectWorkspace": chosen });
+    await view.select({ type: "Select" }, MAIN_KEY);
+    assert.deepEqual(requestsOf(host, "runner.selectWorkspace"), [{ workspaceKey: MAIN_KEY }]);
+    assert.equal(view.valueOf({ type: "Select" }), MAIN_KEY);
+    assert.equal(view.find({ type: "Badge", text: "운영 DB 차단 예정" })?.props.tone, "danger");
+    assertClean(view);
+  });
+
+  test("고르지 못하면 이유를 보이고 보던 카드를 그대로 둔다", async () => {
+    const refused: ActionReply = { ok: false, code: "WORKSPACE_NOT_FOUND", message: "목록에 없습니다" };
+    const { view } = await show(scenarios["bot-chat-picker"], { "runner.selectWorkspace": refused });
+    await view.select({ type: "Select" }, MAIN_KEY);
+    assert.ok(view.find({ type: "Callout", text: /목록에 없습니다/ }));
+    assert.equal(view.find({ type: "Badge", text: "DEV 준비됨" })?.props.tone, "success");
+  });
+
+  test("운영 DB 차단 예정·context.xml 없음이면 경고하고 기동을 막는다", async () => {
+    for (const [status, label, tone] of [
+      ["prod_blocked", "운영 DB 차단 예정", "danger"],
+      ["context_missing", "context.xml 없음", "warning"],
+    ] as const) {
+      const dbPreflight: DbPreflight = { status, label, detail: "사유" };
+      const { view, host } = await show(snapshot({ active: scenarios.stopped.active, selected: selectedOf(erp(stoppedInstance()), dbPreflight) }));
+      assert.equal(view.find({ type: "Badge", text: label })?.props.tone, tone);
+      const warning = view.find({ type: "Callout", text: /기동을 거절할 설정/ });
+      assert.deepEqual([warning?.props.tone, warning?.props.title], ["warning", label]);
+      for (const text of ["기동", "디버그 기동"]) assert.equal(view.find({ role: "button", text })?.disabled, true, text);
+      await assert.rejects(view.press({ text: "기동" }), /disabled/);
+      assert.deepEqual(requestsOf(host, "runner.start"), []);
+      assertClean(view);
+      await view.unmount();
+    }
+  });
+
+  test("차단 예정이어도 이미 실행 중인 인스턴스의 중지와 브라우저 열기는 막지 않는다", async () => {
+    const blocked: DbPreflight = { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "" };
+    const { view, host } = await show(botChatSelecting(blocked));
+    assert.equal(inCard(view, /중지/).disabled, false);
+    assert.equal(inCard(view, /브라우저 열기/).disabled, false);
+    await view.press(inCard(view, /중지/));
+    await view.press(inCard(view, /중지/));
+    assert.equal(requestsOf(host, "runner.stop").length, 1);
+    await view.press(inCard(view, /브라우저 열기/));
+    assert.equal(host.callsOf("shell.openExternal").length, 1);
+  });
+
+  test("DB 사전 진단 상태마다 배지 색이 정해져 있고 확인 중·설정 문제에는 기동을 막지 않는다", async () => {
+    const tones = {
+      checking: "neutral",
+      dev_ready: "success",
+      prod_blocked: "danger",
+      context_missing: "warning",
+      config_issue: "warning",
+      unknown: "warning",
+    } as const;
+    for (const [status, tone] of Object.entries(tones)) {
+      const dbPreflight = { status, label: `라벨-${status}`, detail: "" } as DbPreflight;
+      const { view } = await show(snapshot({ active: scenarios.stopped.active, selected: selectedOf(erp(null), dbPreflight) }));
+      assert.equal(view.find({ type: "Badge", text: `라벨-${status}` })?.props.tone, tone, status);
+      const blocks = status === "prod_blocked" || status === "context_missing";
+      assert.equal(view.find({ role: "button", text: "기동" })?.disabled, blocks, status);
+      await view.unmount();
+    }
+  });
+
+  test("로컬 ERP가 하나도 잡히지 않아도 목록이 잘렸거나 읽지 못했다는 안내를 보인다", async () => {
+    for (const [patch, text] of [
+      [{ workspacesTruncated: true }, /목록이 잘려/],
+      [{ workspacesError: "작업공간 목록을 읽지 못했습니다. 새로고침해 다시 시도하세요." }, /목록을 읽지 못했습니다/],
+    ] as const) {
+      const { view } = await show({ ...scenarios["non-erp"], ...patch });
+      assert.ok(view.find({ type: "EmptyState", label: "열려 있는 로컬 ERP 작업트리가 없습니다" }));
+      assert.equal(view.find({ type: "Callout", text })?.props.tone, "warning");
+      assertClean(view);
+      await view.unmount();
+    }
+  });
+
+  test("목록이 잘렸거나 선택기 한도를 넘으면 짧게 알린다", async () => {
+    const state = { ...botChatSelecting(DEV_READY), workspacesTruncated: true, workspacesTotal: 60 };
+    const { view } = await show(state);
+    assert.ok(view.find({ type: "Callout", text: /목록이 잘려/ }));
+    assert.ok(view.find({ text: /외 58개/ }));
+    assertClean(view);
   });
 });
 
@@ -420,6 +533,116 @@ describe("가시성", () => {
     const { view, host } = await show(scenarios.running);
     await view.post("runner.changed", scenarios.stopped);
     assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: true }]);
+  });
+
+  test("보임 알림이 실패하면 다음 갱신에서 다시 알린다", async () => {
+    let attempts = 0;
+    const { view, host } = await show(scenarios.running, {
+      "runner.visibility": () => {
+        attempts++;
+        if (attempts === 1) throw hostError("unavailable", "worker가 아직 없습니다");
+        return null;
+      },
+    });
+    await view.settled();
+    await view.press({ text: "새로고침" });
+    await view.settled();
+    assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: true }]);
+    await view.rerender();
+    assert.equal(requestsOf(host, "runner.visibility").length, 2);
+  });
+
+  test("숨김 알림을 보내는 동안 다시 보이면 끝난 뒤 마지막 값인 보임을 다시 알린다", async () => {
+    let shown: TestPanel | null = null;
+    let holding = false;
+    const { view, host } = await show(scenarios.running, {
+      "runner.visibility": ({ visible }: { visible: boolean }) => {
+        if (!holding || visible) return null;
+        holding = false;
+        return new Promise<null>((resolve) => {
+          setTimeout(() => {
+            void shown?.setVisible(true);
+            setTimeout(() => resolve(null), 20);
+          }, 20);
+        });
+      },
+    });
+    shown = view;
+    await view.settled();
+    holding = true;
+    await view.setVisible(false);
+    for (let wait = 0; wait < 50 && requestsOf(host, "runner.visibility").length < 3; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await view.settled();
+    assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: false }, { visible: true }]);
+  });
+
+  test("숨김 알림이 걸린 동안 다시 보였다가 패널을 닫으면 늦은 답 뒤에도 보임을 다시 보내지 않는다", async () => {
+    let shown: TestPanel | null = null;
+    let holding = false;
+    const { view: opened, host } = await show(scenarios.running, {
+      "runner.visibility": ({ visible }: { visible: boolean }) => {
+        if (!holding || visible) return null;
+        holding = false;
+        return new Promise<null>((resolve) => {
+          setTimeout(() => {
+            void shown?.setVisible(true);
+            setTimeout(() => {
+              void shown?.unmount();
+              setTimeout(() => resolve(null), 20);
+            }, 20);
+          }, 20);
+        });
+      },
+    });
+    shown = opened;
+    await opened.settled();
+    holding = true;
+    await opened.setVisible(false);
+    view = null;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const sent = requestsOf(host, "runner.visibility");
+    assert.deepEqual(sent.at(-1), { visible: false });
+    assert.deepEqual(sent.slice(2), sent.slice(2).filter((input) => !(input as { visible: boolean }).visible));
+    assert.deepEqual(sent.slice(0, 2), [{ visible: true }, { visible: false }]);
+  });
+
+  test("숨김이 이미 전달됐으면 패널을 닫아도 숨김을 다시 보내지 않는다", async () => {
+    const { view: opened, host } = await show(scenarios.running);
+    await opened.settled();
+    await opened.setVisible(false);
+    await opened.settled();
+    assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: false }]);
+    await opened.unmount();
+    view = null;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: false }]);
+  });
+
+  test("앞선 보임 알림이 실패하면 그동안 바뀐 최신 값을 바로 보낸다", async () => {
+    let shown: TestPanel | null = null;
+    let calls = 0;
+    const { view: opened, host } = await show(scenarios.running, {
+      "runner.visibility": () => {
+        calls++;
+        if (calls !== 2) return null;
+        return new Promise<null>((_resolve, reject) => {
+          setTimeout(() => {
+            void shown?.setVisible(false);
+            setTimeout(() => reject(hostError("unavailable", "worker가 바쁩니다")), 20);
+          }, 20);
+        });
+      },
+    });
+    shown = opened;
+    await opened.settled();
+    await opened.post("runner.changed", scenarios.running);
+    for (let wait = 0; wait < 50 && requestsOf(host, "runner.visibility").length < 3; wait++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await opened.settled();
+    assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: true }, { visible: false }]);
   });
 
   test("패널을 닫으면 보이지 않는다고 알린다", async () => {

@@ -3,7 +3,12 @@ import { scenarios } from "./panel.fixtures.ts";
 import type { RunnerSnapshot } from "./protocol.ts";
 
 const scene = (snapshot: RunnerSnapshot) => ({
-  requests: { "runner.snapshot": snapshot, "runner.refresh": snapshot, "runner.visibility": null },
+  requests: {
+    "runner.snapshot": snapshot,
+    "runner.refresh": snapshot,
+    "runner.selectWorkspace": snapshot,
+    "runner.visibility": null,
+  },
 });
 
 export default defineCheck({
@@ -13,4 +18,6 @@ export default defineCheck({
   running: scene(scenarios.running),
   error: scene(scenarios.error),
   "non-erp": scene(scenarios["non-erp"]),
+  "bot-chat-picker": scene(scenarios["bot-chat-picker"]),
+  "bot-chat-prod-blocked": scene(scenarios["bot-chat-prod-blocked"]),
 });

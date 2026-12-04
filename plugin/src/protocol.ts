@@ -33,6 +33,10 @@ export type InstanceDetail = InstanceSummary & {
   lastError: ErrorInfo | null;
 };
 
+export type InstanceCore = Omit<InstanceSummary, "displayPath" | "workspaceName">;
+
+export type CardInstance = Omit<InstanceDetail, "displayPath" | "workspaceName">;
+
 export type ActiveWorkspace =
   | {
       kind: "erp";
@@ -63,6 +67,40 @@ export type ActiveWorkspace =
     }
   | { kind: "none"; workspacePath: null; workspaceKey: null; displayName: null; branch: null; erpType: null; instance: null };
 
+export type DbPreflightStatus =
+  | "checking"
+  | "dev_ready"
+  | "prod_blocked"
+  | "context_missing"
+  | "config_issue"
+  | "unknown";
+
+/** 기동 전에 doctor --json으로 본 DB 설정 판정. detail은 가린 요약이다. */
+export type DbPreflight = {
+  status: DbPreflightStatus;
+  label: string;
+  detail: string;
+};
+
+export type WorkspaceOption = {
+  workspaceKey: string;
+  label: string;
+  displayName: string;
+  branch: string | null;
+  running: boolean;
+  httpPort: number | null;
+};
+
+/** 패널 카드와 카드 명령의 대상. 활성 워크트리가 ERP가 아니어도 고를 수 있다. */
+export type SelectedWorkspace = {
+  workspaceKey: string;
+  displayName: string;
+  branch: string | null;
+  erpType: ErpType;
+  instance: CardInstance | null;
+  dbPreflight: DbPreflight;
+};
+
 export type ActionKind = "start" | "stop" | "restart" | "sync";
 
 export type PendingAction = { actionId: string; kind: ActionKind; workspaceKey: string };
@@ -78,6 +116,14 @@ export type ActionNotice = {
 
 export type RunnerSnapshot = {
   active: ActiveWorkspace;
+  /** 이 컴퓨터에 열린 erp-gg 작업트리. 표시 한도 안의 것만 싣고 전체 수는 workspacesTotal에 있다. */
+  workspaces: WorkspaceOption[];
+  workspacesTotal: number;
+  /** workspace.list가 잘려 빠진 작업트리가 있을 수 있다. */
+  workspacesTruncated: boolean;
+  /** workspace.list를 읽지 못해 작업트리가 하나도 없는 것처럼 보인다. */
+  workspacesError: string | null;
+  selected: SelectedWorkspace | null;
   /** 표시 한도와 전송 예산 안의 행. 전체 수는 totals에 있다. */
   instances: InstanceSummary[];
   /** 행을 자르기 전 전체에서 센 값 */
@@ -102,7 +148,7 @@ export type ActionReply =
 export type Control = "start" | "busy" | "serve" | "stop-only" | "unverified";
 
 /** 패널이 그릴 버튼과 worker가 받아들일 명령을 정하는 단 하나의 판정 */
-export function controlOf(instance: InstanceSummary | null, pending: boolean): Control {
+export function controlOf(instance: InstanceCore | null, pending: boolean): Control {
   if (pending || instance?.transitioning) return "busy";
   if (instance === null) return "start";
   if (!instance.stateReadable) return "unverified";
@@ -110,7 +156,7 @@ export function controlOf(instance: InstanceSummary | null, pending: boolean): C
   return instance.alive ? "stop-only" : "start";
 }
 
-export function isActive(instance: InstanceSummary): boolean {
+export function isActive(instance: InstanceCore): boolean {
   return instance.alive || instance.status === "starting";
 }
 
@@ -137,11 +183,13 @@ declare module "orca" {
   interface PluginRequests {
     "runner.snapshot": { output: RunnerSnapshot };
     "runner.refresh": { output: RunnerSnapshot };
+    /** 지금 로컬 ERP 목록에 없는 키는 실패로 답하고, 고르면 바뀐 상태를 답한다. */
+    "runner.selectWorkspace": { input: { workspaceKey: string }; output: ActionReply | RunnerSnapshot };
     "runner.start": { input: { workspaceKey: string; debug: boolean }; output: ActionReply };
-    /** 현재 워크트리 카드에서만 부르므로 활성 워크트리와도 대조한다. */
+    /** 선택한 작업트리 카드에서만 부르므로 선택과도 대조한다. */
     "runner.restart": { input: ActionTarget; output: ActionReply };
     "runner.sync": { input: ActionTarget; output: ActionReply };
-    /** from이 card면 활성 워크트리와도 대조하고, list면 삭제된 워크트리의 인스턴스도 중지할 수 있다. */
+    /** from이 card면 선택한 작업트리와도 대조하고, list면 삭제된 워크트리의 인스턴스도 중지할 수 있다. */
     "runner.stop": { input: ActionTarget & { from: "card" | "list" }; output: ActionReply };
     "runner.visibility": { input: { visible: boolean } };
   }

@@ -1,9 +1,11 @@
-import type { ActiveWorkspace, InstanceSummary, RunnerSnapshot } from "./protocol.ts";
+import type { InstanceSummary, RunnerSnapshot, WorkspaceOption } from "./protocol.ts";
 
 /** Orca는 패널 이벤트 하나를 256KiB까지 받는다. */
 const SNAPSHOT_BYTES = 200 * 1024;
 const ACTIVITY_BYTES = 24 * 1024;
+const WORKSPACES_BYTES = 48 * 1024;
 const MAX_ROWS = 50;
+export const MAX_WORKSPACES = 50;
 
 export const MAX_LABEL_BYTES = 256;
 export const MAX_DISPLAY_PATH_BYTES = 512;
@@ -66,16 +68,25 @@ function withinBytes<T>(items: readonly T[], maxBytes: number): T[] {
   });
 }
 
-function currentFirst<T extends { workspaceKey: string }>(items: readonly T[], active: ActiveWorkspace): T[] {
-  const isCurrent = (item: T) => item.workspaceKey === active.workspaceKey;
+function currentFirst<T extends { workspaceKey: string }>(items: readonly T[], current: string | null): T[] {
+  const isCurrent = (item: T) => item.workspaceKey === current;
   return [...items.filter(isCurrent), ...items.filter((item) => !isCurrent(item))];
 }
 
+function fitOptionsKeepingChosen(options: readonly WorkspaceOption[], current: string | null): WorkspaceOption[] {
+  const fitted = withinBytes(options.slice(0, MAX_WORKSPACES), WORKSPACES_BYTES);
+  const chosen = options.find(({ workspaceKey }) => workspaceKey === current);
+  if (chosen === undefined || fitted.includes(chosen)) return fitted;
+  return [...fitted.slice(0, -1), chosen];
+}
+
 export function fitSnapshot(content: RunnerSnapshot, rows: readonly InstanceSummary[]): RunnerSnapshot {
+  const current = content.selected?.workspaceKey ?? null;
   const base: RunnerSnapshot = {
     ...content,
-    pending: withinBytes(currentFirst(content.pending, content.active), ACTIVITY_BYTES),
-    notices: withinBytes(currentFirst(content.notices, content.active), ACTIVITY_BYTES),
+    workspaces: fitOptionsKeepingChosen(content.workspaces, current),
+    pending: withinBytes(currentFirst(content.pending, current), ACTIVITY_BYTES),
+    notices: withinBytes(currentFirst(content.notices, current), ACTIVITY_BYTES),
     instances: [],
   };
   return { ...base, instances: withinBytes(rows.slice(0, MAX_ROWS), SNAPSHOT_BYTES - jsonBytes(base)) };

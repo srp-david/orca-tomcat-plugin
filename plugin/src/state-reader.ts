@@ -13,7 +13,7 @@ import {
   MAX_MESSAGE_BYTES,
   MAX_URL_BYTES,
 } from "./budget.ts";
-import { isInstanceId, isInstanceState, type InstanceState, type InstanceStatus } from "./contract.ts";
+import { isInstanceId, isInstanceState, type DbTarget, type InstanceState, type InstanceStatus } from "./contract.ts";
 import { openableUrlOf, type InstanceDetail, type InstanceSummary } from "./protocol.ts";
 import { workspaceKeyOf } from "./workspace-key.ts";
 
@@ -180,8 +180,14 @@ async function judge(otrRoot: string, state: InstanceState, now: number, signal:
 function mask(text: string): string {
   return text
     .replace(/\bjdbc:[^\s"'<>]+/gi, "jdbc:***")
+    .replace(/\b(UnknownHostException:\s*)\S+/g, "$1***")
     .replace(/\b((?:user(?:name)?|passw(?:or)?d|pwd)\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1***")
+    .replace(/\b[0-9a-f]{64}\b/gi, "***")
     .replace(/\b(?!127\.0\.0\.1\b)\d{1,3}(?:\.\d{1,3}){3}\b/g, "***");
+}
+
+function dbText(dbSummary: readonly DbTarget[]): string {
+  return clampList(dbSummary.map(({ name, target }) => clampText(mask(`${name} · ${target}`), MAX_LABEL_BYTES)));
 }
 
 /** worker 안에만 두는 값. */
@@ -238,7 +244,7 @@ export async function toView(
     ports: state.ports,
     url: clampText(state.url, MAX_FACT_BYTES),
     openableUrl: ready && fitsLink ? openableUrlOf(state.url, state.ports.http) : null,
-    db: clampList(state.dbSummary.map(({ name, target }) => clampText(mask(`${name} · ${target}`), MAX_LABEL_BYTES))),
+    db: dbText(state.dbSummary),
     logPath: clampPath(state.logs.stdout, MAX_FACT_BYTES),
     httpPort: state.ports.http,
     lastError: state.lastError === null ? null : { code: state.lastError.code, message: clampText(mask(state.lastError.message), MAX_MESSAGE_BYTES) },

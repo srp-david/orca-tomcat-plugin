@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { RunnerCommand } from "./adapter/allowlist.ts";
-import type { RunnerClient, RunnerExit } from "./adapter/runner-client.ts";
+import { parseEnvelope, type RunnerClient, type RunnerExit } from "./adapter/runner-client.ts";
 import { clampPath, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
-import { isEnvelope, isInstanceId, type Envelope } from "./contract.ts";
-import type { FocusTicket, Inspection } from "./monitor.ts";
+import { isInstanceId } from "./contract.ts";
+import type { Inspection, Scope, Ticket, Workspace } from "./monitor.ts";
 import {
   controlOf,
   type ActionKind,
@@ -16,14 +16,12 @@ import {
 } from "./protocol.ts";
 import type { TrackedInstance } from "./state-reader.ts";
 
-type Workspace = { workspaceKey: string; workspacePath: string };
-type Origin = "card" | "list";
-
 export interface Actions {
   start(input: unknown): Promise<ActionReply>;
   restart(input: unknown): Promise<ActionReply>;
   sync(input: unknown): Promise<ActionReply>;
   stop(input: unknown): Promise<ActionReply>;
+  selectWorkspace(input: unknown): Promise<ActionReply | RunnerSnapshot>;
   runCurrent(kind: "start" | "startDebug" | "stop" | "restart"): Promise<string>;
   activity(): { pending: PendingAction[]; notices: ActionNotice[] };
   dispose(): void;
@@ -35,7 +33,9 @@ export interface ActionsInput {
   refreshWorkspaceAndStates(): Promise<RunnerSnapshot>;
   inspectOnDisk(id: string): Promise<Inspection>;
   find(workspaceKey: string): TrackedInstance | null;
-  takeFocusTicket(): FocusTicket;
+  workspaceOf(scope: Scope): Workspace | null;
+  takeTicket(scope: Scope): Ticket;
+  selectWorkspace(workspaceKey: string): Promise<RunnerSnapshot | null>;
 }
 
 const ALLOWED: Record<ActionKind, readonly Control[]> = {
@@ -50,6 +50,8 @@ const refuse = (code: string, message: string): ActionReply => ({ ok: false, cod
 const INVALID = refuse("INVALID_INPUT", "요청 형식이 올바르지 않습니다.");
 const STALE = refuse("STALE_TARGET", "보고 있던 대상이 바뀌어 실행하지 않았습니다. 새 상태를 확인한 뒤 다시 누르세요.");
 const UNREADABLE = refuse("STATE_UNREADABLE", "대상의 state.json을 확인하지 못해 실행하지 않았습니다.");
+const NOT_ERP = "지원하는 로컬 ERP 워크트리가 아닙니다. Tomcat 패널에서 작업트리를 선택해 실행하세요.";
+const NOT_LISTED = refuse("WORKSPACE_NOT_FOUND", "열려 있는 로컬 ERP 작업트리 목록에 없습니다. 새로고침한 뒤 다시 고르세요.");
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -62,17 +64,8 @@ function parseTarget(input: unknown): ActionTarget | null {
   return { workspaceKey, instanceId, instanceUuid };
 }
 
-function parseEnvelope(stdout: string | null): Envelope | null {
-  if (stdout === null) return null;
-  try {
-    const parsed: unknown = JSON.parse(stdout);
-    return isEnvelope(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-export function createActions({ client, refreshStates, refreshWorkspaceAndStates, inspectOnDisk, find, takeFocusTicket }: ActionsInput): Actions {
+export function createActions(input: ActionsInput): Actions {
+  const { client, refreshStates, refreshWorkspaceAndStates, inspectOnDisk, find, workspaceOf, takeTicket } = input;
   const pending = new Map<string, PendingAction>();
   const notices = new Map<string, ActionNotice>();
   let disposed = false;
@@ -116,19 +109,19 @@ export function createActions({ client, refreshStates, refreshWorkspaceAndStates
   async function onInstance(
     kind: "stop" | "restart" | "sync",
     target: ActionTarget,
-    origin: Origin,
-    focus: FocusTicket,
+    scope: Scope | "list",
+    ticket: Ticket,
   ): Promise<ActionReply> {
-    const { active } = await refreshWorkspaceAndStates();
-    if (origin === "card" && active.workspaceKey !== target.workspaceKey) return STALE;
+    await refreshWorkspaceAndStates();
+    if (scope !== "list" && workspaceOf(scope)?.workspaceKey !== target.workspaceKey) return STALE;
     const inspection = await inspectOnDisk(target.instanceId);
     if (inspection.kind === "unreadable") return UNREADABLE;
     if (inspection.kind !== "ok") return STALE;
     const { view: instance } = inspection;
     if (instance.instanceUuid !== target.instanceUuid || instance.workspaceKey !== target.workspaceKey) return STALE;
-    if (origin === "card") {
-      const confirmed = await focus.reconfirm();
-      if (!confirmed.neverLeft(target.workspaceKey)) return STALE;
+    if (scope !== "list") {
+      const confirmed = await ticket.reconfirm();
+      if (!confirmed.holds(target.workspaceKey)) return STALE;
     }
     if (!inspection.isUnchanged()) return STALE;
     const command: RunnerCommand =
@@ -136,46 +129,57 @@ export function createActions({ client, refreshStates, refreshWorkspaceAndStates
     return launch(kind, instance, instance, command);
   }
 
-  async function startAt(workspaceKey: string, debug: boolean, focus: FocusTicket): Promise<ActionReply> {
-    const { active } = await refreshWorkspaceAndStates();
-    if (active.kind !== "erp" || active.workspaceKey !== workspaceKey) return STALE;
-    const confirmed = await focus.reconfirm();
-    if (!confirmed.neverLeft(workspaceKey)) return STALE;
-    return launch("start", active, find(workspaceKey), {
+  async function startAt(workspaceKey: string, debug: boolean, scope: Scope, ticket: Ticket): Promise<ActionReply> {
+    await refreshWorkspaceAndStates();
+    const workspace = workspaceOf(scope);
+    if (workspace === null || workspace.workspaceKey !== workspaceKey) return STALE;
+    const confirmed = await ticket.reconfirm();
+    if (!confirmed.holds(workspaceKey)) return STALE;
+    return launch("start", workspace, find(workspaceKey), {
       kind: "start",
-      workspacePath: active.workspacePath,
+      workspacePath: workspace.workspacePath,
       debug,
     });
   }
 
   return {
-    async start(input) {
-      if (!isRecord(input) || typeof input.workspaceKey !== "string" || typeof input.debug !== "boolean") return INVALID;
-      return startAt(input.workspaceKey, input.debug, takeFocusTicket());
+    async start(request) {
+      const ticket = takeTicket("selected");
+      if (!isRecord(request) || typeof request.workspaceKey !== "string" || typeof request.debug !== "boolean") return INVALID;
+      return startAt(request.workspaceKey, request.debug, "selected", ticket);
     },
-    async restart(input) {
-      const target = parseTarget(input);
-      return target === null ? INVALID : onInstance("restart", target, "card", takeFocusTicket());
+    async restart(request) {
+      const ticket = takeTicket("selected");
+      const target = parseTarget(request);
+      return target === null ? INVALID : onInstance("restart", target, "selected", ticket);
     },
-    async sync(input) {
-      const target = parseTarget(input);
-      return target === null ? INVALID : onInstance("sync", target, "card", takeFocusTicket());
+    async sync(request) {
+      const ticket = takeTicket("selected");
+      const target = parseTarget(request);
+      return target === null ? INVALID : onInstance("sync", target, "selected", ticket);
     },
-    async stop(input) {
-      const target = parseTarget(input);
-      const from = isRecord(input) ? input.from : null;
+    async stop(request) {
+      const ticket = takeTicket("selected");
+      const target = parseTarget(request);
+      const from = isRecord(request) ? request.from : null;
       if (target === null || (from !== "card" && from !== "list")) return INVALID;
-      return onInstance("stop", target, from, takeFocusTicket());
+      return onInstance("stop", target, from === "card" ? "selected" : "list", ticket);
+    },
+    async selectWorkspace(request) {
+      if (!isRecord(request) || typeof request.workspaceKey !== "string" || !/^[0-9a-f]{64}$/.test(request.workspaceKey)) {
+        return INVALID;
+      }
+      return (await input.selectWorkspace(request.workspaceKey)) ?? NOT_LISTED;
     },
     async runCurrent(kind) {
-      const focus = takeFocusTicket();
+      const ticket = takeTicket("active");
       const { active } = await refreshWorkspaceAndStates();
-      if (active.kind !== "erp") return "지원하는 로컬 ERP 워크트리를 연 뒤 다시 실행하세요.";
+      if (active.kind !== "erp") return NOT_ERP;
       const isStart = kind === "start" || kind === "startDebug";
       if (!isStart && active.instance === null) return "이 워크트리에서 기동한 Tomcat이 없습니다.";
       const reply =
         isStart || active.instance === null
-          ? await startAt(active.workspaceKey, kind === "startDebug", focus)
+          ? await startAt(active.workspaceKey, kind === "startDebug", "active", ticket)
           : await onInstance(
               kind,
               {
@@ -183,8 +187,8 @@ export function createActions({ client, refreshStates, refreshWorkspaceAndStates
                 instanceId: active.instance.id,
                 instanceUuid: active.instance.instanceUuid,
               },
-              "card",
-              focus,
+              "active",
+              ticket,
             );
       return reply.ok ? `${active.displayName}: Tomcat ${LABELS[isStart ? "start" : kind]} 요청을 보냈습니다.` : reply.message;
     },

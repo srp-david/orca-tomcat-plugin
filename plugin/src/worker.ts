@@ -6,6 +6,7 @@ import { isRegularFile, locateCli, type CliLocation } from "./adapter/cli-locato
 import { findOrcaExe } from "./adapter/orca-exe.ts";
 import { createRunnerClient, type Spawn } from "./adapter/runner-client.ts";
 import { createActions, type Actions } from "./actions.ts";
+import { createDbPreview, type DbPreview } from "./db-preview.ts";
 import { createMonitor, type Clock, type Monitor } from "./monitor.ts";
 import { createPanelOpener, type OrcaResult } from "./open-panel.ts";
 import type { RunnerSnapshot } from "./protocol.ts";
@@ -24,6 +25,7 @@ export interface WorkerDeps {
 }
 
 const ORCA_TIMEOUT_MS = 10_000;
+const SELECTED_KEY = "selectedWorkspaceKey";
 
 const REAL_DEPS: WorkerDeps = {
   clock: {
@@ -68,8 +70,19 @@ async function readSettings(orca: OrcaWorkerApi): Promise<Settings> {
   };
 }
 
+async function readRemembered(orca: OrcaWorkerApi): Promise<string | null> {
+  try {
+    const value = await orca.storage.get(SELECTED_KEY);
+    return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
+  } catch (error) {
+    orca.log(`마지막으로 고른 작업트리를 읽지 못했습니다: ${String(error)}`);
+    return null;
+  }
+}
+
 interface Session {
   actions: Actions;
+  preview: DbPreview;
   monitor: Monitor;
   disposables: Disposable[];
 }
@@ -99,13 +112,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await statusBar.show(snapshot);
   }
 
+  const client = createRunnerClient({ locate, spawn, env, home, otrRoot, clock });
+  const preview = createDbPreview({ client, otrRoot, preflightChanged: () => void monitor.refreshStates() });
   const actions = createActions({
-    client: createRunnerClient({ locate, spawn, env, home, otrRoot }),
+    client,
     refreshStates: () => monitor.refreshStates(),
     refreshWorkspaceAndStates: () => monitor.refreshWorkspaceAndStates(),
     inspectOnDisk: (id) => monitor.inspectOnDisk(id),
     find: (workspaceKey) => monitor.find(workspaceKey),
-    takeFocusTicket: () => monitor.takeFocusTicket(),
+    workspaceOf: (scope) => monitor.workspaceOf(scope),
+    takeTicket: (scope) => monitor.takeTicket(scope),
+    selectWorkspace: (workspaceKey) => monitor.selectWorkspace(workspaceKey),
   });
   const monitor = createMonitor({
     host: orca.host,
@@ -119,6 +136,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     activity: actions.activity,
     publish,
     log: (message) => orca.log(message),
+    remembered: await readRemembered(orca),
+    remember: (workspaceKey) => orca.storage.set(SELECTED_KEY, workspaceKey),
+    preflightOf: (workspaceKey) => preview.preflightOf(workspaceKey),
+    diagnose: (workspace, kind) => (kind === "force" ? preview.recheck(workspace) : preview.check(workspace)),
+    selectionChanged: (workspaceKey) => preview.retargetWithoutDiagnosis(workspaceKey),
   });
 
   const openPanel = createPanelOpener({
@@ -130,10 +152,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
   session = {
     actions,
+    preview,
     monitor,
     disposables: [
       orca.panels.handle("runner.snapshot", () => monitor.settledSnapshot()),
-      orca.panels.handle("runner.refresh", () => monitor.refreshWorkspaceAndStates()),
+      orca.panels.handle("runner.refresh", () => monitor.refreshAndRecheck()),
+      orca.panels.handle("runner.selectWorkspace", (input) => actions.selectWorkspace(input)),
       orca.panels.handle("runner.start", (input) => actions.start(input)),
       orca.panels.handle("runner.restart", (input) => actions.restart(input)),
       orca.panels.handle("runner.sync", (input) => actions.sync(input)),
@@ -170,6 +194,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
 export function deactivate(): void {
   session?.actions.dispose();
+  session?.preview.dispose();
   session?.monitor.dispose();
   for (const disposable of session?.disposables ?? []) disposable.dispose();
   session = null;

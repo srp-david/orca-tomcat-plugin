@@ -4,7 +4,8 @@ export type RunnerCommand =
   | { kind: "start"; workspacePath: string; debug: boolean }
   | { kind: "restart"; workspacePath: string }
   | { kind: "sync"; workspacePath: string }
-  | { kind: "stop"; instanceId: string };
+  | { kind: "stop"; instanceId: string }
+  | { kind: "doctor"; workspacePath: string };
 
 export type OrcaCommand = { kind: "plugin.list" } | { kind: "plugin.open"; key: string };
 
@@ -42,6 +43,10 @@ const RUNNER: Shapes<RunnerCommand> = {
   stop: {
     fields: { instanceId: matches(/^[0-9a-f]{12}$/) },
     args: ({ instanceId }) => ["stop", "--id", instanceId, "--json"],
+  },
+  doctor: {
+    fields: { workspacePath: isLocalPath },
+    args: ({ workspacePath }) => ["doctor", "--workspace", workspacePath, "--json"],
   },
 };
 
