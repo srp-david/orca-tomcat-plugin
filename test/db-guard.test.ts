@@ -1,0 +1,227 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import type { AllowedDevDatabase } from "../src/config.ts";
+import { guardDatabases, inspectSfwConf, resolveContextXml } from "../src/db-guard.ts";
+import { OtrError } from "../src/errors.ts";
+
+const DEV_HOST = "192.0.2.10";
+const PROD_HOST = "198.51.100.20";
+const PASSWORD = "fake-password";
+const allowed: AllowedDevDatabase[] = [
+  { name: "fake-dev", type: "oracle", host: DEV_HOST, port: 1521, sid: "dev" },
+];
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "otr-guard-"));
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const DEV_URL = `jdbc:oracle:thin:@${DEV_HOST}:1521:DEV`;
+
+function resource(name: string, url: string, extra = ""): string {
+  return `<Resource name="${name}" auth="Container" type="javax.sql.DataSource"
+      driverClassName="oracle.jdbc.OracleDriver" url="${url}"
+      username="fake-user" password="${PASSWORD}" maxActive="20" maxIdle="10" maxWait="-1"${extra}/>`;
+}
+const context = (...body: string[]) => `<Context reloadable="true">\n${body.join("\n")}\n</Context>`;
+
+const WS_CONNECTIONS = `<ws_connections>
+  <conn id="HYPERTEXERP" type="ORACLE" default="true"/>
+  <conn id="FACTORY" type="ORACLE"/>
+</ws_connections>`;
+const sfw = (body = "") => `<?xml version="1.0" encoding="utf-8"?>
+<config>
+  <variables>
+    <variable id="SERVER_TYPE" type="SERVER"><![CDATA[DEV]]></variable><!-- PROD OR DEV do not delete -->
+    <variable id="UPLOAD_DIR" type="USER"><![CDATA[\${app.root}/upload]]></variable>
+  </variables>
+  ${WS_CONNECTIONS}
+  ${body}
+</config>`;
+
+function guard(contextXml: string, sfwConfXml = sfw()) {
+  return guardDatabases({ contextXml: Buffer.from(contextXml), sfwConfXml: Buffer.from(sfwConfXml), allowed });
+}
+
+function blockedWith(code: string, run: () => unknown): OtrError {
+  let caught: unknown;
+  assert.throws(run, (error) => {
+    caught = error;
+    return error instanceof OtrError && error.code === code;
+  }, `기대한 코드: ${code}`);
+  return caught as OtrError;
+}
+
+const bothDev = context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", `jdbc:oracle:thin:@${DEV_HOST}:1521:dev`));
+
+test("SID 대소문자가 섞여도 DEV로 판정하고 요약을 마스킹한다", () => {
+  const report = guard(bothDev);
+  assert.deepEqual(report.dbSummary, [
+    { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+    { name: "FACTORY", source: "context.xml", target: "DEV ***:1521/dev" },
+  ]);
+  assert.deepEqual(report.warnings, []);
+});
+
+test("검사한 <Resource> 바이트를 그대로 넘기고 주석과 Context 속성은 넘기지 않는다", () => {
+  const dev = resource("HYPERTEXERP", DEV_URL);
+  const report = guard(
+    context(
+      `<!-- REAL DB\n${resource("HYPERTEXERP", `jdbc:oracle:thin:@${PROD_HOST}:1521:prod1`)} -->`,
+      dev,
+      `<!--     ${resource("FACTORY", `jdbc:oracle:thin:@${PROD_HOST}:1521:prod2`)}-->`,
+      resource("FACTORY", DEV_URL),
+    ),
+  );
+  assert.equal(report.resources.length, 2);
+  assert.equal(report.resources[0]!.xml, dev);
+  assert.doesNotMatch(report.resources.map((entry) => entry.xml).join(""), new RegExp(PROD_HOST.replaceAll(".", "\\.")));
+});
+
+test("주석에 DEV가 있어도 활성 Resource가 운영이면 막는다", () => {
+  blockedWith("PROD_DB_BLOCKED", () =>
+    guard(
+      context(
+        `<!-- DEV DB ${resource("HYPERTEXERP", DEV_URL)} -->`,
+        resource("HYPERTEXERP", `jdbc:oracle:thin:@${PROD_HOST}:1521:prod1`),
+        resource("FACTORY", DEV_URL),
+      ),
+    ),
+  );
+});
+
+test("host·port·SID 중 하나라도 다르면 운영으로 막는다", () => {
+  for (const url of [
+    `jdbc:oracle:thin:@${PROD_HOST}:1521:dev`,
+    `jdbc:oracle:thin:@${DEV_HOST}:1522:dev`,
+    `jdbc:oracle:thin:@${DEV_HOST}:1521:prod1`,
+    `jdbc:oracle:thin:@${DEV_HOST}:1521:dev2`,
+  ]) {
+    blockedWith("PROD_DB_BLOCKED", () => guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", url))));
+  }
+});
+
+test("이름과 관계없이 추가 Resource 하나만 운영이어도 막는다", () => {
+  blockedWith("PROD_DB_BLOCKED", () =>
+    guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", DEV_URL), resource("EXTRA", `jdbc:oracle:thin:@${PROD_HOST}:1521:prod1`))),
+  );
+});
+
+test("해석할 수 없는 접속은 URL_UNRECOGNIZED로 막는다", () => {
+  for (const url of [
+    "jdbc:oracle:thin:@DEVALIAS",
+    `jdbc:oracle:thin:@//${DEV_HOST}:1521/dev`,
+    `jdbc:oracle:thin:@${DEV_HOST}:1521/dev`,
+    `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${DEV_HOST})(PORT=1521))(CONNECT_DATA=(SID=dev)))`,
+    `jdbc:oracle:thin:fake-user/${PASSWORD}@${DEV_HOST}:1521:dev`,
+    `jdbc:oracle:oci:@${DEV_HOST}:1521:dev`,
+    `jdbc:sqlserver://${DEV_HOST}:1433;DataBaseName=dev`,
+    `jdbc:mysql://${DEV_HOST}:3306/dev`,
+    "jdbc:oracle:thin:@${db.host}:1521:dev",
+    `jdbc:oracle:thin:@${DEV_HOST}:1521:dev?x=1`,
+    "",
+  ]) {
+    blockedWith("URL_UNRECOGNIZED", () => guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", url))));
+  }
+});
+
+test("ResourceLink, DataSource가 아닌 Resource, 접속을 바꿀 수 있는 속성은 막는다", () => {
+  for (const extra of [
+    `<ResourceLink name="FACTORY" global="FACTORY" type="javax.sql.DataSource"/>`,
+    `<Resource name="mail/Session" type="javax.mail.Session" mail.smtp.host="${DEV_HOST}"/>`,
+    resource("X", DEV_URL, ` connectionProperties="a=b"`),
+    resource("X", DEV_URL, ` factory="fake.Factory"`),
+    resource("X", DEV_URL).replace("oracle.jdbc.OracleDriver", "fake.Driver"),
+  ]) {
+    blockedWith("URL_UNRECOGNIZED", () =>
+      guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", DEV_URL), extra)),
+    );
+  }
+});
+
+test("sfw_conf.xml의 ud_connections 직접 연결도 검사한다", () => {
+  const conn = (url: string) => `<ud_connections><conn id="DIRECT" type="javax.sql.DataSource"
+      driverClassName="oracle.jdbc.OracleDriver" url="${url}" username="fake-user" password="${PASSWORD}"/></ud_connections>`;
+  blockedWith("PROD_DB_BLOCKED", () => guard(bothDev, sfw(conn(`jdbc:oracle:thin:@${PROD_HOST}:1521:prod1`))));
+  blockedWith("URL_UNRECOGNIZED", () => guard(bothDev, sfw(conn(`jdbc:sqlserver://${DEV_HOST}:1433;DataBaseName=dev`))));
+  blockedWith("URL_UNRECOGNIZED", () => guard(bothDev, sfw(`<ud_connections><conn id="DIRECT"/></ud_connections>`)));
+  blockedWith("URL_UNRECOGNIZED", () =>
+    guard(bothDev, sfw(`<variable id="X"><![CDATA[jdbc:oracle:thin:@${PROD_HOST}:1521:prod1]]></variable>`)),
+  );
+  assert.deepEqual(guard(bothDev, sfw(conn(DEV_URL))).dbSummary.at(-1), {
+    name: "DIRECT",
+    source: "sfw_conf.xml",
+    target: "DEV ***:1521/dev",
+  });
+  guard(bothDev, sfw(`<!-- ${conn(`jdbc:oracle:thin:@${PROD_HOST}:1521:prod1`)} -->`));
+});
+
+test("CDATA 안의 주석 기호로 활성 연결을 숨길 수 없다", () => {
+  const hidden = `<a><![CDATA[<!--]]></a><ud_connections><conn id="H" url="jdbc:oracle:thin:@${PROD_HOST}:1521:prod1"/></ud_connections><a><![CDATA[-->]]></a>`;
+  blockedWith("PROD_DB_BLOCKED", () => guard(bothDev, sfw(hidden)));
+});
+
+test("DTD와 엔티티 선언은 거부한다", () => {
+  const prologs = [
+    `<!DOCTYPE Context SYSTEM "file:///c:/fake.dtd">`,
+    `<!DOCTYPE Context [<!ENTITY xxe SYSTEM "file:///c:/fake.txt">]>`,
+    `<!ENTITY xxe "x">`,
+  ];
+  for (const prolog of prologs) {
+    blockedWith("XML_REJECTED", () => guard(prolog + bothDev));
+    blockedWith("XML_REJECTED", () => guard(bothDev, prolog + sfw()));
+  }
+});
+
+test("구조가 깨졌거나 UTF-8이 아닌 XML은 거부한다", () => {
+  for (const broken of ["<Context>", "<Context><!-- </Context>", `<Context a="1" a="2"/>`, "<Context>&unknown;</Context>"]) {
+    blockedWith("XML_REJECTED", () => guard(broken));
+  }
+  blockedWith("XML_REJECTED", () =>
+    guardDatabases({ contextXml: Buffer.from(bothDev, "utf16le"), sfwConfXml: Buffer.from(sfw()), allowed }),
+  );
+  blockedWith("XML_REJECTED", () => guard(`<?xml version="1.0" encoding="UTF-16"?>${bothDev}`));
+});
+
+test("기본 JNDI가 없으면 막고 보조 JNDI가 없으면 경고한다", () => {
+  blockedWith("DEFAULT_JNDI_MISSING", () => guard(context(resource("FACTORY", DEV_URL))));
+  const report = guard(context(resource("HYPERTEXERP", DEV_URL)));
+  assert.equal(report.warnings.length, 1);
+  assert.match(report.warnings[0]!, /FACTORY/);
+});
+
+test("오류에 호스트·비밀번호·원본 URL을 싣지 않는다", () => {
+  const error = blockedWith("PROD_DB_BLOCKED", () =>
+    guard(context(resource("HYPERTEXERP", `jdbc:oracle:thin:@${PROD_HOST}:1521:prod1`), resource("FACTORY", "jdbc:oracle:thin:@DEVALIAS"))),
+  );
+  const text = JSON.stringify({ message: error.message, details: error.details, stack: error.stack });
+  for (const secret of [PROD_HOST, DEV_HOST, PASSWORD, "fake-user", "jdbc:", "DEVALIAS"]) {
+    assert.ok(!text.includes(secret), secret);
+  }
+});
+
+test("배포된 sfw_conf.xml만 다시 검사할 수 있다", () => {
+  assert.doesNotThrow(() => inspectSfwConf(Buffer.from(sfw()), allowed));
+  blockedWith("PROD_DB_BLOCKED", () =>
+    inspectSfwConf(
+      Buffer.from(sfw(`<ud_connections><conn id="D" url="jdbc:oracle:thin:@${PROD_HOST}:1521:prod1"/></ud_connections>`)),
+      allowed,
+    ),
+  );
+});
+
+test("워크트리에 context.xml이 없으면 다른 checkout을 찾지 않고 막는다", () => {
+  const main = path.join(tmp, "main");
+  const worktree = path.join(tmp, "worktree");
+  fs.mkdirSync(path.join(main, "src/main/webapp/META-INF"), { recursive: true });
+  fs.writeFileSync(path.join(main, "src/main/webapp/META-INF/context.xml"), bothDev);
+  fs.mkdirSync(path.join(worktree, "src/main/webapp/META-INF"), { recursive: true });
+  fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${main}/.git/worktrees/worktree`);
+  blockedWith("CONTEXT_XML_MISSING", () => resolveContextXml(worktree, null));
+  blockedWith("CONTEXT_XML_MISSING", () => resolveContextXml(main, path.join(tmp, "none.xml")));
+  assert.equal(
+    resolveContextXml(main, null),
+    path.join(main, "src", "main", "webapp", "META-INF", "context.xml"),
+  );
+});

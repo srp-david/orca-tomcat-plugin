@@ -1,0 +1,16 @@
+{
+  "name": "orca-tomcat-runner",
+  "version": "0.1.0",
+  "private": true,
+  "description": "작업 트리별 격리 CATALINA_BASE로 로컬 ERP Tomcat 7을 기동·검증·중지하는 CLI",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "orca-tomcat-runner": "./bin/orca-tomcat-runner.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  }
+}
