@@ -58,7 +58,8 @@ test("운영 DB 허용 옵션과 플랫폼 밖 의존성이 없다", () => {
   assert.deepEqual(violations(shipped, /allow-prod-db|allowProdDb/gi), []);
   for (const { name, text } of shipped) {
     for (const [, specifier] of text.matchAll(/(?:from|import)\s*\(?\s*"([^"]+)"/g)) {
-      assert.match(specifier!, /^(node:|\.{1,2}\/)/, name);
+      const allowed = name.startsWith("plugin/") ? /^(?:node:|\.{1,2}\/|orca(?:\/|$))/ : /^(node:|\.{1,2}\/)/;
+      assert.match(specifier!, allowed, name);
     }
   }
 });

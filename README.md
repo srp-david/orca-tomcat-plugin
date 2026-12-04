@@ -66,11 +66,36 @@ sync     [--workspace <dir>] [--json]
 - Windows에서 다른 프로세스가 kill로 보낸 SIGINT·SIGTERM은 핸들러를 거치지 않고 CLI를 바로 끝냅니다. 밖에서 멈출 때는 `stop`을 쓰세요.
 - 함께 종료된 인스턴스는 다음 `status`에서 `stale`로 보이며 그대로 다시 `start`할 수 있습니다.
 
+## Orca 플러그인 (`plugin/`)
+
+Orca 상태바와 오른쪽 사이드바에서 현재 워크트리의 Tomcat을 다룹니다. 빌드 단계와 npm 의존성이 없고 `plugin/` 밖 파일을 import하지 않습니다.
+
+- `orca-plugin.json` — 매니페스트. 권한은 `workspace:read`·`settings:own`·`storage:own`만 씁니다.
+- `src/worker.ts` — 연결만 합니다. `monitor.ts`(상태 조회·폴링), `actions.ts`(명령과 오래된 요청 차단), `workspace-tracker.ts`, `state-reader.ts`, `status-bar.ts`, `open-panel.ts`
+- `src/adapter/` — CLI·`orca.exe` 경로 탐색, 허용 명령 목록, 자식 환경 변수, 실행
+- `src/panel.tsx` · `src/protocol.ts` — 선언형 패널과 패널 ↔ worker 계약
+
+동작 원칙:
+
+- 상태는 `state.json`과 PID·loopback 응답으로 판단하고, 폴링할 때 CLI를 띄우지 않습니다. 변경 명령만 `node.exe` + `orca-tomcat-runner.mjs`로 실행합니다.
+- `start`·`restart`는 파이프 없이 분리해 띄우므로 worker가 다시 떠도 이어집니다. 플러그인이 꺼져도 CLI와 JVM을 끝내지 않습니다. 단, worker가 `KILL_ON_JOB_CLOSE` Job Object에 묶여 있으면 위 "Windows Job Object와 `--foreground`"의 조건대로 OS가 함께 끝낼 수 있고, 실제 Orca에서의 생존은 아직 확인하지 않았습니다. 워크트리를 지워도 인스턴스는 그대로 두고 "워크트리 없음"으로 표시합니다.
+- 기동은 로컬 `erp-gg` 워크트리에서만 됩니다. 원격·WSL·확인되지 않는 작업공간에서는 실행하지 않습니다.
+- Orca의 `workspace.list`는 경로가 1,024자를 넘는 행을 빼고 `truncated`로 답합니다. 이때는 활성 대상을 추측하지 않으며, 이미 실행 중인 인스턴스는 목록에서 조회와 중지만 지원합니다.
+- 상태바를 누르면 패널을 열기만 합니다.
+- 상태 홈은 worker가 하나로 정해 조회와 CLI 실행에 함께 씁니다. Orca는 부모 셸의 임의 환경 변수를 worker에 넘기지 않으므로, 터미널에서 `OTR_HOME`을 바꿔 쓰더라도 Orca 데스크톱에서는 기본 `~/.orca-tomcat-runner`를 씁니다.
+- CLI는 설정의 `cliPath`, 없으면 이 저장소의 `bin/`에서 찾습니다. Node는 설정의 `nodePath`, `PATH`, `C:\Program Files\nodejs` 순서로 찾습니다.
+
 ## 검증
 
 ```text
 node --test test/*.test.ts
+orca plugin types ./plugin
+orca plugin validate ./plugin
+orca plugin test ./plugin
+orca plugin check ./plugin
 node test/e2e/erp-gg-smoke.mjs --workspace <erp-gg 임시 워크트리> --port 18080
 ```
+
+`orca plugin` 명령은 모의 호스트에서 돌고 Tomcat을 띄우지 않습니다. `plugin/.orca/`는 `types`가 만드는 파일이라 커밋하지 않습니다.
 
 E2E는 실제 Tomcat을 띄우고 DEV DB 설정을 씁니다. 깨끗한 임시 워크트리에서만 실행하세요. `config.json`만 복사한 임시 `OTR_HOME`을 쓰므로 실제 인스턴스는 건드리지 않습니다.

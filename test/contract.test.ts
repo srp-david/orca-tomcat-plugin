@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { isEnvelope, isInstanceId, isInstanceState } from "../plugin/src/contract.ts";
+import { contractReferences, refusedReferences } from "./plugin-boundary.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 
@@ -134,11 +135,157 @@ test("--json 봉투는 성공과 실패 모양을 구별한다", () => {
 });
 
 test("plugin/ 은 외부 모듈과 루트 밖 파일을 참조하지 않는다", () => {
-  for (const name of fs.readdirSync(path.join(root, "plugin"), { recursive: true, encoding: "utf8" })) {
-    if (!/\.(ts|tsx|mjs|js)$/.test(name)) continue;
-    const source = fs.readFileSync(path.join(root, "plugin", name), "utf8");
-    assert.doesNotMatch(source, /\.\.[\\/]/, name);
-    assert.doesNotMatch(source, /\bimport\b[\s\S]*?\bfrom\b|\bimport\s*\(|\brequire\s*\(/, name);
+  const pluginRoot = path.join(root, "plugin");
+  for (const name of fs.readdirSync(pluginRoot, { recursive: true, encoding: "utf8" })) {
+    if (!/\.(ts|tsx|mjs|js)$/.test(name) || name.split(path.sep).includes(".orca")) continue;
+    const file = path.join(pluginRoot, name);
+    const source = fs.readFileSync(file, "utf8");
+    if (name === path.join("src", "contract.ts")) assert.deepEqual(contractReferences(source), [], name);
+    assert.deepEqual(refusedReferences(pluginRoot, file, source), [], name);
+  }
+});
+
+test("계약 파일 지킴이는 부수 효과 import를 포함한 모든 참조를 잡는다", () => {
+  const contract = fs.readFileSync(path.join(root, "plugin", "src", "contract.ts"), "utf8");
+  for (const line of [
+    'import "node:fs";',
+    "import 'node:fs';",
+    'import fs from "node:fs";',
+    'import * as fs from "node:fs";',
+    'import { x } from "./x.ts";',
+    'import type { X } from "./x.ts";',
+    'import/**/"node:fs";',
+    'await import("node:fs");',
+    "await import(name);",
+    'export * from "./x.ts";',
+    'export { x } from "./x.ts";',
+    'const fs = require("node:fs");',
+    'export /* ; */ type { X } from "./x"',
+    'export /* ; */ { a } from "node:fs"',
+    'export {\n  a, // ;\n  type B, /* "; */\n} from "./x"',
+    'export /* ; */ * /* from */ as ns /* ; */ from /* ; */ "./x"',
+    'import /* ; */ type { X } /* ; */ from "./x"',
+    'import fs = require("node:fs");',
+    'type X = import("./x").X;',
+    "const fs = /* ; */ require /* ; */ (`node:fs`);",
+    'const up = "..";',
+    'const up = "../x";',
+  ]) {
+    assert.notDeepEqual(contractReferences(`${line}\n${contract}`), [], line);
+    assert.notDeepEqual(contractReferences(`${contract}\n${line}`), [], line);
+  }
+});
+
+test("재수출의 공개 이름이 문자열이어도 모듈 지정자를 잡는다", () => {
+  const pluginRoot = path.join(root, "plugin");
+  const file = path.join(pluginRoot, "src", "adapter", "x.ts");
+  for (const names of [
+    "*",
+    "* as ns",
+    '* as "ns"',
+    "* as 'from'",
+    '* /* ; */ as /* ; */ "a;b" /* ; */',
+    "{ a }",
+    '{ a as "b" }',
+    '{ "a" as "b" }',
+    '{ "a" as b, "from" as "}" }',
+    'type * as "ns"',
+  ]) {
+    assert.deepEqual(contractReferences(`export ${names} from "node:path";`), ["node:path"], names);
+    assert.deepEqual(refusedReferences(pluginRoot, file, `export ${names} from "../../../src/a.ts";`), ["../../../src/a.ts"], names);
+    assert.deepEqual(refusedReferences(pluginRoot, file, `export ${names} from "node:path";`), [], names);
+  }
+  assert.deepEqual(contractReferences('const a = 1; export { a as "b" };\nexport const from = "x";'), []);
+});
+
+test("계약 파일 지킴이는 주석·문자열·정규식 속의 글자를 참조로 보지 않는다", () => {
+  for (const source of [
+    '// import fs from "node:fs"',
+    '/* export { a } from "./x"; require("x") */',
+    'const text = "import fs from node:fs; require(1)";',
+    "const text = `export * from './x'`;",
+    'const pattern = /import\\s+"(x|y)"/;',
+    "export const COMMANDS = [...list] as const;",
+    "export function from(value: string) { return value; }",
+    'const label = { import: 1, export: "x", from: "y" };',
+  ]) {
+    assert.deepEqual(contractReferences(source), [], source);
+  }
+});
+
+test("동적 import는 인수 전체가 허용한 문자열 하나일 때만 통과한다", () => {
+  const pluginRoot = path.join(root, "plugin");
+  const refused = (text: string) => refusedReferences(pluginRoot, path.join(pluginRoot, "src", "adapter", "x.ts"), text);
+  for (const text of [
+    'await import("node:fs")',
+    'await import("../protocol.ts")',
+    'await import(/* ; ) */ "./y.ts" /* ) */)',
+    "await import(\n  // )\n  './y.ts',\n)",
+    'const a = import.meta.url;',
+    'loader.import("lodash")',
+    'const text = "import(name)"; const re = /import("x" + y)/;',
+    "const text = `${await import('./y.ts')}`;",
+  ]) {
+    assert.deepEqual(refused(text), [], text);
+  }
+  for (const text of [
+    'import("./a" + b)',
+    "import(`./a${x}`)",
+    "import(`./a`)",
+    "import(name)",
+    'import("./a", options)',
+    'import(("./a"))',
+    'import("./a" as string)',
+    'import(cond ? "./a" : "./b")',
+    'import(/* "./a" */ name)',
+    'import("lodash")',
+    'import("../../../src/a.ts")',
+    "const text = `${await import('../../../src/a.ts')}`;",
+    'import.defer("./a")',
+    'const r = require; r("x")',
+    'import fs = require("node:fs")',
+    'export /* ; */ { a } from "../../../src/a.ts"',
+    'import a, { b as from } from "../../../src/a.ts"',
+    'import { "x;y" as z } from "lodash"',
+    '/// <reference path="../../../src/a.ts" />',
+    'requ\\u0069re("x")',
+  ]) {
+    assert.notDeepEqual(refused(text), [], text);
+  }
+});
+
+test("경계 지킴이는 가져오는 파일의 위치를 기준으로 plugin/ 밖만 막는다", () => {
+  const pluginRoot = path.join(root, "plugin");
+  const refused = (from: string, specifier: string) =>
+    refusedReferences(pluginRoot, path.join(pluginRoot, from), `import { a } from "${specifier}";`).length > 0;
+  for (const [from, specifier] of [
+    ["src/adapter/x.ts", "../protocol.ts"],
+    ["src/adapter/x.ts", "./y.ts"],
+    ["src/adapter/x.ts", "../../src/a.ts"],
+    ["src/x.ts", "node:fs"],
+    ["src/x.ts", "orca/worker"],
+  ] as const) {
+    assert.equal(refused(from, specifier), false, `${from} ${specifier}`);
+  }
+  for (const [from, specifier] of [
+    ["src/x.ts", "../../src/a.ts"],
+    ["x.ts", "../bin/a.mjs"],
+    ["src/x.ts", "../../bin/a.mjs"],
+    ["src/adapter/x.ts", "../../../src/a.ts"],
+    ["src/adapter/x.ts", "../../../bin/a.mjs"],
+    ["src/adapter/x.ts", "../../../etc"],
+    ["src/adapter/x.ts", "../../../plugin-other/a.ts"],
+    ["src/adapter/x.ts", "../../.."],
+    ["src/x.ts", "%2e%2e/%2e%2e/src/a.ts"],
+    ["src/x.ts", "./%2e%2e/%2e%2e/src/a.ts"],
+    ["src/x.ts", "..\\..\\src\\a.ts"],
+    ["src/x.ts", "\u002e./../src/a.ts"],
+    ["src/x.ts", "C:/a.ts"],
+    ["src/x.ts", "file:///C:/a.ts"],
+    ["src/x.ts", "lodash"],
+    ["src/x.ts", "orca-other"],
+  ] as const) {
+    assert.equal(refused(from, specifier), true, `${from} ${specifier}`);
   }
 });
 

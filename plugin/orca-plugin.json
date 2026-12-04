@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 2,
+  "id": "tomcat-runner",
+  "name": "Tomcat Runner",
+  "version": "0.1.0",
+  "description": "Start, stop and inspect the isolated per-worktree Tomcat instances that the orca-tomcat-runner CLI manages.",
+  "engines": { "orca": ">=1.4.259" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [{ "id": "runner", "title": "Tomcat", "icon": "rocket", "ui": "components", "entry": "src/panel.tsx" }],
+    "statusBarItems": [{ "id": "tomcat", "text": "Tomcat", "icon": "rocket", "command": "openPanel" }],
+    "commands": [
+      { "id": "openPanel", "title": "Tomcat: Open Runner panel", "when": "global" },
+      { "id": "startCurrent", "title": "Tomcat: Start in current worktree", "when": "workspace" },
+      { "id": "startDebugCurrent", "title": "Tomcat: Start (JDWP Debug) in current worktree", "when": "workspace" },
+      { "id": "stopCurrent", "title": "Tomcat: Stop in current worktree", "when": "workspace" },
+      { "id": "restartCurrent", "title": "Tomcat: Restart in current worktree", "when": "workspace" },
+      { "id": "refresh", "title": "Tomcat: Refresh status", "when": "global" }
+    ],
+    "events": [{ "on": "workspace.changed" }, { "on": "workspace.created" }, { "on": "workspace.removed" }],
+    "settings": [
+      {
+        "key": "cliPath",
+        "title": "CLI 경로 (orca-tomcat-runner.mjs)",
+        "description": "orca-tomcat-runner.mjs의 절대 경로입니다. 비우면 이 플러그인이 있는 저장소의 bin 폴더에서 찾습니다.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "nodePath",
+        "title": "Node.js 경로 (node.exe)",
+        "description": "Node.js 24 이상 node.exe의 절대 경로입니다. 비우면 PATH와 기본 설치 폴더에서 찾습니다.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "pollIntervalSeconds",
+        "title": "상태 확인 간격(초)",
+        "description": "패널이 보일 때 상태를 다시 읽는 간격입니다. 패널이 보이지 않으면 더 길게 쉽니다.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 5,
+        "maximum": 120
+      }
+    ]
+  },
+  "capabilities": [{ "kind": "workspace:read" }, { "kind": "settings:own" }, { "kind": "storage:own" }]
+}
