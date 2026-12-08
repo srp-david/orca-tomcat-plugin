@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { RunnerCommand } from "./adapter/allowlist.ts";
 import { parseEnvelope, type RunnerClient, type RunnerExit } from "./adapter/runner-client.ts";
-import { clampPath, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
+import { clampComposed, clampPath, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
 import { isInstanceId } from "./contract.ts";
+import { PROD_SHOWN_LIMIT, prodAllowlistView } from "./db-lines.ts";
 import type { Inspection, Scope, Ticket, Workspace } from "./monitor.ts";
 import {
+  CLI_MISMATCH,
   controlOf,
   type ActionKind,
   type ActionNotice,
@@ -12,6 +14,8 @@ import {
   type ActionTarget,
   type Control,
   type PendingAction,
+  type ProdArmed,
+  type ProdConfirmation,
   type RunnerSnapshot,
 } from "./protocol.ts";
 import type { TrackedInstance } from "./state-reader.ts";
@@ -19,6 +23,7 @@ import type { TrackedInstance } from "./state-reader.ts";
 export interface Actions {
   start(input: unknown): Promise<ActionReply>;
   restart(input: unknown): Promise<ActionReply>;
+  armProd(input: unknown): Promise<ProdConfirmation | ActionReply>;
   sync(input: unknown): Promise<ActionReply>;
   stop(input: unknown): Promise<ActionReply>;
   selectWorkspace(input: unknown): Promise<ActionReply | RunnerSnapshot>;
@@ -36,6 +41,27 @@ export interface ActionsInput {
   workspaceOf(scope: Scope): Workspace | null;
   takeTicket(scope: Scope): Ticket;
   selectWorkspace(workspaceKey: string): Promise<RunnerSnapshot | null>;
+  now(): number;
+  /** 플러그인 설정의 운영 DB 접속 원문 */
+  prodDatabases(): string;
+  /** 운영 확인 목록의 이름·SID에서 숨길 다른 알려진 호스트(개발 설정·팀 파일). */
+  knownHosts?(): readonly string[];
+  /** 운영 기동 확인 토큰을 열린 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
+  announceProd(armed: ProdArmed): void;
+}
+
+/** 운영 기동 확인은 1단계 뒤 이 시간 안에, 한 번만 쓸 수 있다. */
+export const PROD_CONFIRM_SECONDS = 60;
+
+type ProdKind = "start" | "restart";
+interface ProdTicket {
+  token: string;
+  workspaceKey: string;
+  kind: ProdKind;
+  instanceUuid: string | null;
+  expiresAt: number;
+  /** 사람이 확인한 운영 목록. 실행에는 이 값을 넘기고, 그사이 설정이 바뀌었으면 실행하지 않는다. */
+  prodDatabases: string;
 }
 
 const ALLOWED: Record<ActionKind, readonly Control[]> = {
@@ -52,6 +78,18 @@ const STALE = refuse("STALE_TARGET", "보고 있던 대상이 바뀌어 실행�
 const UNREADABLE = refuse("STATE_UNREADABLE", "대상의 state.json을 확인하지 못해 실행하지 않았습니다.");
 const NOT_ERP = "지원하는 로컬 ERP 워크트리가 아닙니다. Tomcat 패널에서 작업트리를 선택해 실행하세요.";
 const NOT_LISTED = refuse("WORKSPACE_NOT_FOUND", "열려 있는 로컬 ERP 작업트리 목록에 없습니다. 새로고침한 뒤 다시 고르세요.");
+const PROD_UNCONFIRMED = refuse(
+  "PROD_UNCONFIRMED",
+  "운영 DB 기동 확인이 없거나 시간이 지났습니다. 패널에서 운영 DB 기동을 다시 눌러 확인하세요.",
+);
+const PROD_LIST_CHANGED = refuse(
+  "PROD_LIST_CHANGED",
+  "확인한 뒤 운영 DB 접속 설정이 바뀌어 실행하지 않았습니다. 패널에서 운영 DB 기동을 다시 눌러 확인하세요.",
+);
+const PROD_INSTANCE = refuse(
+  "PROD_INSTANCE",
+  "운영 DB로 뜬 인스턴스입니다. 동기화할 수 없고, 재시작은 패널의 운영 DB 재시작 확인으로만 됩니다.",
+);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -67,6 +105,22 @@ function parseTarget(input: unknown): ActionTarget | null {
 export function createActions(input: ActionsInput): Actions {
   const { client, refreshStates, refreshWorkspaceAndStates, inspectOnDisk, find, workspaceOf, takeTicket } = input;
   const pending = new Map<string, PendingAction>();
+  const prodTickets = new Map<string, ProdTicket>();
+
+  /** 확인은 한 번만 쓴다. 맞지 않거나 지났으면 지우고 거절한다. 맞으면 확인한 운영 목록을 돌려준다. */
+  function consumeProd(token: unknown, workspaceKey: string, kind: ProdKind, instanceUuid: string | null): ActionReply | string {
+    const ticket = prodTickets.get(workspaceKey);
+    prodTickets.delete(workspaceKey);
+    const valid =
+      ticket !== undefined &&
+      typeof token === "string" &&
+      ticket.token === token &&
+      ticket.kind === kind &&
+      ticket.instanceUuid === instanceUuid &&
+      input.now() <= ticket.expiresAt;
+    if (!valid) return PROD_UNCONFIRMED;
+    return ticket.prodDatabases === input.prodDatabases() ? ticket.prodDatabases : PROD_LIST_CHANGED;
+  }
   const notices = new Map<string, ActionNotice>();
   let disposed = false;
 
@@ -75,11 +129,16 @@ export function createActions(input: ActionsInput): Actions {
     { workspaceKey, workspacePath }: Workspace,
     instance: TrackedInstance | null,
     command: RunnerCommand,
+    prodDatabases: string | null = null,
   ): ActionReply {
     const control = controlOf(instance, pending.has(workspaceKey));
     if (control === "busy") return refuse("BUSY", "이 워크트리의 다른 명령이 아직 끝나지 않았습니다.");
-    if (!ALLOWED[kind].includes(control)) return refuse("NOT_AVAILABLE", `지금 상태에서는 ${LABELS[kind]}할 수 없습니다.`);
-    const launched = client.launch(command);
+    // JVM이 없는 운영 기록은 새로 띄우지 않고 기록만 정리하도록 중지를 허용한다(CLI가 운영 표시와 접속 설정을 지운다).
+    const prodCleanup = kind === "stop" && control === "start" && instance?.prodDatabase === true;
+    if (!prodCleanup && !ALLOWED[kind].includes(control)) return refuse("NOT_AVAILABLE", `지금 상태에서는 ${LABELS[kind]}할 수 없습니다.`);
+    // 상태를 다시 읽는 사이 설정에서 운영 목록을 바꾸거나 지웠으면 확인은 끝난 것이다. 띄우기 직전에 다시 본다.
+    if (prodDatabases !== null && prodDatabases !== input.prodDatabases()) return PROD_LIST_CHANGED;
+    const launched = client.launch(command, prodDatabases);
     if (!launched.ok) return refuse(launched.code, launched.message);
     const action: PendingAction = { actionId: randomUUID(), kind, workspaceKey };
     pending.set(workspaceKey, action);
@@ -111,7 +170,9 @@ export function createActions(input: ActionsInput): Actions {
     target: ActionTarget,
     scope: Scope | "list",
     ticket: Ticket,
+    prodDatabases: string | null = null,
   ): Promise<ActionReply> {
+    const prod = prodDatabases !== null;
     await refreshWorkspaceAndStates();
     if (scope !== "list" && workspaceOf(scope)?.workspaceKey !== target.workspaceKey) return STALE;
     const inspection = await inspectOnDisk(target.instanceId);
@@ -119,40 +180,112 @@ export function createActions(input: ActionsInput): Actions {
     if (inspection.kind !== "ok") return STALE;
     const { view: instance } = inspection;
     if (instance.instanceUuid !== target.instanceUuid || instance.workspaceKey !== target.workspaceKey) return STALE;
+    if (kind !== "stop" && instance.prodDatabase !== prod) return instance.prodDatabase ? PROD_INSTANCE : STALE;
     if (scope !== "list") {
       const confirmed = await ticket.reconfirm();
       if (!confirmed.holds(target.workspaceKey)) return STALE;
     }
     if (!inspection.isUnchanged()) return STALE;
     const command: RunnerCommand =
-      kind === "stop" ? { kind, instanceId: instance.id } : { kind, workspacePath: instance.workspacePath };
-    return launch(kind, instance, instance, command);
+      kind === "stop"
+        ? { kind, instanceId: instance.id }
+        : kind === "restart"
+          ? { kind, workspacePath: instance.workspacePath, instanceUuid: instance.instanceUuid, prod }
+          : { kind, workspacePath: instance.workspacePath };
+    return launch(kind, instance, instance, command, prodDatabases);
   }
 
-  async function startAt(workspaceKey: string, debug: boolean, scope: Scope, ticket: Ticket): Promise<ActionReply> {
+  async function startAt(
+    workspaceKey: string,
+    debug: boolean,
+    scope: Scope,
+    ticket: Ticket,
+    prod: { databases: string; expectInstance: string | null } | null = null,
+  ): Promise<ActionReply> {
     await refreshWorkspaceAndStates();
     const workspace = workspaceOf(scope);
     if (workspace === null || workspace.workspaceKey !== workspaceKey) return STALE;
     const confirmed = await ticket.reconfirm();
     if (!confirmed.holds(workspaceKey)) return STALE;
-    return launch("start", workspace, find(workspaceKey), {
-      kind: "start",
-      workspacePath: workspace.workspacePath,
-      debug,
-    });
+    return launch(
+      "start",
+      workspace,
+      find(workspaceKey),
+      {
+        kind: "start",
+        workspacePath: workspace.workspacePath,
+        debug,
+        prod: prod !== null,
+        // 운영 기동은 확인 때 본 기록을 CLI 잠금 안에서도 대조한다(없었으면 "none").
+        expectInstance: prod === null ? null : (prod.expectInstance ?? "none"),
+      },
+      prod?.databases ?? null,
+    );
+  }
+
+  async function armProd(request: unknown): Promise<ProdConfirmation | ActionReply> {
+    if (
+      !isRecord(request) ||
+      typeof request.workspaceKey !== "string" ||
+      typeof request.requestId !== "string" ||
+      !/^[\w-]{1,64}$/.test(request.requestId) ||
+      (request.kind !== "start" && request.kind !== "restart")
+    ) {
+      return INVALID;
+    }
+    const { workspaceKey, kind, requestId } = request;
+    const requested = typeof request.instanceUuid === "string" ? request.instanceUuid : null;
+    const prodDatabases = input.prodDatabases();
+    const list = prodAllowlistView(prodDatabases, input.knownHosts?.() ?? []);
+    if (list === null) return refuse("PROD_LIST_EMPTY", "운영 DB 접속이 비어 있습니다. 플러그인 설정에서 입력하세요.");
+    if (list.error !== null) return refuse("PROD_LIST_INVALID", `운영 DB 접속: ${list.error}`);
+    if (list.count > PROD_SHOWN_LIMIT || list.entries.some((entry) => clampComposed(entry, MAX_FACT_BYTES) !== entry)) {
+      return refuse(
+        "PROD_LIST_TOO_LONG",
+        `운영 DB 접속을 확인 화면에 다 보일 수 없습니다. ${PROD_SHOWN_LIMIT}건 이하, 짧은 이름으로 줄이세요.`,
+      );
+    }
+    await refreshWorkspaceAndStates();
+    if (workspaceOf("selected")?.workspaceKey !== workspaceKey) return STALE;
+    const instance = find(workspaceKey);
+    const control = controlOf(instance, pending.has(workspaceKey));
+    const fits =
+      kind === "start"
+        ? requested === null && control === "start"
+        : instance !== null && instance.prodDatabase && instance.instanceUuid === requested && ALLOWED.restart.includes(control);
+    if (!fits) return STALE;
+    // start도 확인할 때 있던 기록(중지된 인스턴스 포함)에 묶어, 그사이 다른 기동이 끼면 다시 확인하게 한다.
+    const instanceUuid = kind === "start" ? (instance?.instanceUuid ?? null) : requested;
+    const token = randomUUID();
+    const expiresAt = input.now() + PROD_CONFIRM_SECONDS * 1_000;
+    prodTickets.set(workspaceKey, { token, workspaceKey, kind, instanceUuid, expiresAt, prodDatabases });
+    input.announceProd({ requestId, workspaceKey, kind, instanceUuid: requested, token, targets: list.entries, expiresInSeconds: PROD_CONFIRM_SECONDS });
+    return { ok: true, targets: list.entries, expiresInSeconds: PROD_CONFIRM_SECONDS };
   }
 
   return {
     async start(request) {
       const ticket = takeTicket("selected");
       if (!isRecord(request) || typeof request.workspaceKey !== "string" || typeof request.debug !== "boolean") return INVALID;
-      return startAt(request.workspaceKey, request.debug, "selected", ticket);
+      if (request.prodToken === undefined) return startAt(request.workspaceKey, request.debug, "selected", ticket);
+      // 확인할 때 있던 기록과 지금 기록이 같아야 한다. 그사이 다른 기동·중지가 끼었으면 다시 확인한다.
+      await refreshWorkspaceAndStates();
+      const expectInstance = find(request.workspaceKey)?.instanceUuid ?? null;
+      const confirmed = consumeProd(request.prodToken, request.workspaceKey, "start", expectInstance);
+      if (typeof confirmed !== "string") return confirmed;
+      return startAt(request.workspaceKey, false, "selected", ticket, { databases: confirmed, expectInstance });
     },
     async restart(request) {
       const ticket = takeTicket("selected");
       const target = parseTarget(request);
-      return target === null ? INVALID : onInstance("restart", target, "selected", ticket);
+      if (target === null) return INVALID;
+      const token = isRecord(request) ? request.prodToken : undefined;
+      if (token === undefined) return onInstance("restart", target, "selected", ticket);
+      const confirmed = consumeProd(token, target.workspaceKey, "restart", target.instanceUuid);
+      if (typeof confirmed !== "string") return confirmed;
+      return onInstance("restart", target, "selected", ticket, confirmed);
     },
+    armProd,
     async sync(request) {
       const ticket = takeTicket("selected");
       const target = parseTarget(request);
@@ -208,6 +341,8 @@ function describeExit(
   if (spawnError !== null) return { tone: "danger", message: `${LABELS[kind]} 명령을 실행하지 못했습니다: ${clampText(spawnError, MAX_MESSAGE_BYTES)}` };
   if (kind === "start" || kind === "restart") {
     if (code === 0 || recorded) return null;
+    // 플러그인의 인자는 허용 목록으로 고정돼 있어, 종료 코드 2(INVALID_ARGUMENT)는 호환 표시를 모르는 이전 CLI다.
+    if (code === 2) return { tone: "danger", message: CLI_MISMATCH };
     const fitsWhole = clampPath(workspacePath, MAX_FACT_BYTES) === workspacePath;
     const doctor = fitsWhole
       ? `터미널에서 orca-tomcat-runner doctor --workspace "${workspacePath}"로`
@@ -219,6 +354,7 @@ function describeExit(
   }
   const envelope = parseEnvelope(stdout);
   if (envelope === null) return { tone: "danger", message: `${LABELS[kind]} 결과를 읽지 못했습니다(종료 코드 ${code ?? "없음"}).` };
+  if (!envelope.ok && envelope.error.code === "INVALID_ARGUMENT") return { tone: "danger", message: CLI_MISMATCH };
   if (!envelope.ok) return { tone: "danger", message: `${clampText(envelope.error.message, MAX_MESSAGE_BYTES)} (${envelope.error.code})` };
   if (!("copied" in envelope.data)) return null;
   const { copied, skipped, removed } = envelope.data;

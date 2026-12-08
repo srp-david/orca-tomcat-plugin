@@ -230,7 +230,7 @@ export async function withLock<T>(
   }
 }
 
-export async function withInstanceLock<T>(home: string, id: string, run: () => Promise<T>): Promise<T> {
+export async function withInstanceLock<T>(home: string, id: string, run: () => Promise<T>, waitMs = 0): Promise<T> {
   assertManagedRoots(home, id);
-  return withLock(instancePaths(home, id).lockFile, run);
+  return withLock(instancePaths(home, id).lockFile, run, { waitMs });
 }

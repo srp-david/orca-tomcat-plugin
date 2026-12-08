@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV } from "../plugin/src/contract.ts";
 import { errorMessage, OtrError } from "./errors.ts";
 import { isProcessAlive, type InstancePaths } from "./state.ts";
 
@@ -15,7 +16,18 @@ const REMOVED_ENV = new Set([
   "JDK_JAVA_OPTIONS",
   "JAVA_HOME",
   "CLASSPATH",
+  // DB 목록은 CLI만 읽는다. Gradle·Tomcat과 그 로그에 운영 호스트가 닿지 않게 한다.
+  DEV_DATABASES_ENV,
+  PROD_DATABASES_ENV,
+  PROD_FINGERPRINTS_ENV,
 ]);
+
+const DB_ENV = new Set([DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV]);
+
+/** CLI가 띄우는 모든 보조 자식(소유권 점검 PowerShell 등)에는 DB 목록·운영 접속을 넘기지 않는다. */
+export function withoutDbEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(source).filter(([name]) => !DB_ENV.has(name.toUpperCase())));
+}
 
 /** 부모(Orca·IDE)가 주입한 변수가 JVM에 프로파일러·디버거·스케줄러를 켜지 못하게 한다. */
 export function cleanEnv(javaHome: string, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -120,7 +132,7 @@ export function takeSnapshot(pids: number[]): Promise<Snapshot | null> {
     execFile(
       powershell,
       ["-NoProfile", "-NonInteractive", "-Command", snapshotScript(pids)],
-      { timeout: SNAPSHOT_TIMEOUT_MS, windowsHide: true, shell: false, maxBuffer: 16 * 1024 * 1024 },
+      { timeout: SNAPSHOT_TIMEOUT_MS, windowsHide: true, shell: false, maxBuffer: 16 * 1024 * 1024, env: withoutDbEnv() },
       (error, stdout) => {
         if (error) return resolve(null);
         try {

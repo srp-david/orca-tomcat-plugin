@@ -9,7 +9,7 @@ import { after, test } from "node:test";
 import { isInstanceState, type InstanceState } from "../plugin/src/contract.ts";
 import { OtrError } from "../src/errors.ts";
 import { allocatePorts as allocate, isPortFree, type PortRequest } from "../src/ports.ts";
-import { acquireLock, instancePaths, isLockHeld, listStates, readState, withLock, writeState } from "../src/state.ts";
+import { acquireLock, instancePaths, isLockHeld, listStates, readState, withInstanceLock, withLock, writeState } from "../src/state.ts";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "otr-state-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -161,6 +161,15 @@ test("withLock은 예외가 나도 잠금을 푼다", async () => {
   const { lockFile } = instancePaths(newHome(), "0123456789ab");
   await assert.rejects(withLock(lockFile, async () => Promise.reject(new Error("x"))));
   assert.equal(isLockHeld(lockFile), false);
+});
+
+test("withInstanceLock은 대기 시간을 주면 다른 명령이 잠금을 풀 때까지 기다린다(포그라운드 종료 정리)", async () => {
+  const home = newHome();
+  const { lockFile } = instancePaths(home, "0123456789ab");
+  const release = acquireLock(lockFile);
+  await assert.rejects(withInstanceLock(home, "0123456789ab", async () => "got"), { code: "INSTANCE_BUSY" });
+  setTimeout(release, 300);
+  assert.equal(await withInstanceLock(home, "0123456789ab", async () => "got", 5_000), "got");
 });
 
 test("127.0.0.1·0.0.0.0·:: 어느 쪽이 쥐고 있어도 포트를 사용 중으로 본다", async () => {

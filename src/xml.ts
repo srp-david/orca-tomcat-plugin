@@ -122,9 +122,11 @@ export function tokenizeXml(text: string): XmlToken[] {
   return tokens;
 }
 
+/** 탭·줄바꿈은 문자 참조로 쓴다. 그대로 두면 XML 파서(Tomcat 포함)가 속성값 정규화로 공백으로 바꾼다. */
 export function escapeXmlAttribute(value: string): string {
   return value.replace(
-    /[&<>"']/g,
-    (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[char]!,
+    /[&<>"'\t\n\r]/g,
+    (char) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;", "\t": "&#x9;", "\n": "&#xA;", "\r": "&#xD;" })[char]!,
   );
 }

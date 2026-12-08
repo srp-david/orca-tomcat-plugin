@@ -20,6 +20,8 @@ export type InstanceSummary = {
   httpPort: number;
   /** 이번 기동이 응답하는 것을 확인한 loopback URL */
   openableUrl: string | null;
+  /** state.json의 dbMode가 prod. 운영 DB 조회 모드로 뜬 인스턴스다. */
+  prodDatabase: boolean;
 };
 
 /** 현재 워크트리 카드에만 싣는 상세. 화면에만 쓰는 글은 worker가 바이트 한도에 맞춰 줄인 것이다. */
@@ -73,13 +75,57 @@ export type DbPreflightStatus =
   | "prod_blocked"
   | "context_missing"
   | "config_issue"
+  /** 설정의 CLI가 이 플러그인보다 이전 버전이라 호환 표시를 거절했다. */
+  | "cli_mismatch"
   | "unknown";
+
+/** 이전 CLI가 호환 표시 인자를 INVALID_ARGUMENT로 거절했을 때의 안내. 이 플러그인은 그 밖의 인자 오류를 만들지 않는다. */
+export const CLI_MISMATCH =
+  "설정의 CLI가 이 플러그인보다 이전 버전이라 명령을 거절했습니다(팀 DEV DB 허용 목록을 읽지 못하는 버전). 설정의 CLI 경로(cliPath)를 이 저장소의 최신 CLI로 바꾸세요.";
 
 /** 기동 전에 doctor --json으로 본 DB 설정 판정. detail은 가린 요약이다. */
 export type DbPreflight = {
   status: DbPreflightStatus;
   label: string;
   detail: string;
+};
+
+/** doctor가 본 경로·허용 목록 한 줄. value는 worker가 구조화된 값으로 만든 글이다. */
+export type EnvironmentItem = { label: string; value: string; ok: boolean };
+
+/** 패널에서 읽기만 하는 실행 환경 점검. 고치는 곳은 플러그인 설정과 팀 허용 목록 파일이다. */
+export type EnvironmentView = {
+  paths: EnvironmentItem[];
+  allowlist: EnvironmentItem;
+  /** 위 출처에 목록이 있어 쓰지 않은 아래 출처(파일 이름) */
+  ignored: string[];
+};
+
+/**
+ * 플러그인 설정의 운영 DB 허용 목록을 worker가 읽어 가린 요약. 비어 있으면 null이다.
+ * error가 있으면 형식이 틀린 것이고 운영 기동을 보이지 않는다.
+ */
+export type ProdAllowlistView = { count: number; entries: string[]; error: string | null };
+
+/**
+ * 패널의 운영 기동 1단계(runner.armProd)가 받는 답. 확인 토큰은 싣지 않는다.
+ * 요청 응답은 패널이 아닌 호출(orca plugin dev request 등)도 받을 수 있기 때문이다.
+ */
+export type ProdConfirmation = { ok: true; targets: string[]; expiresInSeconds: number };
+
+/**
+ * 운영 기동 확인 토큰. worker가 열린 패널에만 보낸다(runner.prodArmed). 한 번만, 짧은 시간 안에만 쓸 수 있고,
+ * 발급할 때의 운영 목록과 인스턴스에 묶인다.
+ */
+export type ProdArmed = {
+  /** 1단계를 누른 패널이 만든 식별자. 패널은 자기가 기다리는 요청의 확인만 보인다. */
+  requestId: string;
+  workspaceKey: string;
+  kind: "start" | "restart";
+  instanceUuid: string | null;
+  token: string;
+  targets: string[];
+  expiresInSeconds: number;
 };
 
 export type WorkspaceOption = {
@@ -99,6 +145,8 @@ export type SelectedWorkspace = {
   erpType: ErpType;
   instance: CardInstance | null;
   dbPreflight: DbPreflight;
+  /** 이 작업트리의 마지막 doctor가 보인 점검. 진단 전이거나 진단 중이면 null이다. */
+  environment: EnvironmentView | null;
 };
 
 export type ActionKind = "start" | "stop" | "restart" | "sync";
@@ -135,6 +183,7 @@ export type RunnerSnapshot = {
   pending: PendingAction[];
   notices: ActionNotice[];
   cliError: string | null;
+  prodAllowlist: ProdAllowlistView | null;
   updatedAt: string;
 };
 
@@ -185,9 +234,15 @@ declare module "orca" {
     "runner.refresh": { output: RunnerSnapshot };
     /** 지금 로컬 ERP 목록에 없는 키는 실패로 답하고, 고르면 바뀐 상태를 답한다. */
     "runner.selectWorkspace": { input: { workspaceKey: string }; output: ActionReply | RunnerSnapshot };
-    "runner.start": { input: { workspaceKey: string; debug: boolean }; output: ActionReply };
-    /** 선택한 작업트리 카드에서만 부르므로 선택과도 대조한다. */
-    "runner.restart": { input: ActionTarget; output: ActionReply };
+    /** prodToken은 runner.prodArmed로 패널에 온 운영 기동 확인이다. 없으면 일반(개발 DB) 기동이다. */
+    "runner.start": { input: { workspaceKey: string; debug: boolean; prodToken?: string }; output: ActionReply };
+    /** 선택한 작업트리 카드에서만 부르므로 선택과도 대조한다. 운영 인스턴스는 prodToken이 있어야 한다. */
+    "runner.restart": { input: ActionTarget & { prodToken?: string }; output: ActionReply };
+    /** 운영 기동·재시작의 1단계. 사람이 패널에서 다시 눌러야 하는 확인을 만든다. */
+    "runner.armProd": {
+      input: { requestId: string; workspaceKey: string; kind: "start" | "restart"; instanceUuid?: string };
+      output: ProdConfirmation | ActionReply;
+    };
     "runner.sync": { input: ActionTarget; output: ActionReply };
     /** from이 card면 선택한 작업트리와도 대조하고, list면 삭제된 워크트리의 인스턴스도 중지할 수 있다. */
     "runner.stop": { input: ActionTarget & { from: "card" | "list" }; output: ActionReply };
@@ -195,5 +250,6 @@ declare module "orca" {
   }
   interface PluginPanelEvents {
     "runner.changed": RunnerSnapshot;
+    "runner.prodArmed": ProdArmed;
   }
 }

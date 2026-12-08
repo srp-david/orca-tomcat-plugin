@@ -89,10 +89,10 @@ test("매니페스트는 확정된 id·실행 방식·명령·이벤트만 선�
   assert.equal(manifest.main, "src/worker.ts");
   assert.deepEqual(manifest.engines, { orca: ">=1.4.259" });
   assert.deepEqual(manifest.contributes.panels, [
-    { id: "runner", title: "Tomcat", icon: "rocket", ui: "components", entry: "src/panel.tsx" },
+    { id: "runner", title: "Tomcat", icon: "layers", ui: "components", entry: "src/panel.tsx" },
   ]);
   assert.deepEqual(manifest.contributes.statusBarItems, [
-    { id: "tomcat", text: "Tomcat", icon: "rocket", command: "openPanel" },
+    { id: "tomcat", text: "Tomcat", icon: "layers", command: "openPanel" },
   ]);
   assert.deepEqual(
     manifest.contributes.commands.map((command: { id: string; when: string }) => [command.id, command.when]),
@@ -127,9 +127,34 @@ test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
     [
       { key: "cliPath", type: "string", initial: "", minimum: undefined, maximum: undefined },
       { key: "nodePath", type: "string", initial: "", minimum: undefined, maximum: undefined },
+      ...["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "devDatabases", "prodDatabases"].map((key) => ({
+        key,
+        type: "string",
+        initial: "",
+        minimum: undefined,
+        maximum: undefined,
+      })),
       { key: "pollIntervalSeconds", type: "integer", initial: 10, minimum: 5, maximum: 120 },
     ],
   );
+});
+
+test("경로 설정은 CLI 계약의 경로 키와 같고 비우면 자동 탐지한다고 알린다", async () => {
+  const { TOOL_KEYS } = await import("../plugin/src/contract.ts");
+  const settings = manifest.contributes.settings as { key: string; description: string }[];
+  const paths = settings.filter(({ key }) => (TOOL_KEYS as readonly string[]).includes(key));
+  assert.deepEqual(paths.map(({ key }) => key), [...TOOL_KEYS]);
+  for (const { key, description } of paths.filter(({ key }) => key !== "websquareHome")) {
+    assert.match(description, /비우면 자동 탐지/, key);
+  }
+});
+
+test("DB 허용 목록 설정은 여러 줄 문자열이고 운영 목록은 데이터가 바뀔 수 있다고 알린다", () => {
+  const settings = manifest.contributes.settings as { key: string; multiline?: boolean; description: string }[];
+  const lists = settings.filter(({ key }) => key === "devDatabases" || key === "prodDatabases");
+  assert.deepEqual(lists.map(({ key, multiline }) => [key, multiline]), [["devDatabases", true], ["prodDatabases", true]]);
+  const prod = lists.find(({ key }) => key === "prodDatabases")!.description;
+  for (const phrase of [/운영 데이터가 실제로 바뀔 수 있/, /바로 중지/, /에이전트가 CLI를 직접 부르면 쓰이지 않/]) assert.match(prod, phrase);
 });
 
 test("worker와 패널은 허용 목록의 host 메서드만 부른다", () => {

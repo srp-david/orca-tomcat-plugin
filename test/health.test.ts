@@ -95,9 +95,10 @@ test("설정된 DB 호스트 이름은 JDBC URL 밖에 홀로 나와도 가린�
   assert.ok(!JSON.stringify(analyze(`심각: java.net.UnknownHostException: ${host}`)).includes(host));
 });
 
-test("redact는 호스트와 이름이 겹치는 다른 단어와 루프백은 남긴다", () => {
+test("redact는 알려진 호스트를 단어 경계 단위로만 가리고, 다른 단어에 붙은 호스트와 루프백은 남긴다(owner 결정)", () => {
   assert.equal(redact("http://localhost:18080 127.0.0.1 erp-gg", ["localhost", "127.0.0.1", "erp"]), "http://localhost:18080 127.0.0.1 erp-gg");
-  assert.equal(redact("db.fake.example dbxfakexexample", ["db.fake.example"]), "*** dbxfakexexample");
+  assert.equal(redact("http://127.0.0.1:18080/hypertexERP/ erp/x", ["erp"]), "http://127.0.0.1:18080/hypertexERP/ ***/x");
+  assert.equal(redact("db.fake.example dbxfakexexample Dept-DB.FAKE.EXAMPLEx", ["db.fake.example"]), "*** dbxfakexexample Dept-DB.FAKE.EXAMPLEx");
 });
 
 test("이번 기동 이후에 쓰인 로그만 읽는다", () => {

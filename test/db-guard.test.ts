@@ -3,16 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import type { AllowedDevDatabase } from "../src/config.ts";
-import { guardDatabases, inspectSfwConf, resolveContextXml } from "../src/db-guard.ts";
+import { databaseFingerprint, type AllowedDatabase } from "../src/config.ts";
+import { DEV_ONLY, guardDatabases, inspectSfwConf, resolveContextXml, type DbLists } from "../src/db-guard.ts";
 import { OtrError } from "../src/errors.ts";
+import { prodFingerprints } from "../plugin/src/db-lines.ts";
 
 const DEV_HOST = "192.0.2.10";
 const PROD_HOST = "198.51.100.20";
 const PASSWORD = "fake-password";
-const allowed: AllowedDevDatabase[] = [
-  { name: "fake-dev", type: "oracle", host: DEV_HOST, port: 1521, sid: "dev" },
-];
+const devList: AllowedDatabase[] = [{ name: "fake-dev", type: "oracle", host: DEV_HOST, port: 1521, sid: "dev" }];
+const prodList: AllowedDatabase[] = [{ name: "fake-prod", type: "oracle", host: PROD_HOST, port: 1521, sid: "PROD1" }];
+const allowed: DbLists = DEV_ONLY(devList);
+const NONE: ReadonlySet<string> = new Set();
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "otr-guard-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -41,7 +43,7 @@ const sfw = (body = "") => `<?xml version="1.0" encoding="utf-8"?>
 </config>`;
 
 function guard(contextXml: string, sfwConfXml = sfw()) {
-  return guardDatabases({ contextXml: Buffer.from(contextXml), sfwConfXml: Buffer.from(sfwConfXml), allowed });
+  return guardDatabases({ contextXml: Buffer.from(contextXml), sfwConfXml: Buffer.from(sfwConfXml), lists: allowed });
 }
 
 function blockedWith(code: string, run: () => unknown): OtrError {
@@ -179,7 +181,7 @@ test("구조가 깨졌거나 UTF-8이 아닌 XML은 거부한다", () => {
     blockedWith("XML_REJECTED", () => guard(broken));
   }
   blockedWith("XML_REJECTED", () =>
-    guardDatabases({ contextXml: Buffer.from(bothDev, "utf16le"), sfwConfXml: Buffer.from(sfw()), allowed }),
+    guardDatabases({ contextXml: Buffer.from(bothDev, "utf16le"), sfwConfXml: Buffer.from(sfw()), lists: allowed }),
   );
   blockedWith("XML_REJECTED", () => guard(`<?xml version="1.0" encoding="UTF-16"?>${bothDev}`));
 });
@@ -224,4 +226,90 @@ test("워크트리에 context.xml이 없으면 다른 checkout을 찾지 않고 
     resolveContextXml(main, null),
     path.join(main, "src", "main", "webapp", "META-INF", "context.xml"),
   );
+});
+
+const PROD_URL = `jdbc:oracle:thin:@${PROD_HOST}:1521:PROD1`;
+const guardWith = (lists: DbLists, contextXml: string, sfwConfXml = sfw()) =>
+  guardDatabases({ contextXml: Buffer.from(contextXml), sfwConfXml: Buffer.from(sfwConfXml), lists });
+
+test("운영 접속은 운영 목록과 이번 실행의 운영 허용이 모두 있을 때만 PROD로 통과한다", () => {
+  const prodOnly = context(resource("HYPERTEXERP", PROD_URL));
+  blockedWith("PROD_DB_BLOCKED", () => guardWith({ dev: devList, prod: prodList, allowProd: false, prodFingerprints: NONE }, prodOnly));
+  blockedWith("PROD_DB_BLOCKED", () => guardWith({ dev: devList, prod: [], allowProd: true, prodFingerprints: NONE }, prodOnly));
+  const report = guardWith({ dev: devList, prod: prodList, allowProd: true, prodFingerprints: NONE }, prodOnly);
+  assert.equal(report.dbMode, "prod");
+  assert.deepEqual(report.dbSummary, [{ name: "HYPERTEXERP", source: "context.xml", target: "PROD ***:1521/prod1" }]);
+  assert.equal(guard(context(resource("HYPERTEXERP", DEV_URL))).dbMode, "dev");
+});
+
+test("개발·운영 목록에 함께 있는 대상은 운영으로 보고, 운영 허용 없이는 막는다", () => {
+  const both: AllowedDatabase[] = [{ ...prodList[0]!, host: DEV_HOST, sid: "dev" }];
+  const devTarget = context(resource("HYPERTEXERP", DEV_URL));
+  blockedWith("PROD_DB_BLOCKED", () => guardWith({ dev: devList, prod: both, allowProd: false, prodFingerprints: NONE }, devTarget));
+  assert.equal(guardWith({ dev: devList, prod: both, allowProd: true, prodFingerprints: NONE }, devTarget).dbMode, "prod");
+});
+
+test("한 기동에 개발·운영 접속이 섞이면 MIXED_DB_BLOCKED로 막는다", () => {
+  const lists: DbLists = { dev: devList, prod: prodList, allowProd: true, prodFingerprints: NONE };
+  const mixedContext = context(resource("HYPERTEXERP", PROD_URL), resource("FACTORY", DEV_URL));
+  const error = blockedWith("MIXED_DB_BLOCKED", () => guardWith(lists, mixedContext));
+  assert.deepEqual(error.details, { dev: 1, prod: 1 });
+  const viaSfw = sfw(`<ud_connections><conn id="D" url="${DEV_URL}"/></ud_connections>`);
+  blockedWith("MIXED_DB_BLOCKED", () => guardWith(lists, context(resource("HYPERTEXERP", PROD_URL)), viaSfw));
+  assert.equal(guardWith(lists, context(resource("HYPERTEXERP", PROD_URL), resource("FACTORY", PROD_URL))).dbMode, "prod");
+});
+
+test("운영 지문과 맞는 대상은 개발 목록에 있어도 운영 허용 없이 막는다", () => {
+  const devTarget = context(resource("HYPERTEXERP", DEV_URL));
+  const fingerprint = databaseFingerprint({ host: DEV_HOST, port: 1521, sid: "DEV" });
+  blockedWith("PROD_DB_BLOCKED", () => guardWith(DEV_ONLY(devList, new Set([fingerprint])), devTarget));
+  blockedWith("PROD_DB_BLOCKED", () => guardWith({ dev: devList, prod: [], allowProd: true, prodFingerprints: new Set([fingerprint]) }, devTarget));
+  assert.equal(guardWith(DEV_ONLY(devList, new Set(["0".repeat(64)])), devTarget).dbMode, "dev");
+});
+
+test("지문으로만 막은 운영 대상의 오류에도 이름에 든 접속 호스트를 싣지 않는다", () => {
+  const HOST_ONLY_IN_URL = "proddb9";
+  const url = `jdbc:oracle:thin:@${HOST_ONLY_IN_URL}:1521:PROD9`;
+  const fingerprint = databaseFingerprint({ host: HOST_ONLY_IN_URL, port: 1521, sid: "PROD9" });
+  const listed: AllowedDatabase[] = [{ name: "섞임", type: "oracle", host: HOST_ONLY_IN_URL, port: 1521, sid: "PROD9" }];
+  const error = blockedWith("PROD_DB_BLOCKED", () => guardWith(DEV_ONLY(listed, new Set([fingerprint])), context(resource(HOST_ONLY_IN_URL, url))));
+  assert.equal(JSON.stringify(error.details).includes(HOST_ONLY_IN_URL), false);
+  const unlisted = blockedWith("PROD_DB_BLOCKED", () => guardWith(allowed, context(resource(HOST_ONLY_IN_URL, url))));
+  assert.equal(JSON.stringify(unlisted.details).includes(HOST_ONLY_IN_URL), false, "목록에 없는 호스트도 이름에서 가린다");
+});
+
+test("플러그인과 CLI의 운영 지문 규칙이 같다(호스트·SID 대소문자 무시)", () => {
+  const lines = `A=Prod-DB.fake.example:1521:PROD1|fake-u|fake-p\n# 주석\nB=${PROD_HOST}:1522:prod2|fake-u|fake-p`;
+  assert.equal(
+    prodFingerprints(lines),
+    [
+      databaseFingerprint({ host: "prod-db.fake.example", port: 1521, sid: "prod1" }),
+      databaseFingerprint({ host: PROD_HOST, port: 1522, sid: "PROD2" }),
+    ].join(","),
+  );
+  assert.equal(prodFingerprints(""), "");
+  assert.equal(prodFingerprints("broken"), null);
+});
+
+test("저장·출력되는 JNDI 이름에서 목록의 호스트와 겹치는 부분은 가린다", () => {
+  const HOST_LIKE = "dbhost7";
+  const hostLike: AllowedDatabase[] = [{ ...devList[0]!, host: HOST_LIKE }];
+  const url = `jdbc:oracle:thin:@${HOST_LIKE}:1521:DEV`;
+  const report = guardWith(DEV_ONLY(hostLike), context(resource("HYPERTEXERP", url), resource("dbhost7", url)));
+  assert.deepEqual(
+    report.dbSummary.map(({ name }) => name),
+    ["HYPERTEXERP", "***"],
+  );
+  assert.equal(JSON.stringify(report.dbSummary).includes("dbhost7"), false);
+  const sidLike: AllowedDatabase[] = [{ ...devList[0]!, sid: HOST_LIKE }, ...hostLike];
+  const sidUrl = `jdbc:oracle:thin:@${DEV_HOST}:1521:${HOST_LIKE}`;
+  const masked = guardWith(DEV_ONLY(sidLike), context(resource("HYPERTEXERP", sidUrl)));
+  assert.deepEqual(masked.dbSummary[0]?.target, "DEV ***:1521/***", "호스트와 같은 SID도 가린다");
+});
+
+test("운영 판정 오류에도 운영 호스트를 싣지 않는다", () => {
+  const error = blockedWith("PROD_DB_BLOCKED", () =>
+    guardWith({ dev: devList, prod: prodList, allowProd: false, prodFingerprints: NONE }, context(resource("HYPERTEXERP", PROD_URL))),
+  );
+  assert.equal(JSON.stringify({ message: error.message, details: error.details }).includes(PROD_HOST), false);
 });

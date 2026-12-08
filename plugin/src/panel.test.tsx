@@ -1,7 +1,17 @@
 import { mock } from "node:test";
 import { afterEach, assert, describe, hostError, mockHost, mount, test, type MockHost, type TestElement, type TestPanel } from "orca/testing";
 import { clampList } from "./budget.ts";
-import { botChatSelecting, DEV_READY, erp, instance, scenarios, selectedOf, snapshot, stoppedInstance } from "./panel.fixtures.ts";
+import {
+  botChatSelecting,
+  DEV_READY,
+  ENV_READY,
+  erp,
+  instance,
+  scenarios,
+  selectedOf,
+  snapshot,
+  stoppedInstance,
+} from "./panel.fixtures.ts";
 import * as panel from "./panel.tsx";
 import type { ActionReply, DbPreflight, RunnerSnapshot } from "./protocol.ts";
 
@@ -78,7 +88,7 @@ describe("현재 워크트리 카드", () => {
   test("실행 중에는 제어 버튼과 접속 정보를 보인다", async () => {
     const { view } = await show(snapshot({ active: erp(instance()) }));
     assert.deepEqual(buttons(view), ["동기화", "재시작", "중지", "브라우저 열기 ↗", "새로고침", "브라우저", "중지"]);
-    const facts = view.find({ type: "KeyValue" })?.props.items as { label: string; value: unknown }[];
+    const facts = view.find({ type: "KeyValue", label: "접속 정보" })?.props.items as { label: string; value: unknown }[];
     assert.deepEqual(
       facts.map(({ label, value }) => `${label}=${value}`),
       [
@@ -230,13 +240,14 @@ describe("작업트리 선택기", () => {
       prod_blocked: "danger",
       context_missing: "warning",
       config_issue: "warning",
+      cli_mismatch: "warning",
       unknown: "warning",
     } as const;
     for (const [status, tone] of Object.entries(tones)) {
       const dbPreflight = { status, label: `라벨-${status}`, detail: "" } as DbPreflight;
       const { view } = await show(snapshot({ active: scenarios.stopped.active, selected: selectedOf(erp(null), dbPreflight) }));
       assert.equal(view.find({ type: "Badge", text: `라벨-${status}` })?.props.tone, tone, status);
-      const blocks = status === "prod_blocked" || status === "context_missing";
+      const blocks = status === "prod_blocked" || status === "context_missing" || status === "cli_mismatch";
       assert.equal(view.find({ role: "button", text: "기동" })?.disabled, blocks, status);
       await view.unmount();
     }
@@ -260,6 +271,75 @@ describe("작업트리 선택기", () => {
     const { view } = await show(state);
     assert.ok(view.find({ type: "Callout", text: /목록이 잘려/ }));
     assert.ok(view.find({ text: /외 58개/ }));
+    assertClean(view);
+  });
+});
+
+describe("실행 환경 점검", () => {
+  const environmentOf = (shown: TestPanel) =>
+    (shown.find({ type: "KeyValue", label: "실행 환경 (읽기 전용)" })?.props.items as { label: string; value: unknown; tone?: string }[]) ?? null;
+
+  test("경로 네 개와 허용 목록을 읽기 전용으로 보이고 고칠 입력이나 버튼을 두지 않는다", async () => {
+    const { view } = await show(scenarios.stopped);
+    const items = environmentOf(view);
+    assert.deepEqual(
+      items?.map(({ label, value, tone }) => [label, value, tone]),
+      [...ENV_READY.paths, ENV_READY.allowlist, { label: "운영 DB 접속", value: "없음 · 운영 DB로 기동하지 않음" }].map(({ label, value }) => [
+        label,
+        value,
+        undefined,
+      ]),
+    );
+    assert.equal(view.find({ type: "Callout", title: "플러그인 설정에서 지정" }), null);
+    assert.deepEqual(buttons(view), ["기동", "디버그 기동", "새로고침"]);
+    assert.deepEqual(view.findAll({ type: "TextInput" }), []);
+    assertClean(view);
+  });
+
+  test("경로를 정하지 못하면 플러그인 설정에서 지정하라고 안내하고, 허용 목록이 없으면 패널에서 고칠 수 없다고 알린다", async () => {
+    const { view } = await show(scenarios["env-needs-setting"]);
+    const items = environmentOf(view)!;
+    assert.deepEqual(items.map(({ tone }) => tone), ["warning", undefined, undefined, "warning", "warning", undefined]);
+    const setting = view.find({ type: "Callout", title: "플러그인 설정에서 지정" });
+    assert.equal(setting?.props.tone, "warning");
+    assert.ok(view.find({ type: "Callout", text: /Tomcat 7 홈, WebSquare 홈 경로를 정하지 못해 기동할 수 없습니다/ }));
+    assert.ok(view.find({ type: "Callout", title: "개발 DB 허용 목록 확인", text: /패널에서는 고칠 수 없습니다/ }));
+    assertClean(view);
+  });
+
+  test("경로 안내는 자동 탐지를 약속하지 않는다(WebSquare는 탐지하지 않는다)", async () => {
+    const { view } = await show(scenarios["env-needs-setting"]);
+    const setting = view.find({ type: "Callout", title: "플러그인 설정에서 지정" });
+    assert.ok(setting);
+    assert.equal(view.find({ type: "Callout", text: /자동 탐지합니다/ }), null);
+  });
+
+  test("허용 목록이 두 곳에 있으면 config.json 목록을 쓰지 않는다고 알린다", async () => {
+    const environment = { ...ENV_READY, ignored: ["allowed-dev-databases.json", "config.json"] };
+    const { view } = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), DEV_READY, environment) }));
+    assert.ok(
+      view.find({
+        type: "Callout",
+        title: "개발 DB 허용 목록이 여러 곳에 있음",
+        text: /allowed-dev-databases\.json·config\.json의 개발 DB 허용 목록은 쓰지 않습니다/,
+      }),
+    );
+    assertClean(view);
+  });
+
+  test("이전 CLI라 doctor를 거절했으면 CLI 버전 확인을 알리고 기동을 막으며 실행 환경 표는 그리지 않는다", async () => {
+    const mismatch: DbPreflight = { status: "cli_mismatch", label: "CLI 버전 확인 필요", detail: "cliPath를 확인하세요" };
+    const { view, host } = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), mismatch, null) }));
+    assert.equal(view.find({ type: "Badge", text: "CLI 버전 확인 필요" })?.props.tone, "warning");
+    assert.equal(environmentOf(view), null);
+    for (const text of ["기동", "디버그 기동"]) assert.equal(view.find({ role: "button", text })?.disabled, true, text);
+    assert.deepEqual(requestsOf(host, "runner.start"), []);
+    assertClean(view);
+  });
+
+  test("진단 전이면 실행 환경을 그리지 않는다", async () => {
+    const { view } = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), DEV_READY, null) }));
+    assert.equal(environmentOf(view), null);
     assertClean(view);
   });
 });
@@ -417,7 +497,7 @@ describe("인스턴스 목록", () => {
 describe("긴 접속 정보", () => {
   const facts = (shown: TestPanel) =>
     Object.fromEntries(
-      (shown.find({ type: "KeyValue" })?.props.items as { label: string; value: unknown }[]).map(({ label, value }) => [label, value]),
+      (shown.find({ type: "KeyValue", label: "접속 정보" })?.props.items as { label: string; value: unknown }[]).map(({ label, value }) => [label, value]),
     );
 
   test("DB 650개 요약이 들어간 카드도 접속 정보를 모두 그린다", async () => {
@@ -650,5 +730,116 @@ describe("가시성", () => {
     await shown.unmount();
     view = null;
     assert.deepEqual(requestsOf(host, "runner.visibility").at(-1), { visible: false });
+  });
+});
+
+describe("운영 DB 조회 모드", () => {
+  const PROD_LIST = { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null };
+  /** 요청 응답에는 토큰이 없다. 토큰은 worker가 열린 패널로 보내는 runner.prodArmed로만 온다. */
+  const ARMED = { ok: true, targets: PROD_LIST.entries, expiresInSeconds: 60 };
+  /** 패널이 마지막으로 보낸 1단계 요청의 식별자와 그 밖의 입력 */
+  function lastArm(host: MockHost): { requestId: string; rest: Record<string, unknown> } {
+    const { requestId, ...rest } = requestsOf(host, "runner.armProd").at(-1) as { requestId: string };
+    return { requestId, rest };
+  }
+  const announce = (
+    view: TestPanel,
+    host: MockHost,
+    token: string,
+    kind: "start" | "restart" = "start",
+    instanceUuid: string | null = null,
+    requestId = lastArm(host).requestId,
+  ) =>
+    view.post("runner.prodArmed", { requestId, workspaceKey: "key-erp-gg", kind, instanceUuid, token, targets: PROD_LIST.entries, expiresInSeconds: 60 });
+
+  test("운영 목록이 없으면 운영 기동 버튼을 보이지 않는다", async () => {
+    const { view } = await show(scenarios.stopped);
+    assert.equal(view.find({ role: "button", text: "운영 DB로 기동" }), null);
+  });
+
+  test("운영 기동은 패널 안에서 두 번 눌러야 하고, 확인 단계에 가린 대상과 경고를 보인다", async () => {
+    const state = snapshot({ active: erp(stoppedInstance()), prodAllowlist: PROD_LIST });
+    const { view, host } = await show(state, { "runner.armProd": ARMED });
+    await view.press({ role: "button", text: "운영 DB로 기동" });
+    assert.deepEqual(lastArm(host).rest, { workspaceKey: "key-erp-gg", kind: "start" });
+    assert.equal(requestsOf(host, "runner.armProd").length, 1);
+    assert.deepEqual(requestsOf(host, "runner.start"), [], "첫 누름으로는 기동하지 않는다");
+    assert.equal(view.find({ type: "Callout", title: "운영 DB로 기동할까요?" }), null, "토큰이 오기 전에는 확인 단계를 열지 않는다");
+    await announce(view, host, "token-other", "start", null, "someone-else");
+    assert.equal(view.find({ type: "Callout", title: "운영 DB로 기동할까요?" }), null, "이 패널이 기다리지 않는 확인은 보이지 않는다");
+    await announce(view, host, "token-1");
+    const confirm = view.find({ type: "Callout", title: "운영 DB로 기동할까요?" });
+    assert.equal(confirm?.props.tone, "danger");
+    assert.ok(view.find({ type: "Callout", text: /운영 조회 PROD \*\*\*:1521\/prod1/ }));
+    assert.ok(view.find({ type: "Callout", text: /운영 데이터가 실제로 바뀝니다/ }));
+    await view.press({ role: "button", text: "운영 DB로 기동 확인" });
+    assert.deepEqual(requestsOf(host, "runner.start"), [{ workspaceKey: "key-erp-gg", debug: false, prodToken: "token-1" }]);
+    assert.equal(view.find({ type: "Callout", title: "운영 DB로 기동할까요?" }), null);
+    assertClean(view);
+  });
+
+  test("취소하면 확인 단계를 닫고 아무것도 보내지 않는다", async () => {
+    const { view, host } = await show(snapshot({ active: erp(null), prodAllowlist: PROD_LIST }), { "runner.armProd": ARMED });
+    await view.press({ role: "button", text: "운영 DB로 기동" });
+    await announce(view, host, "token-1");
+    await view.press({ role: "button", text: "취소" });
+    assert.equal(view.find({ type: "Callout", title: "운영 DB로 기동할까요?" }), null);
+    assert.deepEqual(requestsOf(host, "runner.start"), []);
+  });
+
+  test("운영 DB 차단 예정(개발 기준)이어도 운영 기동은 열어 두고, context.xml이 없으면 막는다", async () => {
+    const blocked: DbPreflight = { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "" };
+    const { view } = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), blocked), prodAllowlist: PROD_LIST }));
+    assert.equal(view.find({ role: "button", text: "기동" })?.disabled, true);
+    assert.equal(view.find({ role: "button", text: "운영 DB로 기동" })?.disabled, false);
+    await view.unmount();
+    const missing: DbPreflight = { status: "context_missing", label: "context.xml 없음", detail: "" };
+    const second = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), missing), prodAllowlist: PROD_LIST }));
+    assert.equal(second.view.find({ role: "button", text: "운영 DB로 기동" })?.disabled, true);
+  });
+
+  test("운영 인스턴스는 빨간 운영 DB 배지를 보이고, 동기화 없이 운영 재시작 확인과 중지만 둔다", async () => {
+    const prod = instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" });
+    const state = snapshot({ active: erp(prod), prodAllowlist: PROD_LIST });
+    const { view, host } = await show(state, { "runner.armProd": ARMED });
+    assert.ok(view.findAll({ type: "Badge", text: "운영 DB" }).every((badge) => badge.props.tone === "danger"));
+    assert.equal(view.findAll({ type: "Badge", text: "운영 DB" }).length, 2, "카드와 목록 행");
+    assert.ok(view.find({ type: "Callout", title: "운영 DB로 실행 중" }));
+    assert.deepEqual(buttons(view), ["운영 DB로 재시작", "중지", "브라우저 열기 ↗", "새로고침", "브라우저", "중지"]);
+    await view.press({ role: "button", text: "운영 DB로 재시작" });
+    assert.deepEqual(lastArm(host).rest, { workspaceKey: "key-erp-gg", kind: "restart", instanceUuid: "00000000-0000-4000-8000-000000000001" });
+    await announce(view, host, "token-2", "restart", "00000000-0000-4000-8000-000000000001");
+    await view.press({ role: "button", text: "운영 DB로 재시작 확인" });
+    assert.deepEqual(requestsOf(host, "runner.restart"), [{ ...TARGET, prodToken: "token-2" }]);
+    assertClean(view);
+  });
+
+  test("운영 표시가 남은 실패 기록에는 운영 배지와 실행 중 안내를 보이지 않고 일반 기동을 둔다", async () => {
+    const failed = instance({ prodDatabase: true, status: "failed", alive: false });
+    const { view } = await show(snapshot({ active: erp(failed), prodAllowlist: PROD_LIST }));
+    assert.equal(view.find({ type: "Callout", title: "운영 DB로 실행 중" }), null);
+    assert.deepEqual(view.findAll({ type: "Badge", text: "운영 DB" }), []);
+    assert.ok(buttons(view).includes("기동"), JSON.stringify(buttons(view)));
+  });
+
+  test("JVM이 없는 운영 기록은 운영 기록 정리로 중지를 보내 기록만 지운다", async () => {
+    const failed = instance({ prodDatabase: true, status: "failed", alive: false });
+    const { view, host } = await show(snapshot({ active: erp(failed), prodAllowlist: PROD_LIST }));
+    await view.press({ role: "button", text: "운영 기록 정리" });
+    assert.deepEqual(requestsOf(host, "runner.stop"), [{ ...TARGET, from: "card" }]);
+  });
+
+  test("실패 상태라도 운영 JVM이 살아 있으면 운영 배지와 실행 중 안내를 유지한다", async () => {
+    const alive = instance({ prodDatabase: true, status: "failed", alive: true });
+    const { view } = await show(snapshot({ active: erp(alive), prodAllowlist: PROD_LIST }));
+    assert.ok(view.find({ type: "Callout", title: "운영 DB로 실행 중" }));
+    assert.equal(view.findAll({ type: "Badge", text: "운영 DB" }).length, 2, "카드와 목록 행");
+  });
+
+  test("실행 환경 카드에 운영 목록 건수와 설정 화면 안내를 보인다", async () => {
+    const { view } = await show(snapshot({ active: erp(null), prodAllowlist: PROD_LIST }));
+    const items = view.find({ type: "KeyValue", label: "실행 환경 (읽기 전용)" })?.props.items as { label: string; value: string }[];
+    assert.equal(items.at(-1)?.value, "1건 · 플러그인 설정 · 운영 기동을 확인할 때만 CLI에 넘김");
+    assert.ok(view.find({ type: "Text", text: /Tomcat Runner 플러그인 설정에서 고칩니다/ }));
   });
 });

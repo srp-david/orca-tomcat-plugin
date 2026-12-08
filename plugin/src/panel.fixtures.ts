@@ -2,6 +2,7 @@ import {
   isActive,
   type ActiveWorkspace,
   type DbPreflight,
+  type EnvironmentView,
   type InstanceDetail,
   type RunnerSnapshot,
   type SelectedWorkspace,
@@ -33,6 +34,7 @@ export function instance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
     httpPort: 18080,
     lastError: null,
     stateReadable: true,
+    prodDatabase: false,
     ...patch,
   };
 }
@@ -55,11 +57,41 @@ export function erp(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind
 
 export const DEV_READY: DbPreflight = { status: "dev_ready", label: "DEV 준비됨", detail: "HYPERTEXERP · DEV ***:1521/dev" };
 
-export function selectedOf(active: Extract<ActiveWorkspace, { kind: "erp" }>, dbPreflight = DEV_READY): SelectedWorkspace {
+export const ENV_READY: EnvironmentView = {
+  paths: [
+    { label: "Tomcat 7 홈", value: "C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0 · 자동 탐지", ok: true },
+    { label: "JDK 8 홈", value: "C:\\Program Files\\Java\\jdk1.8.0_202 · 자동 탐지", ok: true },
+    { label: "JDK 17 홈 (Gradle)", value: "C:\\tools\\jdk-17 · 플러그인 설정", ok: true },
+    { label: "WebSquare 홈", value: "C:\\tools\\websquare · 플러그인 설정", ok: true },
+  ],
+  allowlist: { label: "개발 DB 허용 목록", value: "1건 · allowed-dev-databases.json · fake-dev DEV ***:1521/dev", ok: true },
+  ignored: [],
+};
+
+export const ENV_NEEDS_SETTING: EnvironmentView = {
+  paths: [
+    {
+      label: "Tomcat 7 홈",
+      value: "자동 탐지 후보 2개라 고르지 않았습니다: C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0, C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0.109",
+      ok: false,
+    },
+    ENV_READY.paths[1]!,
+    ENV_READY.paths[2]!,
+    { label: "WebSquare 홈", value: "자동 탐지하지 않습니다", ok: false },
+  ],
+  allowlist: { label: "개발 DB 허용 목록", value: "없음 · 플러그인 설정에 입력하거나 팀에서 받은 allowed-dev-databases.json을(를) .orca-tomcat-runner 폴더에 넣으세요", ok: false },
+  ignored: [],
+};
+
+export function selectedOf(
+  active: Extract<ActiveWorkspace, { kind: "erp" }>,
+  dbPreflight = DEV_READY,
+  environment: EnvironmentView | null = ENV_READY,
+): SelectedWorkspace {
   const { workspaceKey, displayName, branch, erpType, instance } = active;
-  if (instance === null) return { workspaceKey, displayName, branch, erpType, instance, dbPreflight };
+  if (instance === null) return { workspaceKey, displayName, branch, erpType, instance, dbPreflight, environment };
   const { displayPath: _path, workspaceName: _name, ...card } = instance;
-  return { workspaceKey, displayName, branch, erpType, instance: card, dbPreflight };
+  return { workspaceKey, displayName, branch, erpType, instance: card, dbPreflight, environment };
 }
 
 export function optionOf({ workspaceKey, displayName, branch, instance }: SelectedWorkspace): WorkspaceOption {
@@ -102,6 +134,7 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     pending: [],
     notices: [],
     cliError: null,
+    prodAllowlist: null,
     updatedAt: "2026-01-01T00:00:00.000Z",
     ...patch,
   };
@@ -169,6 +202,18 @@ export const scenarios = {
     { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "DEV 화이트리스트 밖의 Oracle 접속 (PROD_DB_BLOCKED)" },
     "main",
   ),
+  "env-needs-setting": snapshot({
+    active: erp(null),
+    selected: selectedOf(
+      erp(null),
+      { status: "config_issue", label: "DB 설정 확인 필요", detail: "DEV DB 허용 목록(allowed-dev-databases.json)이 없습니다." },
+      ENV_NEEDS_SETTING,
+    ),
+  }),
+  "prod-running": snapshot({
+    active: erp(instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" })),
+    prodAllowlist: { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null },
+  }),
   "non-erp": snapshot({
     active: {
       kind: "non-erp",

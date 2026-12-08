@@ -27,6 +27,7 @@ import {
 import type { Phase } from "./contract.ts";
 import {
   controlOf,
+  isActive,
   openableUrlOf,
   type ActionNotice,
   type ActionReply,
@@ -34,9 +35,11 @@ import {
   type ActiveWorkspace,
   type DbPreflightStatus,
   type CardInstance,
+  type EnvironmentView,
   type InstanceCore,
   type InstanceSummary,
   type PendingAction,
+  type ProdAllowlistView,
   type RunnerSnapshot,
   type SelectedWorkspace,
 } from "./protocol.ts";
@@ -49,6 +52,12 @@ const snapshot = atom<RunnerSnapshot | null>(null);
 const failure = atom<string | null>(null);
 const sending = atom(false);
 const armedStop = atom<string | null>(null);
+
+type ArmedProd = { workspaceKey: string; kind: "start" | "restart"; instanceUuid: string | null; token: string; targets: string[] };
+const armedProd = atom<ArmedProd | null>(null);
+/** 이 패널이 1단계를 눌러 기다리는 요청. 다른 패널·외부 요청이 만든 확인은 보이지 않는다. */
+let awaitingArm: string | null = null;
+let armCounter = 0;
 
 let visible: ReadonlyAtom<boolean>;
 let visibility = createVisibilityReporter();
@@ -70,6 +79,9 @@ const PHASES: Record<Phase, string> = {
   idle: "대기",
 };
 
+/** 운영 표시는 JVM이 살아 있거나(실패·확인 불가 상태라도) 뜨는 중일 때 보인다. */
+const prodLive = (instance: InstanceCore | null): boolean => instance !== null && instance.prodDatabase && isActive(instance);
+
 const STATUS_TONES: Record<InstanceSummary["status"], Tone> = {
   starting: "accent",
   running: "success",
@@ -86,11 +98,12 @@ const PREFLIGHT_TONES: Record<DbPreflightStatus, Tone> = {
   prod_blocked: "danger",
   context_missing: "warning",
   config_issue: "warning",
+  cli_mismatch: "warning",
   unknown: "warning",
 };
 
 /** CLI가 기동을 거절할 것이 분명한 판정. 실행 중인 인스턴스의 중지·브라우저 열기는 막지 않는다. */
-const BLOCKS_START: ReadonlySet<DbPreflightStatus> = new Set(["prod_blocked", "context_missing"]);
+const BLOCKS_START: ReadonlySet<DbPreflightStatus> = new Set(["prod_blocked", "context_missing", "cli_mismatch"]);
 
 function messageOf(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
@@ -152,6 +165,12 @@ export function setup(ctx: PanelContext): () => void {
       set(snapshot, next);
       visibility.forgetAcknowledgement();
       visibility.want(read(visible));
+    }),
+    // 확인 토큰은 요청 응답이 아니라 열린 패널로만 온다.
+    plugin.on("runner.prodArmed", ({ requestId, workspaceKey, kind, instanceUuid, token, targets }) => {
+      if (awaitingArm === null || requestId !== awaitingArm) return;
+      awaitingArm = null;
+      set(armedProd, { workspaceKey, kind, instanceUuid, token, targets });
     }),
   );
   void load("runner.snapshot");
@@ -255,13 +274,50 @@ function OpenButton({ instance, from }: { instance: InstanceCore; from: Origin }
   );
 }
 
-function Controls({ workspace, busy }: { workspace: SelectedWorkspace; busy: boolean }) {
+/** 운영 DB 기동을 막는 판정. 운영 DB 차단 예정(prod_blocked)은 개발 기준 판정이라 운영 기동은 막지 않는다. */
+const BLOCKS_PROD_START: ReadonlySet<DbPreflightStatus> = new Set(["context_missing", "cli_mismatch"]);
+
+async function armProd(workspaceKey: string, kind: "start" | "restart", instanceUuid?: string): Promise<void> {
+  set(failure, null);
+  try {
+    set(armedProd, null);
+    const requestId = `arm-${Date.now().toString(36)}-${(armCounter += 1)}`;
+    awaitingArm = requestId;
+    const reply = await plugin.request("runner.armProd", {
+      requestId,
+      workspaceKey,
+      kind,
+      ...(instanceUuid === undefined ? {} : { instanceUuid }),
+    });
+    if (!reply.ok) {
+      if (awaitingArm === requestId) awaitingArm = null;
+      set(failure, reply.message);
+    }
+  } catch (error) {
+    set(failure, messageOf(error));
+  }
+}
+
+function confirmProd(armed: ArmedProd, instance: InstanceCore | null): Promise<void> {
+  set(armedProd, null);
+  const { workspaceKey, token } = armed;
+  if (armed.kind === "start") return send(() => plugin.request("runner.start", { workspaceKey, debug: false, prodToken: token }));
+  if (instance === null) return Promise.resolve();
+  return send(() => plugin.request("runner.restart", { ...targetOf(instance), prodToken: token }));
+}
+
+function prodReady(list: ProdAllowlistView | null): boolean {
+  return list !== null && list.error === null && list.count > 0;
+}
+
+function Controls({ workspace, busy, prodList }: { workspace: SelectedWorkspace; busy: boolean; prodList: ProdAllowlistView | null }) {
   const { instance, workspaceKey } = workspace;
   const control = controlOf(instance, busy);
   const disabled = read(sending);
   if (control === "busy" || control === "unverified") return null;
   if (control === "start" || instance === null) {
     const blocked = disabled || BLOCKS_START.has(workspace.dbPreflight.status);
+    const prodBlocked = disabled || BLOCKS_PROD_START.has(workspace.dbPreflight.status);
     const start = (debug: boolean) => () => send(() => plugin.request("runner.start", { workspaceKey, debug }));
     return (
       <Row gap="xs" wrap>
@@ -271,12 +327,29 @@ function Controls({ workspace, busy }: { workspace: SelectedWorkspace; busy: boo
         <Button size="sm" variant="outline" icon="bug" disabled={blocked} onPress={start(true)}>
           디버그 기동
         </Button>
+        {prodReady(prodList) ? (
+          <Button size="sm" variant="outline" tone="danger" icon="warning" disabled={prodBlocked} onPress={() => armProd(workspaceKey, "start")}>
+            운영 DB로 기동
+          </Button>
+        ) : null}
+        {instance?.prodDatabase && instance.stateReadable ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="stop"
+            disabled={disabled}
+            onPress={() => send(() => plugin.request("runner.stop", { ...targetOf(instance), from: "card" }))}
+          >
+            운영 기록 정리
+          </Button>
+        ) : null}
       </Row>
     );
   }
+  const prod = instance.prodDatabase;
   return (
     <Row gap="xs" wrap>
-      {control === "serve" ? (
+      {control === "serve" && !prod ? (
         <Button
           size="sm"
           variant="outline"
@@ -287,18 +360,63 @@ function Controls({ workspace, busy }: { workspace: SelectedWorkspace; busy: boo
           동기화
         </Button>
       ) : null}
-      <Button
-        size="sm"
-        variant="outline"
-        icon="refresh"
-        disabled={disabled}
-        onPress={() => send(() => plugin.request("runner.restart", targetOf(instance)))}
-      >
-        재시작
-      </Button>
+      {prod ? (
+        prodReady(prodList) ? (
+          <Button
+            size="sm"
+            variant="outline"
+            tone="danger"
+            icon="refresh"
+            disabled={disabled}
+            onPress={() => armProd(workspaceKey, "restart", instance.instanceUuid)}
+          >
+            운영 DB로 재시작
+          </Button>
+        ) : null
+      ) : (
+        <Button
+          size="sm"
+          variant="outline"
+          icon="refresh"
+          disabled={disabled}
+          onPress={() => send(() => plugin.request("runner.restart", targetOf(instance)))}
+        >
+          재시작
+        </Button>
+      )}
       <StopButton instance={instance} from="card" />
       {control === "serve" ? <OpenButton instance={instance} from="card" /> : null}
     </Row>
+  );
+}
+
+/** 운영 기동 2단계. 브라우저 dialog 없이 패널 안에서 한 번 더 누르게 한다. */
+function ProdConfirm({ workspace }: { workspace: SelectedWorkspace }) {
+  const armed = read(armedProd);
+  if (armed === null || armed.workspaceKey !== workspace.workspaceKey) return null;
+  const verb = armed.kind === "start" ? "기동" : "재시작";
+  return (
+    <Callout tone="danger" title={`운영 DB로 ${verb}할까요?`}>
+      <Stack gap="xs">
+        <Text size="sm">운영으로 붙을 수 있는 대상:</Text>
+        {armed.targets.map((target) => (
+          <Text key={target} size="sm" weight="medium">
+            {target}
+          </Text>
+        ))}
+        <Text size="sm">
+          이 앱은 읽기 전용이 아닙니다. 화면에서 저장·삭제하거나 로그인하면 운영 데이터가 실제로 바뀝니다. 조회만 확인하고 바로 중지하세요.
+        </Text>
+        <Row gap="xs" wrap>
+          <Button size="sm" tone="danger" icon="warning" disabled={read(sending)} onPress={() => confirmProd(armed, workspace.instance)}>
+            {`운영 DB로 ${verb} 확인`}
+          </Button>
+          <Button size="sm" variant="ghost" onPress={() => set(armedProd, null)}>
+            취소
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
   );
 }
 
@@ -368,6 +486,63 @@ function Preflight({ workspace }: { workspace: SelectedWorkspace }) {
   );
 }
 
+function prodItem(list: ProdAllowlistView | null): { label: string; value: string; ok: boolean } {
+  const label = "운영 DB 접속";
+  if (list === null) return { label, value: "없음 · 운영 DB로 기동하지 않음", ok: true };
+  if (list.error !== null) return { label, value: `형식 오류 · ${list.error}`, ok: false };
+  return { label, value: `${list.count}건 · 플러그인 설정 · 운영 기동을 확인할 때만 CLI에 넘김`, ok: true };
+}
+
+/** 읽기 전용이다. 경로와 개발·운영 DB 목록은 플러그인 설정에서, 팀 파일은 파일로만 바꾼다. */
+function Environment({ environment, prodList }: { environment: EnvironmentView | null; prodList: ProdAllowlistView | null }) {
+  if (environment === null) return null;
+  const { paths, allowlist, ignored } = environment;
+  const prod = prodItem(prodList);
+  const unresolved = paths.filter(({ ok }) => !ok);
+  return (
+    <Stack gap="xs">
+      <KeyValue
+        label="실행 환경 (읽기 전용)"
+        items={[...paths, allowlist, prod].map(({ label, value, ok }) => ({
+          label,
+          value: fitFact(value),
+          tone: ok ? undefined : "warning",
+          code: ok,
+        }))}
+      />
+      <Text muted size="xs">
+        경로, 개발 DB 허용 목록, 운영 DB 접속은 Orca 설정의 Tomcat Runner 플러그인 설정에서 고칩니다. 패널에서는 고칠 수 없습니다.
+      </Text>
+      {unresolved.length === 0 ? null : (
+        <Callout tone="warning" title="플러그인 설정에서 지정">
+          <Text size="sm">
+            {`${unresolved.map(({ label }) => label).join(", ")} 경로를 정하지 못해 기동할 수 없습니다. Orca 설정의 Tomcat Runner 플러그인 설정에서 절대 경로를 지정하세요.`}
+          </Text>
+        </Callout>
+      )}
+      {ignored.length === 0 ? null : (
+        <Callout tone="warning" title="개발 DB 허용 목록이 여러 곳에 있음">
+          <Text size="sm">
+            {`${ignored.join("·")}의 개발 DB 허용 목록은 쓰지 않습니다(우선순위: 플러그인 설정 → allowed-dev-databases.json → config.json). 혼동하지 않도록 쓰지 않는 쪽을 지우세요.`}
+          </Text>
+        </Callout>
+      )}
+      {allowlist.ok ? null : (
+        <Callout tone="warning" title="개발 DB 허용 목록 확인">
+          <Text size="sm">
+            패널에서는 고칠 수 없습니다. 플러그인 설정의 개발 DB 허용 목록에 입력하거나, 팀에서 받은 allowed-dev-databases.json을 .orca-tomcat-runner 폴더에 넣은 뒤 새로고침하세요.
+          </Text>
+        </Callout>
+      )}
+      {prod.ok ? null : (
+        <Callout tone="warning" title="운영 DB 접속 확인">
+          <Text size="sm">{`플러그인 설정의 운영 DB 접속을 고치기 전에는 운영 DB로 기동할 수 없습니다. ${prod.value}`}</Text>
+        </Callout>
+      )}
+    </Stack>
+  );
+}
+
 function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: RunnerSnapshot }) {
   const { instance, workspaceKey } = workspace;
   const mine = (entry: { workspaceKey: string }) => entry.workspaceKey === workspaceKey;
@@ -378,11 +553,18 @@ function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: Ru
       <Stack gap="sm">
         <Row gap="xs" align="center" wrap>
           <Badge tone={STATUS_TONES[status]}>{status}</Badge>
+          {prodLive(instance) ? <Badge tone="danger">운영 DB</Badge> : null}
           {instance === null || instance.stateReadable ? null : <Badge tone="warning">조회 실패</Badge>}
           <Progress instance={instance} action={action} />
         </Row>
+        {prodLive(instance) ? (
+          <Callout tone="danger" title="운영 DB로 실행 중">
+            <Text size="sm">저장·삭제하거나 로그인하면 운영 데이터가 바뀝니다. 조회 확인이 끝나면 바로 중지하세요.</Text>
+          </Callout>
+        ) : null}
         <Preflight workspace={workspace} />
-        <Controls workspace={workspace} busy={action !== undefined} />
+        <Controls workspace={workspace} busy={action !== undefined} prodList={state.prodAllowlist} />
+        <ProdConfirm workspace={workspace} />
         {state.cliError === null ? null : (
           <Callout tone="warning" title="CLI를 쓸 수 없음">
             <Text size="sm">{state.cliError}</Text>
@@ -397,6 +579,7 @@ function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: Ru
           </Callout>
         )}
         {instance === null ? null : <Facts instance={instance} />}
+        <Environment environment={workspace.environment} prodList={state.prodAllowlist} />
       </Stack>
     </Card>
   );
@@ -478,6 +661,7 @@ function InstanceRow({ instance, busy }: { instance: InstanceSummary; busy: bool
     <ListItem title={instance.workspaceName} description={`:${instance.httpPort} · ${instance.displayPath}`}>
       <Row gap="xs" align="center" wrap>
         <Badge tone={STATUS_TONES[instance.status]}>{instance.status}</Badge>
+        {prodLive(instance) ? <Badge tone="danger">운영 DB</Badge> : null}
         {instance.stateReadable ? null : <Badge tone="warning">조회 실패</Badge>}
         {instance.workspaceMissing ? <Badge tone="warning">워크트리 없음</Badge> : null}
         {control === "serve" ? <OpenButton instance={instance} from="list" /> : null}

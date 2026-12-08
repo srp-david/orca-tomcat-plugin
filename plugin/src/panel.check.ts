@@ -20,4 +20,6 @@ export default defineCheck({
   "non-erp": scene(scenarios["non-erp"]),
   "bot-chat-picker": scene(scenarios["bot-chat-picker"]),
   "bot-chat-prod-blocked": scene(scenarios["bot-chat-prod-blocked"]),
+  "env-needs-setting": scene(scenarios["env-needs-setting"]),
+  "prod-running": scene(scenarios["prod-running"]),
 });

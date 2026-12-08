@@ -56,15 +56,32 @@ test("필드가 빠지거나 상태값이 계약 밖이면 거부한다", () => 
 });
 
 const dbSummary = [{ name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" }];
+
+function validEnvironment(): Record<string, unknown> {
+  const check = (key: string) => ({ key, path: "C:\\tools", source: "detected", ok: true, detail: "d", candidates: [] });
+  return {
+    paths: ["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome"].map(check),
+    allowlist: {
+      source: "allowed-dev-databases.json",
+      ok: true,
+      count: 1,
+      entries: [{ name: "fake", target: "DEV ***:1521/dev" }],
+      ignored: [],
+      detail: "d",
+    },
+    prodCount: null,
+  };
+}
 const validData: Record<string, Record<string, unknown>[]> = {
   doctor: [
     {
       id: "0123456789ab",
       workspacePath: "C:\\ws",
       erpType: "erp-gg",
-      checks: [{ name: "config", ok: true, detail: "d" }],
+      checks: [{ name: "tomcatHome", ok: true, detail: "d" }],
       dbSummary,
       dbConnectivity: "unverified",
+      environment: validEnvironment(),
     },
   ],
   start: [validState()],
@@ -109,6 +126,29 @@ test("dbSummary의 source는 정해진 두 파일 이름만 받아들인다", ()
     for (const command of ["start", "stop", "restart"]) assert.equal(envelope(command, state), false, source);
     assert.equal(envelope("status", { id: "0123456789ab", status: "running", instance: state }), false, source);
     assert.equal(envelope("status", { instances: [state] }), false, source);
+  }
+});
+
+test("doctor의 environment는 네 경로를 정해진 순서로, 출처는 정해진 값만 받아들인다", () => {
+  const doctor = (environment: unknown) => envelope("doctor", { ...validData.doctor![0], environment });
+  const paths = validEnvironment().paths as Record<string, unknown>[];
+  assert.equal(doctor(validEnvironment()), true);
+  assert.equal(doctor({ ...validEnvironment(), paths: paths.slice(1) }), false);
+  assert.equal(doctor({ ...validEnvironment(), paths: paths.toReversed() }), false);
+  assert.equal(doctor({ ...validEnvironment(), paths: [{ ...paths[0], source: "guess" }, ...paths.slice(1)] }), false);
+  assert.equal(doctor({ ...validEnvironment(), paths: [{ ...paths[0], path: null, candidates: ["C:\\a", 1] }, ...paths.slice(1)] }), false);
+  const allowlist = validEnvironment().allowlist as Record<string, unknown>;
+  for (const bad of [
+    { source: "other.json" },
+    { count: -1 },
+    { entries: [1] },
+    { entries: ["fake DEV ***:1521/dev"] },
+    { entries: [{ name: "fake" }] },
+    { entries: [{ name: "fake", target: "DEV ***:1521/dev", host: "db.example" }] },
+    { ignored: "no" },
+    { ignored: ["setting"] },
+  ]) {
+    assert.equal(doctor({ ...validEnvironment(), allowlist: { ...allowlist, ...bad } }), false, JSON.stringify(bad));
   }
 });
 

@@ -15,6 +15,7 @@ import {
   splitCommandLine,
   stopProcess,
   takeSnapshot,
+  withoutDbEnv,
   type ExpectedProcess,
   type Snapshot,
 } from "../src/process.ts";
@@ -289,6 +290,8 @@ test("JVM 인자는 격리 경로·프로필·인스턴스 표시를 담고 디�
   }
   assert.deepEqual(args.slice(-2), ["org.apache.catalina.startup.Bootstrap", "start"]);
   assert.ok(!args.some((arg) => arg.includes("jdwp")));
+  // 운영 배치 job은 sfw.scheduler=true인 서버에서만 돈다. 운영 조회 모드에서도 러너는 이 값을 켜지 않는다.
+  assert.ok(!args.some((arg) => /sfw\.scheduler/i.test(arg)));
   assert.ok(
     jvmArguments({ ...base, jdwpPort: 15005 }).includes(
       "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:15005",
@@ -306,8 +309,16 @@ test("자식 환경에서 JVM·Node 주입 변수를 지운다", () => {
     NODE_OPTIONS: "x",
     Java_Home: "old",
     CLASSPATH: "x",
+    otr_prod_databases: "운영=prod-db.fake.example:1521:PROD1",
+    OTR_DEV_DATABASES: "개발=dev-db.fake.example:1521:DEV",
+    Otr_Prod_Fingerprints: "0".repeat(64),
   });
-  assert.deepEqual(env, { Path: "p", JAVA_HOME: "C:\\jdk" });
+  assert.deepEqual(env, { Path: "p", JAVA_HOME: "C:\\jdk" }, "DB 목록은 Gradle·Tomcat과 그 로그에 닿지 않는다");
+  assert.deepEqual(
+    withoutDbEnv({ Path: "p", otr_prod_databases: "x", Otr_Dev_Databases: "y", OTR_PROD_FINGERPRINTS: "z", JAVA_HOME: "j" }),
+    { Path: "p", JAVA_HOME: "j" },
+    "소유권 점검 같은 보조 자식에도 DB 목록·운영 접속을 넘기지 않는다",
+  );
 });
 
 test("Gradle은 Wrapper jar를 JDK 17 java.exe로 직접 실행한다", () => {

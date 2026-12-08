@@ -39,7 +39,8 @@ function jndiNameCandidates(line: string): string[] {
 /** Tomcat 7은 JVM 로캘에 따라 한글·영문 메시지를 섞어 쓴다. */
 export function analyzeLogs(text: string, connections: JndiConnections, dbHosts: readonly string[] = []): LogFindings {
   const lines = text.split(/\r?\n/);
-  const excerpt = (line: string) => redact(line.trim(), dbHosts).slice(0, 300);
+  // 가린 뒤에 다듬는다. 먼저 다듬으면 끝 공백이 있는 비밀번호가 등록한 값과 달라져 가림을 피한다.
+  const excerpt = (line: string) => redact(line, dbHosts).trim().slice(0, 300);
   const firstLine = (pattern: RegExp) => {
     const line = lines.find((candidate) => pattern.test(candidate));
     return line === undefined ? null : excerpt(line);

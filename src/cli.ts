@@ -1,6 +1,10 @@
 import {
   COMMANDS,
+  ALLOW_PROD_FLAG,
+  DB_LISTS_FLAG,
+  EXPECT_INSTANCE_FLAG,
   isInstanceId,
+  SETTINGS_SPLIT_FLAG,
   type Command,
   type CommandData,
   type Envelope,
@@ -18,28 +22,35 @@ import {
   sync,
   type Runtime,
 } from "./commands.ts";
-import { configuredHosts, otrHome } from "./config.ts";
+import { configuredHosts, configuredSecrets, otrHome } from "./config.ts";
 import { workspaceId } from "./detector.ts";
 import { errorMessage, OtrError } from "./errors.ts";
-import { redact, redactEnvelope } from "./redact.ts";
+import { redact, redactEnvelope, setMaskedValues } from "./redact.ts";
 
 const USAGE = `사용법: orca-tomcat-runner <명령> [옵션]
 
   doctor   [--workspace <dir>] [--json]
-  start    [--workspace <dir>] [--port <n>] [--debug [port]] [--no-build]
+  start    [--workspace <dir>] [--port <n>] [--debug [port]] [--no-build] [--allow-prod] [--instance <uuid|none>]
            [--context-xml <file>] [--timeout <sec>] [--foreground] [--json]
   stop     [--workspace <dir> | --id <hash>] [--force] [--timeout <sec>] [--json]
-  restart  [--workspace <dir>] [--no-build] [--json]
+  restart  [--workspace <dir>] [--no-build] [--allow-prod] [--instance <uuid>] [--json]
   status   [--workspace <dir> | --all] [--json]
   sync     [--workspace <dir>] [--json]
 
   --workspace를 생략하면 현재 폴더를 씁니다.
+  --split-settings·--db-lists는 Orca 플러그인이 붙이는 호환 표시입니다(doctor·start·restart·sync). 동작은 바뀌지 않습니다.
+  --instance(start·restart)는 플러그인이 확인한 인스턴스 기록이 그대로일 때만 실행합니다.
+  --allow-prod(start·restart)는 플러그인이 운영 DB 목록을 넘긴 실행에서만 운영 접속을 허용합니다.
 `;
 
 type OptionKind = "flag" | "value" | "optional";
 const OPTIONS: Record<Command, Record<string, OptionKind>> = {
-  doctor: { workspace: "value", json: "flag" },
+  doctor: { workspace: "value", json: "flag", [SETTINGS_SPLIT_FLAG]: "flag", [DB_LISTS_FLAG]: "flag" },
   start: {
+    [SETTINGS_SPLIT_FLAG]: "flag",
+    [DB_LISTS_FLAG]: "flag",
+    [EXPECT_INSTANCE_FLAG]: "value",
+    [ALLOW_PROD_FLAG]: "flag",
     workspace: "value",
     port: "value",
     debug: "optional",
@@ -50,12 +61,29 @@ const OPTIONS: Record<Command, Record<string, OptionKind>> = {
     json: "flag",
   },
   stop: { workspace: "value", id: "value", force: "flag", timeout: "value", json: "flag" },
-  restart: { workspace: "value", "no-build": "flag", json: "flag" },
+  restart: {
+    workspace: "value",
+    "no-build": "flag",
+    json: "flag",
+    [SETTINGS_SPLIT_FLAG]: "flag",
+    [DB_LISTS_FLAG]: "flag",
+    [ALLOW_PROD_FLAG]: "flag",
+    [EXPECT_INSTANCE_FLAG]: "value",
+  },
   status: { workspace: "value", all: "flag", json: "flag" },
-  sync: { workspace: "value", json: "flag" },
+  sync: { workspace: "value", json: "flag", [SETTINGS_SPLIT_FLAG]: "flag", [DB_LISTS_FLAG]: "flag" },
 };
 
 type ParsedOptions = Map<string, string | true>;
+
+/** --instance 값. start는 기록이 없었다는 뜻의 none도 받는다. */
+function expectedInstance(options: ParsedOptions, allowNone: boolean): string | null {
+  const value = text(options, EXPECT_INSTANCE_FLAG);
+  if (value === null || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value) || (allowNone && value === "none")) {
+    return value;
+  }
+  throw usageError(allowNone ? "--instance는 인스턴스 UUID나 none이어야 합니다." : "--instance는 인스턴스 UUID여야 합니다.");
+}
 
 function usageError(message: string): OtrError {
   return new OtrError("INVALID_ARGUMENT", message);
@@ -129,6 +157,8 @@ async function run(runtime: Runtime, command: Command, options: ParsedOptions): 
         contextXml: text(options, "context-xml"),
         timeoutMs: timeoutMs(DEFAULT_START_TIMEOUT_MS),
         foreground: options.has("foreground"),
+        allowProd: options.has(ALLOW_PROD_FLAG),
+        expectInstance: expectedInstance(options, true),
       });
     case "stop": {
       const id = text(options, "id");
@@ -141,7 +171,12 @@ async function run(runtime: Runtime, command: Command, options: ParsedOptions): 
       });
     }
     case "restart":
-      return restart(runtime, { workspace, build: !options.has("no-build") });
+      return restart(runtime, {
+        workspace,
+        build: !options.has("no-build"),
+        allowProd: options.has(ALLOW_PROD_FLAG),
+        expectInstance: expectedInstance(options, false),
+      });
     case "status":
       if (options.has("all") && options.has("workspace")) throw usageError("--workspace와 --all은 함께 쓸 수 없습니다.");
       return options.has("all") ? statusAll(runtime) : status(runtime, { workspace });
@@ -156,6 +191,7 @@ function describeInstance(instance: InstanceState): string {
     `${instance.id}  ${instance.status}  ${instance.url}  pid=${instance.pid ?? "-"}`,
     `  워크트리: ${instance.workspacePath}`,
     `  DB: ${db} (실제 접속은 확인하지 않음)`,
+    ...(instance.dbMode === "prod" ? ["  운영 DB 조회 모드: 저장·삭제하면 운영 데이터가 바뀝니다. 확인 후 바로 중지하세요."] : []),
     `  로그: ${instance.logs.stdout}`,
     ...(instance.ports.jdwp === null ? [] : [`  디버그: 127.0.0.1:${instance.ports.jdwp}`]),
     ...(instance.lastError === null ? [] : [`  마지막 오류: ${instance.lastError.code} ${instance.lastError.message}`]),
@@ -195,7 +231,9 @@ export async function main(argv: string[]): Promise<number> {
     return argv.length === 0 ? 2 : 0;
   }
   const home = otrHome();
-  const dbHosts = configuredHosts(home);
+  const dbHosts = configuredHosts(home, process.env);
+  // 출력·state·오류의 모든 문자열이 지나는 redact에 알려진 DB 호스트와 운영 계정·비밀번호를 한 번 등록한다.
+  setMaskedValues({ hosts: dbHosts, secrets: configuredSecrets(process.env) });
   const runtime: Runtime = {
     home,
     dbHosts,

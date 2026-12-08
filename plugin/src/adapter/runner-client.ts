@@ -1,5 +1,15 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
-import { isEnvelope, type Envelope } from "../contract.ts";
+import {
+  DEV_DATABASES_ENV,
+  isEnvelope,
+  PROD_DATABASES_ENV,
+  PROD_FINGERPRINTS_ENV,
+  TOOL_KEYS,
+  TOOL_PATH_ENV,
+  type Envelope,
+  type ToolKey,
+} from "../contract.ts";
+import { prodFingerprints } from "../db-lines.ts";
 import { runnerArgs, type RunnerCommand } from "./allowlist.ts";
 import { childEnv, type Env } from "./child-env.ts";
 import type { CliLocation } from "./cli-locator.ts";
@@ -24,7 +34,8 @@ export interface Timers {
 export type LaunchResult = { ok: true; exit: Promise<RunnerExit> } | { ok: false; code: string; message: string };
 
 export interface RunnerClient {
-  launch(command: RunnerCommand): LaunchResult;
+  /** prodDatabases는 사람이 패널에서 확인한 그 운영 목록이다. 운영 start·restart에만 주고, 지금 설정을 다시 읽지 않는다. */
+  launch(command: RunnerCommand, prodDatabases?: string | null): LaunchResult;
 }
 
 export interface RunnerClientInput {
@@ -34,8 +45,36 @@ export interface RunnerClientInput {
   home: string;
   /** worker가 state.json을 읽는 홈. CLI가 다른 홈을 고르지 않도록 그대로 넘긴다. */
   otrRoot: string;
+  /** 플러그인 설정. 빈 값도 넘겨 Orca 환경에 남은 같은 이름의 변수가 CLI에 닿지 않게 한다. */
+  settings(): RunnerSettings;
   clock: Timers;
+  /** DB 정책 명령을 보내면 안 되는 이유(운영 지문 파일을 못 씀 등). 없으면 null이다. */
+  policyBlocked?(): string | null;
 }
+
+export interface RunnerSettings {
+  toolPaths: Readonly<Record<ToolKey, string>>;
+  devDatabases: string;
+  prodDatabases: string;
+}
+
+/**
+ * 운영 목록 원문은 확인된 운영 start·restart에만 담고, 그 밖의 호출에는 빈 값으로 가린다.
+ * 지문은 모든 호출에 담아, 개발 목록에도 들어간 운영 대상을 일반 실행에서 막게 한다.
+ */
+function settingsEnv(settings: RunnerSettings, fingerprints: string, prodDatabases: string): Record<string, string> {
+  return {
+    ...Object.fromEntries(TOOL_KEYS.map((key) => [TOOL_PATH_ENV[key], settings.toolPaths[key]])),
+    [DEV_DATABASES_ENV]: settings.devDatabases,
+    [PROD_DATABASES_ENV]: prodDatabases,
+    [PROD_FINGERPRINTS_ENV]: fingerprints,
+  };
+}
+
+/** 운영 지문을 만들 수 없으면(운영 목록 형식 오류) DB 접속을 바꾸는 명령은 보내지 않는다. */
+const needsFingerprints = ({ kind }: RunnerCommand) => kind === "start" || kind === "restart" || kind === "sync";
+
+const isProd = (command: RunnerCommand) => (command.kind === "start" || command.kind === "restart") && command.prod;
 
 export function parseEnvelope(stdout: string | null): Envelope | null {
   if (stdout === null) return null;
@@ -60,11 +99,36 @@ function timeoutOf({ kind }: RunnerCommand): number | null {
   return kind === "doctor" ? DOCTOR_TIMEOUT_MS : null;
 }
 
-export function createRunnerClient({ locate, spawn, env, home, otrRoot, clock }: RunnerClientInput): RunnerClient {
+export function createRunnerClient({
+  locate,
+  spawn,
+  env,
+  home,
+  otrRoot,
+  settings,
+  clock,
+  policyBlocked = () => null,
+}: RunnerClientInput): RunnerClient {
   return {
-    launch(command) {
+    launch(command, prodDatabases = null) {
       const checked = runnerArgs(command);
       if (!checked.ok) return { ok: false, code: "REJECTED", message: checked.reason };
+      const current = settings();
+      const prod = isProd(command);
+      if (prod && (prodDatabases === null || prodDatabases.trim() === "")) {
+        return { ok: false, code: "PROD_LIST_EMPTY", message: "확인한 운영 DB 허용 목록이 없어 운영 DB로 기동하지 않았습니다." };
+      }
+      if (!prod && prodDatabases !== null) return { ok: false, code: "REJECTED", message: "운영 목록은 운영 기동에만 넘깁니다." };
+      const blocked = command.kind === "stop" ? null : policyBlocked();
+      if (blocked !== null) return { ok: false, code: "PROD_FINGERPRINTS_UNPUBLISHED", message: blocked };
+      const fingerprints = prodFingerprints(current.prodDatabases);
+      if (fingerprints === null && needsFingerprints(command)) {
+        return {
+          ok: false,
+          code: "PROD_LIST_INVALID",
+          message: "플러그인 설정의 운영 DB 허용 목록 형식이 틀려 실행하지 않았습니다. 설정에서 고친 뒤 다시 누르세요.",
+        };
+      }
       const location = locate();
       if (!location.ok) return location;
       const exit = new Promise<RunnerExit>((resolve) => {
@@ -85,7 +149,7 @@ export function createRunnerClient({ locate, spawn, env, home, otrRoot, clock }:
         try {
           const child = spawn(location.node, [location.cli, ...checked.args], {
             cwd: home,
-            env: childEnv(env, home, { OTR_HOME: otrRoot }),
+            env: childEnv(env, home, { OTR_HOME: otrRoot, ...settingsEnv(current, fingerprints ?? "", prod ? prodDatabases! : "") }),
             detached: true,
             shell: false,
             windowsHide: true,

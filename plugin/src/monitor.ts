@@ -8,7 +8,9 @@ import {
   type CardInstance,
   type InstanceDetail,
   type DbPreflight,
+  type EnvironmentView,
   type PendingAction,
+  type ProdAllowlistView,
   type RunnerSnapshot,
   type SelectedWorkspace,
   type WorkspaceOption,
@@ -30,10 +32,16 @@ export interface MonitorInput {
   cliError(): string | null;
   activity(): { pending: PendingAction[]; notices: ActionNotice[] };
   publish(snapshot: RunnerSnapshot): Promise<void> | void;
+  /** 표시 문자열의 마지막 가림. 전송량을 재기 전에 적용한다. 없으면 그대로 둔다. */
+  shown?: <T>(value: T) => T;
+  /** 상태 갱신을 시작할 때 한 번 부른다. worker가 이번 갱신에 쓸 가림 목록을 이때 새로 만들고, 바뀌었으면 true를 돌려준다. */
+  refreshing?: () => boolean;
   log(message: string): void;
   remembered: string | null;
   remember(workspaceKey: string): Promise<void>;
+  prodAllowlist(): ProdAllowlistView | null;
   preflightOf(workspaceKey: string): DbPreflight;
+  environmentOf(workspaceKey: string): EnvironmentView | null;
   diagnose(workspace: Workspace, kind: Recheck): void;
   selectionChanged(workspaceKey: string | null): void;
 }
@@ -61,6 +69,8 @@ export interface Monitor {
   refreshStates(): Promise<RunnerSnapshot>;
   refreshWorkspaceAndStates(): Promise<RunnerSnapshot>;
   refreshAndRecheck(): Promise<RunnerSnapshot>;
+  /** 진단 입력이 바뀌었을 때. 보이는 패널은 바로 다시 진단하고, 닫힌 패널은 다음에 열 때 진단한다. */
+  recheckWhenVisible(): Promise<RunnerSnapshot>;
   settledSnapshot(): Promise<RunnerSnapshot>;
   inspectOnDisk(id: string): Promise<Inspection>;
   find(workspaceKey: string): TrackedInstance | null;
@@ -136,9 +146,11 @@ export function createMonitor(input: MonitorInput): Monitor {
       readError,
       ...input.activity(),
       cliError: input.cliError(),
+      prodAllowlist: input.prodAllowlist(),
       updatedAt: new Date(clock.now()).toISOString(),
     };
-    return fitSnapshot(content, (own === null ? rest : [own, ...rest]).map(summaryOf));
+    const shown = input.shown ?? (<T>(value: T) => value);
+    return fitSnapshot(shown(content), (own === null ? rest : [own, ...rest]).map(summaryOf).map(shown));
   }
 
   function activeWorkspace(): ActiveWorkspace {
@@ -154,7 +166,15 @@ export function createMonitor(input: MonitorInput): Monitor {
   function selectedOf(erp: LocalErp, own: TrackedInstance | null): SelectedWorkspace {
     const { workspaceKey, displayName, branch } = erp;
     const instance = own === null ? null : cardOf(detailOf(own));
-    return { workspaceKey, displayName, branch, erpType: "erp-gg", instance, dbPreflight: input.preflightOf(workspaceKey) };
+    return {
+      workspaceKey,
+      displayName,
+      branch,
+      erpType: "erp-gg",
+      instance,
+      dbPreflight: input.preflightOf(workspaceKey),
+      environment: input.environmentOf(workspaceKey),
+    };
   }
 
   /** main과 기능 브랜치가 갈리도록 브랜치 자리를 먼저 잡고 이름만 줄인다. */
@@ -379,6 +399,8 @@ export function createMonitor(input: MonitorInput): Monitor {
   async function run(): Promise<RunnerSnapshot> {
     queued = null;
     if (closing.signal.aborted) return snapshot;
+    // 가림 목록이 바뀌면 이전 진단은 버려졌으므로(db-preview) 보이는 패널은 이번 갱신에서 다시 진단한다.
+    if (input.refreshing?.() === true) wantCheck("check", false);
     if (relocate) await locate();
     await readInstances();
     if (closing.signal.aborted) return snapshot;
@@ -419,6 +441,10 @@ export function createMonitor(input: MonitorInput): Monitor {
     refreshAndRecheck() {
       wantCheck("force", true);
       return refreshWorkspaceAndStates();
+    },
+    recheckWhenVisible() {
+      wantCheck("check", false);
+      return refreshStates();
     },
     inspectOnDisk,
     find,

@@ -9,7 +9,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
 import { isEnvelope, isInstanceState } from "../../plugin/src/contract.ts";
-import { otrHome } from "../../src/config.ts";
+import { configuredHosts, otrHome } from "../../src/config.ts";
 import { isPortFree } from "../../src/ports.ts";
 import { splitCommandLine, takeSnapshot } from "../../src/process.ts";
 import { instancePaths, isProcessAlive } from "../../src/state.ts";
@@ -24,7 +24,7 @@ const port = Number(values.port);
 const FIRST_SHUTDOWN_PORT = 18500;
 
 const bin = path.resolve(import.meta.dirname, "..", "..", "bin", "orca-tomcat-runner.mjs");
-// 사용자의 실제 인스턴스를 건드리지 않도록 config.json만 복사한 전용 홈을 쓴다.
+// 사용자의 실제 인스턴스를 건드리지 않도록 설정 파일(config.json·allowed-dev-databases.json)만 복사한 전용 홈을 쓴다.
 const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-e2e-")));
 const devHosts = [];
 const outputs = [];
@@ -82,9 +82,10 @@ async function step(title, run) {
 
 let paths = null;
 try {
-  fs.copyFileSync(path.join(otrHome(), "config.json"), path.join(home, "config.json"));
-  const config = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8"));
-  devHosts.push(...config.allowedDevDatabases.map((entry) => entry.host));
+  for (const file of ["config.json", "allowed-dev-databases.json"]) {
+    if (fs.existsSync(path.join(otrHome(), file))) fs.copyFileSync(path.join(otrHome(), file), path.join(home, file));
+  }
+  devHosts.push(...configuredHosts(home));
 
   await step("사전 확인: 워크트리 깨끗함, 포트 비점유", async () => {
     assert.equal(await gitStatus(), "");

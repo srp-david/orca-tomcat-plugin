@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 880 464" width="880" height="464" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="instance-layout-title instance-layout-desc" id="instance-layout-root">
         <title id="instance-layout-title">작업트리와 격리 인스턴스 구조</title>
-        <desc id="instance-layout-desc">원본 erp-gg 작업트리의 파일은 작업트리마다 하나씩 만드는 인스턴스 폴더로 복사되고, DB 접속 설정은 config.json의 DEV 허용 목록과 대조한 DB 가드를 통과한 것만 들어가며, Tomcat JVM은 공유 설치본(CATALINA_HOME)과 그 인스턴스 폴더(CATALINA_BASE)로 뜬다는 구조도.</desc>
+        <desc id="instance-layout-desc">원본 erp-gg 작업트리의 파일은 작업트리마다 하나씩 만드는 인스턴스 폴더로 복사되고, DB 접속 설정은 DB 가드를 통과한 것만 들어가며(개발은 플러그인 설정·팀 파일·config.json 순서의 허용 목록과 대조하고, 운영은 패널에서 확인한 실행에서만 작업트리 context.xml에 플러그인 설정의 운영 접속을 채워 만든다), Tomcat JVM은 공유 설치본(CATALINA_HOME)과 그 인스턴스 폴더(CATALINA_BASE)로 뜬다는 구조도.</desc>
         <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #instance-layout-root { --color-paper:   #f5f5f5;
@@ -67,13 +67,13 @@
         <text x="122" y="292" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">META-INF/context.xml</text>
         <text x="122" y="308" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">sfw_conf.xml</text>
 
-        <!-- Node: config.json (shared settings) -->
+        <!-- Node: DB allowlists (plugin settings > team file > config.json) -->
         <rect x="40" y="360" width="164" height="64" rx="6" fill="#f5f5f5"/>
         <rect x="40" y="360" width="164" height="64" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="1" fill-opacity="0.03" stroke-opacity="0.30"/>
         <rect x="48" y="368" width="28" height="12" rx="2" fill="none" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.22"/>
         <text x="62" y="377" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CFG</text>
-        <text x="122" y="396" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">config.json</text>
-        <text x="122" y="412" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">allowedDevDatabases</text>
+        <text x="122" y="396" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">DB 허용 목록</text>
+        <text x="122" y="412" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">설정 &gt; 팀 파일 &gt; config</text>
 
         <!-- Guard note -->
         <text x="322" y="196" fill="#5a6580" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">허용 목록 밖 DB면</text>
@@ -86,7 +86,7 @@
         <text x="278" y="249" fill="#bf4520" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">GUARD</text>
         <text x="322" y="274" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">DB 가드</text>
         <text x="322" y="292" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">fail-closed</text>
-        <text x="322" y="309" fill="#4f5d75" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">DEV 허용 목록만</text>
+        <text x="322" y="309" fill="#4f5d75" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">DEV · 확인한 운영</text>
 
         <!-- Node: instance folder (store) — a second card behind shows one folder per worktree -->
         <rect x="438" y="78" width="232" height="320" rx="6" fill="#f5f5f5" stroke="#4f5d75" stroke-width="0.8" stroke-opacity="0.35"/>

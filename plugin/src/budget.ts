@@ -1,3 +1,4 @@
+import { maskDisplay } from "./output-mask.ts";
 import type { InstanceSummary, RunnerSnapshot, WorkspaceOption } from "./protocol.ts";
 
 /** Orca는 패널 이벤트 하나를 256KiB까지 받는다. */
@@ -33,14 +34,23 @@ function takeBytes(chars: Iterable<string>, maxBytes: number): string[] {
   return kept;
 }
 
+/**
+ * 표시용 원본을 가린 뒤 제어 문자를 바꾸고 자른다. 순서가 바뀌면 탭이 든 비밀번호가 바뀌거나
+ * 잘린 경계에 걸린 값이 등록값과 달라져 남는다.
+ */
 export function clampText(raw: string, maxBytes: number): string {
+  return clampComposed(maskDisplay(raw), maxBytes);
+}
+
+/** 이미 가린 부품으로 조립한 문구를 다듬는다. 다시 가리면 조립한 머리말(DEV ***:)이 지워질 수 있다. */
+export function clampComposed(raw: string, maxBytes: number): string {
   const text = printable(raw);
   return Buffer.byteLength(text, "utf8") <= maxBytes ? text : `${takeBytes(text, maxBytes).join("")}…`;
 }
 
-/** 경로는 끝부분이 파일과 워크트리를 가른다. */
+/** 경로는 끝부분이 파일과 워크트리를 가른다. 가린 뒤에 다듬는다. */
 export function clampPath(raw: string, maxBytes: number): string {
-  const text = printable(raw);
+  const text = printable(maskDisplay(raw));
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
   return `…${takeBytes([...text].reverse(), maxBytes).reverse().join("")}`;
 }

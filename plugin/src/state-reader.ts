@@ -4,6 +4,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { envValue, type Env } from "./adapter/child-env.ts";
 import {
+  clampComposed,
   clampList,
   clampPath,
   clampText,
@@ -15,6 +16,7 @@ import {
 } from "./budget.ts";
 import { isInstanceId, isInstanceState, type DbTarget, type InstanceState, type InstanceStatus } from "./contract.ts";
 import { openableUrlOf, type InstanceDetail, type InstanceSummary } from "./protocol.ts";
+import { isMaskedName, maskDisplay, maskTarget } from "./output-mask.ts";
 import { workspaceKeyOf } from "./workspace-key.ts";
 
 const PROBE_TIMEOUT_MS = 1_500;
@@ -187,7 +189,10 @@ function mask(text: string): string {
 }
 
 function dbText(dbSummary: readonly DbTarget[]): string {
-  return clampList(dbSummary.map(({ name, target }) => clampText(mask(`${name} · ${target}`), MAX_LABEL_BYTES)));
+  // 이름과 대상을 따로 가린 뒤(대상은 모드·포트를 두고 SID만) 조립하고 다듬는다.
+  return clampList(
+    dbSummary.map(({ name, target }) => clampComposed(`${isMaskedName(name) ? "***" : mask(name)} · ${mask(maskTarget(target))}`, MAX_LABEL_BYTES)),
+  );
 }
 
 /** worker 안에만 두는 값. */
@@ -199,7 +204,7 @@ export function detailOf({ workspacePath: _path, updatedAt: _updatedAt, ...detai
 
 export function summaryOf(view: InstanceDetail): InstanceSummary {
   const { id, instanceUuid, workspaceKey, displayPath, workspaceName, workspaceMissing, status, phase } = view;
-  const { alive, transitioning, stateReadable, httpPort, openableUrl } = view;
+  const { alive, transitioning, stateReadable, httpPort, openableUrl, prodDatabase } = view;
   return {
     id,
     instanceUuid,
@@ -214,6 +219,7 @@ export function summaryOf(view: InstanceDetail): InstanceSummary {
     stateReadable,
     httpPort,
     openableUrl,
+    prodDatabase,
   };
 }
 
@@ -247,8 +253,13 @@ export async function toView(
     db: dbText(state.dbSummary),
     logPath: clampPath(state.logs.stdout, MAX_FACT_BYTES),
     httpPort: state.ports.http,
-    lastError: state.lastError === null ? null : { code: state.lastError.code, message: clampText(mask(state.lastError.message), MAX_MESSAGE_BYTES) },
+    // 알려진 원문 전체를 먼저 가리고, 일반 진단 패턴과 길이 제한은 그 뒤에 한다. 일반 패턴이 먼저면 값을 공백에서 끊어 뒷부분이 남는다.
+    lastError:
+      state.lastError === null
+        ? null
+        : { code: state.lastError.code, message: clampComposed(mask(maskDisplay(state.lastError.message)), MAX_MESSAGE_BYTES) },
     updatedAt: state.updatedAt,
     stateReadable: true,
+    prodDatabase: state.dbMode === "prod",
   };
 }

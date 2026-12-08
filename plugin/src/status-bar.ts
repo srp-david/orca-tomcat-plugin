@@ -15,9 +15,11 @@ function describe(instance: InstanceDetail): Omit<StatusView, "tooltip"> & { det
     case "starting":
       return { text: "Tomcat 기동 중…", tone: "accent", detail: `기동하는 중 (${instance.phase})` };
     case "running":
-      return { text: port, tone: "success", detail: `HTTP ${instance.ports.http} 실행 중` };
     case "degraded":
-      return { text: port, tone: "warning", detail: "실행 중이지만 정상이 아님" };
+      if (instance.prodDatabase) return { text: `${port} · 운영 DB`, tone: "danger", detail: "운영 DB 조회 모드로 실행 중. 확인 후 바로 중지하세요" };
+      return instance.status === "running"
+        ? { text: port, tone: "success", detail: `HTTP ${instance.ports.http} 실행 중` }
+        : { text: port, tone: "warning", detail: "실행 중이지만 정상이 아님" };
     case "failed":
       return { text: "Tomcat 오류", tone: "danger", detail: problem };
     case "unknown":

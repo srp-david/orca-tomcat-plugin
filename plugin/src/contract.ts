@@ -16,6 +16,9 @@ export const ERROR_CODES = [
   "SFW_CONF_MISSING",
   "XML_REJECTED",
   "PROD_DB_BLOCKED",
+  "MIXED_DB_BLOCKED",
+  "PROD_MODE_REQUIRED",
+  "INSTANCE_CHANGED",
   "URL_UNRECOGNIZED",
   "DEFAULT_JNDI_MISSING",
   "INSTANCE_BUSY",
@@ -65,7 +68,7 @@ export interface ErrorInfo {
 export const DB_SOURCES = ["context.xml", "sfw_conf.xml"] as const;
 export type DbSource = (typeof DB_SOURCES)[number];
 
-/** 자격 증명·실제 호스트를 담지 않는 판정 요약. target 예: `DEV ***:1521/dev` */
+/** 자격 증명·실제 호스트를 담지 않는 판정 요약. target 예: `DEV ***:1521/dev`, 운영 조회 모드면 `PROD ***:1521/prd` */
 export interface DbTarget {
   name: string;
   source: DbSource;
@@ -105,12 +108,109 @@ export interface InstanceState {
   logs: InstanceLogs;
   updatedAt: string;
   lastError: ErrorInfo | null;
+  /** 운영 조회 모드로 뜬 인스턴스면 prod. 이 키가 생기기 전의 state.json에는 없고 dev로 본다. */
+  dbMode?: DbMode;
 }
+
+export const DB_MODES = ["dev", "prod"] as const;
+export type DbMode = (typeof DB_MODES)[number];
 
 export interface DoctorCheck {
   name: string;
   ok: boolean;
   detail: string;
+}
+
+/**
+ * 플러그인이 DB 정책을 쓰는 명령(doctor·start·restart·sync)에 붙이는 호환 표시. CLI는 받기만 하고 아무 일도 하지 않는다.
+ * 이 인자를 모르는 이전 CLI(팀 허용 목록 파일을 읽지 않는다)는 INVALID_ARGUMENT로 아무것도 하지 않고 끝난다.
+ */
+export const SETTINGS_SPLIT_FLAG = "split-settings";
+/**
+ * 개발 DB 목록 설정(OTR_DEV_DATABASES)과 운영 지문(OTR_PROD_FINGERPRINTS)을 읽는 CLI만 아는 호환 표시.
+ * 플러그인은 DB 정책을 쓰는 명령에 이것을 붙여, 설정 목록을 무시하는 이전 CLI가 INVALID_ARGUMENT로 아무것도 하지 않게 한다.
+ */
+export const DB_LISTS_FLAG = "db-lists";
+
+export const TOOL_KEYS = ["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome"] as const;
+export type ToolKey = (typeof TOOL_KEYS)[number];
+
+/** 플러그인 설정 값을 CLI에 넘기는 자식 환경 변수. 빈 값은 설정하지 않은 것이다. */
+export const TOOL_PATH_ENV: Readonly<Record<ToolKey, string>> = {
+  tomcatHome: "OTR_TOMCAT_HOME",
+  jdk8Home: "OTR_JDK8_HOME",
+  gradleJdkHome: "OTR_GRADLE_JDK_HOME",
+  websquareHome: "OTR_WEBSQUARE_HOME",
+};
+
+export const PATH_SOURCES = ["setting", "config.json", "detected", "none"] as const;
+export type PathSource = (typeof PATH_SOURCES)[number];
+
+export interface ToolPathCheck {
+  key: ToolKey;
+  path: string | null;
+  source: PathSource;
+  ok: boolean;
+  detail: string;
+  /** 자동 탐지가 둘 이상 찾아 고르지 않은 후보 */
+  candidates: string[];
+}
+
+/** 플러그인 설정의 개발 DB 허용 목록. 한 줄에 `이름=host:port:SID`. 빈 값은 설정하지 않은 것이다. */
+export const DEV_DATABASES_ENV = "OTR_DEV_DATABASES";
+/**
+ * 플러그인 설정의 운영 DB 접속(허용 목록이자 접속 정보, 한 줄에 `JNDI이름=host:port:SID|계정|비밀번호`). 패널에서 사람이 운영 기동을 확인한 start·restart 한 번에만 담아 넘긴다.
+ * CLI는 운영 항목을 이 값에서만 읽고, 이번 실행의 --allow-prod가 함께 있을 때만 운영 대상을 허용한다.
+ */
+export const PROD_DATABASES_ENV = "OTR_PROD_DATABASES";
+export const ALLOW_PROD_FLAG = "allow-prod";
+/**
+ * 운영 DB 목록 각 항목의 지문(소문자 host:port:소문자 SID의 SHA-256 16진수)을 쉼표로 이은 값. 플러그인이 모든 DB 정책 명령에 넘긴다.
+ * 운영 허용의 근거가 되지 않고, 개발 목록에도 들어간 운영 대상을 일반 실행에서 막는 데만 쓴다.
+ */
+export const PROD_FINGERPRINTS_ENV = "OTR_PROD_FINGERPRINTS";
+/**
+ * 플러그인 worker가 설정을 읽거나 바꿀 때마다 OTR_HOME에 쓰는 운영 지문 파일. CLI를 직접 불러도 읽는다.
+ * { schemaVersion: 1, prodFingerprints: string[], invalid: boolean }. invalid면 운영 목록 형식이 틀린 것이다.
+ */
+export const PROD_FINGERPRINTS_FILE = "prod-fingerprints.json";
+/**
+ * 지문 갱신 중 표시. worker가 지문을 바꾸기 전에 만들고 바꾼 뒤에만 지운다. 남아 있으면 CLI는 DB 접속을 판정하지 않는다.
+ * 지문 파일을 다른 프로그램이 열어 두어 바꾸지 못해도, 이 파일은 따로 만들 수 있어 이전 지문을 믿지 않게 된다.
+ */
+export const PROD_FINGERPRINTS_PENDING_FILE = "prod-fingerprints.pending";
+/** restart가 잠금 안에서 대조할 인스턴스 UUID. 플러그인이 확인한 인스턴스가 바뀌었으면 아무것도 하지 않는다. */
+export const EXPECT_INSTANCE_FLAG = "instance";
+
+export const ALLOWLIST_FILE = "allowed-dev-databases.json";
+export const ALLOWLIST_SOURCES = ["setting", ALLOWLIST_FILE, "config.json", "none"] as const;
+export type AllowlistSource = (typeof ALLOWLIST_SOURCES)[number];
+export const LOWER_ALLOWLIST_SOURCES = [ALLOWLIST_FILE, "config.json"] as const;
+export type LowerAllowlistSource = (typeof LOWER_ALLOWLIST_SOURCES)[number];
+
+/** 허용 목록 한 항목의 가린 요약. target 예: `DEV ***:1521/dev` */
+export interface AllowlistEntry {
+  name: string;
+  target: string;
+}
+
+/** DEV DB 허용 목록의 출처와 가린 요약 */
+export interface AllowlistSummary {
+  source: AllowlistSource;
+  ok: boolean;
+  count: number;
+  entries: AllowlistEntry[];
+  /** 위 출처에 목록이 있어 쓰지 않은 아래 출처 */
+  ignored: LowerAllowlistSource[];
+  detail: string;
+}
+
+/** 기동에 필요한 경로와 허용 목록의 점검 결과. doctor 성공의 data와 실패의 error.details에 실린다. */
+export interface DoctorEnvironment {
+  paths: ToolPathCheck[];
+  allowlist: AllowlistSummary;
+  /** 운영 DB 허용 목록 건수. 플러그인이 운영 목록을 넘긴 실행에서만 싣고, 그 밖에는 null이다. */
+  prodCount: number | null;
 }
 
 export interface DoctorData {
@@ -120,6 +220,7 @@ export interface DoctorData {
   checks: DoctorCheck[];
   dbSummary: DbTarget[];
   dbConnectivity: "unverified";
+  environment: DoctorEnvironment;
 }
 
 export interface StatusData {
@@ -247,7 +348,9 @@ function isErrorInfo(value: unknown): boolean {
 export function isInstanceState(value: unknown): value is InstanceState {
   if (!isRecord(value)) return false;
   const keys = Object.keys(value);
-  if (keys.length !== STATE_KEYS.size || !keys.every((key) => STATE_KEYS.has(key))) return false;
+  const required = keys.filter((key) => key !== "dbMode");
+  if (required.length !== STATE_KEYS.size || !required.every((key) => STATE_KEYS.has(key))) return false;
+  if ("dbMode" in value && !(DB_MODES as readonly unknown[]).includes(value.dbMode)) return false;
   const { ports, dbSummary, logs, lastError, pid, processCreatedAt } = value;
   return (
     value.schemaVersion === SCHEMA_VERSION &&
@@ -285,6 +388,48 @@ function isDoctorCheck(value: unknown): value is DoctorCheck {
   );
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((entry) => typeof entry === "string");
+}
+
+function isToolPathCheck(value: unknown): value is ToolPathCheck {
+  return (
+    isRecord(value) &&
+    (TOOL_KEYS as readonly unknown[]).includes(value.key) &&
+    (value.path === null || typeof value.path === "string") &&
+    (PATH_SOURCES as readonly unknown[]).includes(value.source) &&
+    typeof value.ok === "boolean" &&
+    typeof value.detail === "string" &&
+    isStringArray(value.candidates)
+  );
+}
+
+function isAllowlistSummary(value: unknown): value is AllowlistSummary {
+  return (
+    isRecord(value) &&
+    (ALLOWLIST_SOURCES as readonly unknown[]).includes(value.source) &&
+    typeof value.ok === "boolean" &&
+    isCount(value.count) &&
+    Array.isArray(value.entries) &&
+    value.entries.every((entry) => hasExactStrings(entry, ["name", "target"])) &&
+    Array.isArray(value.ignored) &&
+    value.ignored.every((source) => (LOWER_ALLOWLIST_SOURCES as readonly unknown[]).includes(source)) &&
+    typeof value.detail === "string"
+  );
+}
+
+export function isDoctorEnvironment(value: unknown): value is DoctorEnvironment {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.paths) &&
+    value.paths.length === TOOL_KEYS.length &&
+    value.paths.every(isToolPathCheck) &&
+    TOOL_KEYS.every((key, at) => (value.paths as ToolPathCheck[])[at]!.key === key) &&
+    isAllowlistSummary(value.allowlist) &&
+    (value.prodCount === null || isCount(value.prodCount))
+  );
+}
+
 function isDoctorData(value: unknown): value is DoctorData {
   return (
     isRecord(value) &&
@@ -294,7 +439,8 @@ function isDoctorData(value: unknown): value is DoctorData {
     Array.isArray(value.checks) &&
     value.checks.every(isDoctorCheck) &&
     isDbSummary(value.dbSummary) &&
-    value.dbConnectivity === "unverified"
+    value.dbConnectivity === "unverified" &&
+    isDoctorEnvironment(value.environment)
   );
 }
 
