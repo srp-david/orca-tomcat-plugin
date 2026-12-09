@@ -116,13 +116,15 @@ function readEntry(item: unknown, path: Path): ProdEntry | string {
     }
   }
   const entry = item as ProdEntry;
-  if (inlinePasswordLine(composeLines([entry])) !== null) return `${at}: 비밀번호처럼 보이는 값(| 뒤 값)이 있어 읽지 않았습니다. ${NO_PASSWORDS}`;
+  if (smuggledPassword(entry)) return `${at}: 비밀번호처럼 보이는 값(| 뒤 값)이 있어 읽지 않았습니다. ${NO_PASSWORDS}`;
   const bad = prodFieldProblem(entry);
   if (bad !== null) return `${at}의 ${FIELD_NAMES.get(bad)}(${bad}) 형식이 틀렸습니다.`;
   return { name: entry.name, host: entry.host, port: entry.port, sid: entry.sid, username: entry.username };
 }
 
 const composeLines = (entries: readonly ProdEntry[]) => composeProd(entries.map((entry, index) => ({ ...entry, password: null, line: index + 1 })), () => null);
+
+const smuggledPassword = (entry: ProdEntry) => inlinePasswordLine(composeLines([entry])) !== null;
 
 function readProject(project: Project, value: unknown): ImportedProject | string {
   const path = ["projects", project];
