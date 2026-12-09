@@ -34,6 +34,7 @@ import {
   type SettingsValues,
   TOOL_LABELS,
 } from "./settings-format.ts";
+import { parseImport, type ImportedProject } from "./settings-transfer.ts";
 import type {
   LegacyMigrationView,
   ProdSecretsView,
@@ -124,6 +125,8 @@ export interface SettingsStore {
   load(): Promise<LoadedSettings>;
   arm(input: unknown, panelId: string): SettingsConfirmation | SettingsReply;
   save(input: unknown, panelId: string): Promise<SettingsReply>;
+  /** 설정 가져오기(SettingsImport). save와 같은 저장 토큰을 쓰고, 파일에 있는 프로젝트를 모두 검사한 뒤에만 쓴다. */
+  importSettings(input: unknown, panelId: string): Promise<SettingsReply>;
 }
 
 const codeOf = (error: unknown): string => {
@@ -726,6 +729,34 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     return { ok: true };
   }
 
+  /**
+   * 가져올 프로젝트를 모두 먼저 검사(미리보기 뒤 바뀜, 예전 비밀번호 이전 대기)하고, 하나라도 걸리면 아무것도 쓰지 않는다.
+   * 쓰기는 설정 탭 저장(write)과 같아, 대상이 바뀌거나 빠진 이름의 비밀번호는 그 프로젝트 보관함에서 지운다.
+   */
+  async function writeImport(projects: readonly ImportedProject[], base: Record<string, string>): Promise<SettingsReply> {
+    const current = await orca.settings.get();
+    for (const { project, text } of projects) {
+      if (shownValue(project, "prodDatabases", current) !== base[project]) {
+        return refuse("SETTINGS_CONFLICT", `미리보기 뒤 다른 화면에서 ${project} 운영 DB 접속이 바뀌어 아무것도 저장하지 않았습니다. 미리보기를 다시 누르세요.`);
+      }
+      const problem = validate(project, { prodDatabases: text }, text, {}).prodDatabases;
+      if (problem !== undefined) return refuse("SETTINGS_INVALID", `${project} 운영 DB 접속을 가져올 수 없어 아무것도 저장하지 않았습니다. ${problem}`);
+    }
+    const done: Project[] = [];
+    for (const { project, text } of projects) {
+      const reply = await write({ project, changes: { prodDatabases: text }, base: { prodDatabases: base[project]! }, edits: {}, prodView: null });
+      if (!reply.ok) {
+        if (done.length === 0) return reply;
+        return refuse(
+          "SETTINGS_WRITE_FAILED",
+          `${done.join(", ")} 운영 DB 접속은 저장했고 ${project}에서 멈췄습니다(${reply.message}) 일부 저장됐을 수 있으니 설정 탭에서 확인하세요.`,
+        );
+      }
+      done.push(project);
+    }
+    return { ok: true };
+  }
+
   return {
     load: () => serialized(read),
     arm(input, panelId) {
@@ -749,6 +780,20 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       if (parsed === null) return refuse("INVALID_INPUT", "요청 형식이 올바르지 않습니다.");
       const reply = await serialized(() => write(parsed));
       // 실패해도 보관함·설정이 일부 바뀌었을 수 있어 다시 읽는다.
+      if (reply.ok || reply.code === "SETTINGS_WRITE_FAILED") await saved();
+      return reply;
+    },
+    async importSettings(input, panelId) {
+      if (!consume(isRecord(input) ? input.token : undefined, panelId)) {
+        return refuse("SETTINGS_UNCONFIRMED", "설정 저장 확인이 없거나 시간이 지났습니다. 설정 탭에서 확인하고 저장을 다시 누르세요.");
+      }
+      if (!isRecord(input) || typeof input.text !== "string" || !isRecord(input.base)) return refuse("INVALID_INPUT", "요청 형식이 올바르지 않습니다.");
+      // 패널이 보낸 검사 결과는 믿지 않고 원문을 같은 순수 함수로 다시 검사한다. 거절한 원문은 어디에도 남기지 않는다.
+      const parsed = parseImport(input.text);
+      if (!parsed.ok) return refuse("SETTINGS_INVALID", parsed.error);
+      const { base } = input;
+      if (!parsed.projects.every(({ project }) => typeof base[project] === "string")) return refuse("INVALID_INPUT", "요청 형식이 올바르지 않습니다.");
+      const reply = await serialized(() => writeImport(parsed.projects, base as Record<string, string>));
       if (reply.ok || reply.code === "SETTINGS_WRITE_FAILED") await saved();
       return reply;
     },

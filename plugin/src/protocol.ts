@@ -178,6 +178,13 @@ export type SettingsSave = {
   prodView: string;
 };
 
+/**
+ * 설정 가져오기 저장. text는 붙여넣은 파일 내용 원문이다(worker가 같은 검사를 다시 한다). base는 미리보기에서 본
+ * 프로젝트별 운영 접속 글(비밀번호 없음)이고, 지금 설정과 다르면(다른 화면에서 바뀜) 어느 프로젝트도 저장하지 않는다.
+ * 토큰은 설정 탭 저장과 같은 1단계(runner.armSettings)로 이 패널에만 온 것이다.
+ */
+export type SettingsImport = { token: string; text: string; base: Partial<Record<ErpType, string>> };
+
 /** 형식이 틀리면 아무것도 저장하지 않고 칸별 이유(줄 번호만, 줄 내용 없음)를 돌려준다. */
 export type SettingsReply =
   | { ok: true }
@@ -397,6 +404,8 @@ declare module "orca" {
     "runner.armSettings": { input: { requestId: string }; output: SettingsConfirmation | SettingsReply };
     /** 형식을 검사한 뒤 settings.set·secrets.set으로 저장하고 doctor를 다시 돌린다. */
     "runner.saveSettings": { input: SettingsSave; output: SettingsReply };
+    /** 설정 가져오기. 파일에 있는 프로젝트의 운영 접속 목록을 바꾸고, 기존 규칙대로 그 프로젝트 보관함을 정리한다. */
+    "runner.importSettings": { input: SettingsImport; output: SettingsReply };
   }
   interface PluginPanelEvents {
     "runner.changed": RunnerSnapshot;

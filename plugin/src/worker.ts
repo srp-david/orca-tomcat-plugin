@@ -397,6 +397,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       handle("runner.remove", (input, { panel }) => actions.remove(input, panel.id)),
       handle("runner.armSettings", (input, { panel }) => store.arm(input, panel.id)),
       handle("runner.saveSettings", (input, { panel }) => store.save(input, panel.id)),
+      handle("runner.importSettings", (input, { panel }) => store.importSettings(input, panel.id)),
       handle("runner.visibility", ({ visible }, { panel }) => {
         monitor.setVisible(panel.id, visible === true);
         return null;

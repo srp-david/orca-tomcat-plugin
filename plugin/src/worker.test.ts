@@ -29,6 +29,7 @@ import { LEGACY_PASSWORDS_KEY, passwordsKey } from "./projects.ts";
 
 const PASSWORDS_KEY = passwordsKey("erp-gg");
 import { prodTargets, stripProdPasswords } from "./settings-format.ts";
+import { buildExport } from "./settings-transfer.ts";
 
 const codeOfReply = (reply: SettingsReply) => (reply.ok ? null : reply.code);
 import { fitSnapshot } from "./budget.ts";
@@ -5179,6 +5180,182 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(JSON.stringify(snapshot).includes("other.fake.example"), false, "예전 칸의 값은 패널에 싣지 않는다");
       await h.worker.request("runner.start", startOf(dir));
       assert.equal(envOf(h.commandRuns.at(-1)!).OTR_TOMCAT_HOME, "C:\\new\\tomcat", "erp-gg 칸 값을 쓴다");
+    });
+  });
+
+  describe("설정 가져오기 저장", () => {
+    const GG = `${STRIPPED}\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u2\nOLD=old-db.fake.example:1521:OLD|fake-o`;
+    const FAC = "CONTROL=prod-fac.fake.example:1521:PROD3|fake-f";
+    const item = (name: string, host: string, port: number, sid: string, username: string) => ({ name, host, port, sid, username });
+    const fileOf = (projects: Record<string, unknown>) => JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects });
+    /** HYPERTEXERP는 그대로, FACTORY는 호스트가 바뀜, NEW는 새로 생김, OLD는 빠짐 */
+    const GG_FILE = fileOf({
+      "erp-gg": {
+        prodDatabases: [
+          item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-prod-user"),
+          item("FACTORY", "moved-db.fake.example", 1522, "PROD2", "fake-u2"),
+          item("NEW", "new-db.fake.example", 1521, "NEW1", "fake-n"),
+        ],
+      },
+    });
+    const GG_IMPORTED = [
+      STRIPPED,
+      "FACTORY=moved-db.fake.example:1522:PROD2|fake-u2",
+      "NEW=new-db.fake.example:1521:NEW1|fake-n",
+    ].join("\n");
+    const fingerprint = (target: string) => createHash("sha256").update(target).digest("hex");
+    const facVault = (h: Harness) => h.secrets[passwordsKey("erp-ggfac")];
+
+    function importSetup(): Harness {
+      const { h } = setup(GG);
+      h.settings["erp-gg.tomcatHome"] = "C:\\fake\\tomcat";
+      h.settings["erp-ggfac.prodDatabases"] = FAC;
+      h.settings["erp-ggfac.jdk8Home"] = "C:\\fake\\jdk8";
+      seedVault(h, { HYPERTEXERP: "fake-a", FACTORY: "fake-b", OLD: "fake-c" });
+      h.secrets[passwordsKey("erp-ggfac")] = JSON.stringify({ CONTROL: { target: prodTargets(FAC).get("CONTROL"), password: "fake-f-pass" } });
+      return h;
+    }
+
+    async function tokenOf(h: Harness, requestId = "i1"): Promise<string> {
+      await h.worker.request("runner.armSettings", { requestId }, PANEL);
+      const posted = h.worker.posts.filter(({ event }) => event === "runner.settingsArmed").at(-1)!;
+      assert.ok(posted.panel, "저장 토큰은 요청한 패널에만 보낸다");
+      return (posted.payload as SettingsArmed).token;
+    }
+
+    /** 설정 탭 미리보기가 본 운영 접속(비밀번호를 지운 글). 주지 않으면 지금 설정이다. */
+    async function basesOf(h: Harness, projects: readonly string[], base: Record<string, string> = {}) {
+      const current = await h.orca.settings.get();
+      return Object.fromEntries(projects.map((project) => [project, base[project] ?? stripProdPasswords(String(current[`${project}.prodDatabases`] ?? ""))]));
+    }
+
+    async function importFile(h: Harness, text: string, projects: readonly string[], base: Record<string, string> = {}): Promise<SettingsReply> {
+      const token = await tokenOf(h);
+      return h.worker.request("runner.importSettings", { token, text, base: await basesOf(h, projects, base) }, PANEL);
+    }
+
+    const everything = async (h: Harness) => JSON.stringify([await h.orca.settings.get(), h.secrets, h.storage]);
+
+    test("파일에 있는 프로젝트의 운영 접속만 파일 목록으로 바꾸고, 대상이 같은 이름의 비밀번호만 남기며 경로·다른 프로젝트는 그대로 둔다", async () => {
+      const h = importSetup();
+      await h.start();
+      const reply = await importFile(h, GG_FILE, ["erp-gg"]);
+      assert.deepEqual(reply, { ok: true });
+      assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED, "목록 전체를 파일의 목록으로 바꾼다");
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-a" }, "바뀌거나 지워진 이름의 비밀번호는 지운다");
+      assert.equal(await settingOf(h, "tomcatHome"), "C:\\fake\\tomcat", "경로는 바꾸지 않는다");
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC, "파일에 없는 프로젝트는 그대로다");
+      assert.equal(await settingOf(h, "erp-ggfac.jdk8Home"), "C:\\fake\\jdk8");
+      assert.equal(JSON.parse(facVault(h)!).CONTROL.password, "fake-f-pass", "다른 프로젝트 보관함도 그대로다");
+      const { prodSecrets } = await settle(h);
+      assert.deepEqual(prodSecrets["erp-gg"].saved, [true, false, false], "비밀번호가 없는 운영 접속은 없음으로 보인다");
+      assert.match(prodSecrets["erp-gg"].blocked ?? "", /운영 접속 2건의 비밀번호가 보관함에 없어/);
+    });
+
+    test("가져온 뒤 운영 지문 파일은 가져온 접속을 넣은 모든 프로젝트의 합집합이다", async () => {
+      const h = importSetup();
+      await h.start();
+      assert.deepEqual(await importFile(h, GG_FILE, ["erp-gg"]), { ok: true });
+      const written = JSON.parse(fs.readFileSync(path.join(h.otrHome, "prod-fingerprints.json"), "utf8"));
+      assert.deepEqual(written.invalid, false);
+      assert.deepEqual(
+        written.prodFingerprints.toSorted(),
+        ["prod-db.fake.example:1521:prod1", "moved-db.fake.example:1522:prod2", "new-db.fake.example:1521:new1", "prod-fac.fake.example:1521:prod3"].map(fingerprint).toSorted(),
+      );
+    });
+
+    test("저장 토큰이 없거나, 다른 패널의 것이거나, 지났거나, 이미 쓴 토큰이면 가져오지 않는다", async () => {
+      const h = importSetup();
+      await h.start();
+      const before = await everything(h);
+      const body = { text: GG_FILE, base: await basesOf(h, ["erp-gg"]) };
+      const forged = await h.worker.request("runner.importSettings", { token: "made-up", ...body }, PANEL);
+      assert.equal(codeOfReply(forged), "SETTINGS_UNCONFIRMED");
+      assert.equal(codeOfReply(await h.worker.request("runner.importSettings", body as never, PANEL)), "SETTINGS_UNCONFIRMED");
+
+      // 테스트 도구는 패널 id가 하나라, 다른 패널의 요청은 저장 모듈에 패널 id를 직접 넘겨 본다.
+      const announced: SettingsArmed[] = [];
+      const store = createSettingsStore({ orca: h.orca, now: () => h.clock.now(), log: () => undefined, announce: (armed) => announced.push(armed), saved: async () => undefined });
+      store.arm({ requestId: "i9" }, "panel-a");
+      assert.equal(codeOfReply(await store.importSettings({ token: announced[0]!.token, ...body }, "panel-b")), "SETTINGS_UNCONFIRMED");
+      assert.equal(codeOfReply(await store.importSettings({ token: announced[0]!.token, ...body }, "panel-a")), "SETTINGS_UNCONFIRMED", "다른 패널이 쓰려 한 토큰은 버린다");
+
+      const late = await tokenOf(h);
+      h.clock.advance(60_001);
+      assert.equal(codeOfReply(await h.worker.request("runner.importSettings", { token: late, ...body }, PANEL)), "SETTINGS_UNCONFIRMED");
+      assert.equal(await everything(h), before, "아무것도 바꾸지 않는다");
+
+      const once = await tokenOf(h);
+      assert.deepEqual(await h.worker.request("runner.importSettings", { token: once, ...body }, PANEL), { ok: true });
+      assert.equal(codeOfReply(await h.worker.request("runner.importSettings", { token: once, ...body }, PANEL)), "SETTINGS_UNCONFIRMED");
+    });
+
+    test("worker는 패널이 보낸 원문을 같은 검사로 다시 보고, 틀리면 값 없이 이유만 알리며 아무것도 남기지 않는다", async () => {
+      const h = importSetup();
+      await h.start();
+      const before = await everything(h);
+      const withPassword = fileOf({ "erp-gg": { prodDatabases: [{ ...item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-prod-user"), password: "fake-file-pass" }] } });
+      const reply = await importFile(h, withPassword, ["erp-gg"]);
+      assert.equal(codeOfReply(reply), "SETTINGS_INVALID");
+      assert.match(reply.ok ? "" : reply.message, /비밀번호처럼 보이는 필드\(password\).*각자 설정 탭에서 입력하세요/);
+      const shown = JSON.stringify([reply, h.worker.logs, h.worker.posts, h.storage, await h.orca.settings.get(), h.secrets]);
+      assert.equal(shown.includes("fake-file-pass"), false, "거절한 값은 응답·로그·저장소·설정 어디에도 없다");
+      assert.equal(await everything(h), before);
+      assert.equal(codeOfReply(await importFile(h, "not json", ["erp-gg"])), "SETTINGS_INVALID");
+    });
+
+    test("미리보기 뒤 다른 화면에서 운영 접속이 바뀌었으면 어느 프로젝트도 저장하지 않는다", async () => {
+      const h = importSetup();
+      await h.start();
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "prod-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const base = await basesOf(h, ["erp-gg", "erp-ggfac"]);
+      await h.orca.settings.set("erp-ggfac.prodDatabases", `${FAC}\nEXTRA=extra.fake.example:1521:X|fake-x`);
+      await settle(h);
+      const before = await everything(h);
+      const token = await tokenOf(h);
+      const reply = await h.worker.request("runner.importSettings", { token, text: both, base }, PANEL);
+      assert.equal(codeOfReply(reply), "SETTINGS_CONFLICT");
+      assert.match(reply.ok ? "" : reply.message, /erp-ggfac 운영 DB 접속이 바뀌어 아무것도 저장하지 않았습니다/);
+      assert.equal(await everything(h), before, "앞 프로젝트(erp-gg)도 저장하지 않는다");
+    });
+
+    test("여러 프로젝트 가운데 하나가 예전 비밀번호 이전을 기다리면 아무것도 저장하지 않는다", async () => {
+      const h = importSetup();
+      h.settings["erp-ggfac.prodDatabases"] = `${FAC}|fake-legacy-f`;
+      h.failingSecretSets = 1;
+      await h.start();
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), `${FAC}|fake-legacy-f`, "옮기지 못한 채다");
+      const before = await everything(h);
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "prod-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
+      assert.equal(codeOfReply(reply), "SETTINGS_INVALID");
+      assert.match(reply.ok ? "" : reply.message, /erp-ggfac.*옮기지 못한 운영 비밀번호/);
+      assert.equal(JSON.stringify(reply).includes("fake-legacy-f"), false);
+      assert.equal(await everything(h), before);
+    });
+
+    test("쓰는 도중 실패하면 일부 저장됐을 수 있다는 것과 어느 프로젝트인지 알린다", async () => {
+      const h = importSetup();
+      await h.start();
+      h.failSettingKey = "erp-ggfac.prodDatabases";
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "moved-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
+      assert.equal(codeOfReply(reply), "SETTINGS_WRITE_FAILED");
+      assert.match(reply.ok ? "" : reply.message, /erp-gg 운영 DB 접속은 저장했고 erp-ggfac에서 멈췄습니다.*일부 저장됐을 수 있으니/);
+      assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
+    });
+
+    test("왕복: 내보낸 내용을 그대로 가져오면 운영 접속 항목과 보관함 비밀번호가 그대로다", async () => {
+      const h = importSetup();
+      await h.start();
+      const current = await h.orca.settings.get();
+      const { json } = buildExport({ "erp-gg": String(current["erp-gg.prodDatabases"]), "erp-ggfac": String(current["erp-ggfac.prodDatabases"]) });
+      const vaultBefore = JSON.stringify(h.secrets);
+      assert.deepEqual(await importFile(h, json ?? "", ["erp-gg", "erp-ggfac"]), { ok: true });
+      assert.equal(await settingOf(h, "prodDatabases"), GG);
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
+      assert.equal(JSON.stringify(h.secrets), vaultBefore);
     });
   });
 });
