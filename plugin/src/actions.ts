@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { RunnerCommand } from "./adapter/allowlist.ts";
 import { parseEnvelope, type RunnerClient, type RunnerExit } from "./adapter/runner-client.ts";
-import { clampComposed, clampPath, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
-import { isInstanceId } from "./contract.ts";
+import { clampComposed, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
+import { explainSystemError, isInstanceId, type ErpType } from "./contract.ts";
 import { PROD_SHOWN_LIMIT, prodAllowlistView } from "./db-lines.ts";
 import type { Inspection, Scope, Ticket, Workspace } from "./monitor.ts";
 import {
@@ -58,10 +58,12 @@ export interface ActionsInput {
   now(): number;
   /** 성공 안내를 시간이 지나면 지우는 타이머. 없으면 성공 안내도 새로고침·닫기로만 지워진다. */
   timers?: { setTimeout(run: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
-  /** 설정의 운영 DB 접속에 보관함의 비밀번호를 붙인 목록 */
-  prodDatabases(): string;
-  /** 운영 기동을 막는 이유(보관함을 쓸 수 없음, 비밀번호 없음 등). 없으면 null이다. */
-  prodBlocked?(): string | null;
+  /** 그 프로젝트의 설정 운영 DB 접속에 그 프로젝트 보관함의 비밀번호를 붙인 목록 */
+  prodDatabases(project: ErpType): string;
+  /** 그 프로젝트의 운영 기동을 막는 이유(보관함을 쓸 수 없음, 비밀번호 없음 등). 없으면 null이다. */
+  prodBlocked?(project: ErpType): string | null;
+  /** 기동·재시작이 state.json에 기록하기 전에 실패했을 때, 원인을 카드에 보이려고 그 작업트리의 doctor를 다시 돌린다. */
+  recheck?(workspace: Workspace): void;
   /** 운영 확인 목록의 이름·SID에서 숨길 다른 알려진 호스트(개발 설정·팀 파일). */
   knownHosts?(): readonly string[];
   /** 운영 기동 확인 토큰을 열린 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
@@ -94,6 +96,8 @@ type ProdKind = "start" | "restart";
 interface ProdTicket {
   token: string;
   workspaceKey: string;
+  /** 확인한 작업트리의 프로젝트. 이 프로젝트의 운영 목록만 쓴다. */
+  project: ErpType;
   kind: ProdKind;
   instanceUuid: string | null;
   expiresAt: number;
@@ -169,7 +173,7 @@ export function createActions(input: ActionsInput): Actions {
       ticket.instanceUuid === instanceUuid &&
       input.now() <= ticket.expiresAt;
     if (!valid) return PROD_UNCONFIRMED;
-    return ticket.prodDatabases === input.prodDatabases() ? ticket.prodDatabases : PROD_LIST_CHANGED;
+    return ticket.prodDatabases === input.prodDatabases(ticket.project) ? ticket.prodDatabases : PROD_LIST_CHANGED;
   }
   const notices = new Map<string, ActionNotice>();
   const noticeTimers = new Map<string, unknown>();
@@ -197,34 +201,37 @@ export function createActions(input: ActionsInput): Actions {
 
   function launch(
     kind: ActionKind,
-    { workspaceKey, workspacePath }: Workspace,
+    workspace: Workspace,
     instance: TrackedInstance | null,
     command: RunnerCommand,
     prodDatabases: string | null = null,
     successNotice: string | null = null,
   ): ActionReply {
+    const { workspaceKey, erpType: project } = workspace;
     const control = controlOf(instance, pending.has(workspaceKey));
     if (control === "busy") return refuse("BUSY", "이 워크트리의 다른 명령이 아직 끝나지 않았습니다.");
     // JVM이 없는 운영 기록은 새로 띄우지 않고 기록만 정리하도록 중지를 허용한다(CLI가 운영 표시와 접속 설정을 지운다).
     const prodCleanup = kind === "stop" && control === "start" && instance?.prodDatabase === true;
     if (!prodCleanup && !ALLOWED[kind].includes(control)) return refuse("NOT_AVAILABLE", `지금 상태에서는 ${LABELS[kind]}할 수 없습니다.`);
     // 상태를 다시 읽는 사이 설정에서 운영 목록을 바꾸거나 지웠으면 확인은 끝난 것이다. 띄우기 직전에 다시 본다.
-    if (prodDatabases !== null && prodDatabases !== input.prodDatabases()) return PROD_LIST_CHANGED;
-    const prodBlocked = prodDatabases === null ? null : (input.prodBlocked?.() ?? null);
+    if (prodDatabases !== null && prodDatabases !== input.prodDatabases(project)) return PROD_LIST_CHANGED;
+    const prodBlocked = prodDatabases === null ? null : (input.prodBlocked?.(project) ?? null);
     if (prodBlocked !== null) return refuse("PROD_SECRET_BLOCKED", prodBlocked);
-    const launched = client.launch(command, prodDatabases);
+    const launched = client.launch(command, project, prodDatabases);
     if (!launched.ok) return refuse(launched.code, launched.message);
     const action: PendingAction = { actionId: randomUUID(), kind, workspaceKey };
     pending.set(workspaceKey, action);
     forgetNotice(workspaceKey);
-    void launched.exit.then((exit) => finish(action, workspacePath, instance?.updatedAt ?? null, exit, successNotice));
+    const prod = prodDatabases !== null;
+    void launched.exit.then((exit) => finish(action, workspace, prod, instance?.updatedAt ?? null, exit, successNotice));
     void refreshStates();
     return { ok: true, accepted: true, actionId: action.actionId };
   }
 
   async function finish(
     action: PendingAction,
-    workspacePath: string,
+    workspace: Workspace,
+    prod: boolean,
     updatedAtBefore: string | null,
     exit: RunnerExit,
     successNotice: string | null,
@@ -234,9 +241,11 @@ export function createActions(input: ActionsInput): Actions {
     if (disposed) return;
     const instance = find(action.workspaceKey);
     const recorded = instance !== null && instance.lastError !== null && instance.updatedAt !== updatedAtBefore;
-    const result = describeExit(action.kind, workspacePath, exit, recorded, successNotice);
+    const result = describeExit(action.kind, workspace.erpType, prod, exit, recorded, successNotice);
+    // 기록 전에 실패한 기동은 이유가 state.json에 없다. 터미널 대신 doctor를 다시 돌려 카드 위쪽에 원인을 보인다.
+    if (result.recheck) input.recheck?.(workspace);
     pending.delete(action.workspaceKey);
-    showNotice({ ...action, ...result });
+    showNotice({ ...action, tone: result.tone, message: result.message });
     await refreshStates();
   }
 
@@ -375,20 +384,23 @@ export function createActions(input: ActionsInput): Actions {
     }
     const { workspaceKey, kind, requestId } = request;
     const requested = typeof request.instanceUuid === "string" ? request.instanceUuid : null;
-    const prodDatabases = input.prodDatabases();
+    await refreshWorkspaceAndStates();
+    const workspace = workspaceOf("selected");
+    if (workspace?.workspaceKey !== workspaceKey) return STALE;
+    // 고른 작업트리의 프로젝트 운영 목록만 확인한다. JNDI 이름이 같아도 프로젝트마다 운영 DB가 다르다.
+    const project = workspace.erpType;
+    const prodDatabases = input.prodDatabases(project);
     const list = prodAllowlistView(prodDatabases, input.knownHosts?.() ?? []);
-    if (list === null) return refuse("PROD_LIST_EMPTY", "운영 DB 접속이 비어 있습니다. 패널의 설정 탭에서 입력하세요.");
-    if (list.error !== null) return refuse("PROD_LIST_INVALID", `운영 DB 접속: ${list.error}`);
-    const blocked = input.prodBlocked?.() ?? null;
+    if (list === null) return refuse("PROD_LIST_EMPTY", `${project} 운영 DB 접속이 비어 있습니다. 설정 탭에서 ${project}을(를) 고르고 입력하세요.`);
+    if (list.error !== null) return refuse("PROD_LIST_INVALID", `${project} 운영 DB 접속: ${list.error} 설정 탭에서 고치세요.`);
+    const blocked = input.prodBlocked?.(project) ?? null;
     if (blocked !== null) return refuse("PROD_SECRET_BLOCKED", blocked);
     if (list.count > PROD_SHOWN_LIMIT || list.entries.some((entry) => clampComposed(entry, MAX_FACT_BYTES) !== entry)) {
       return refuse(
         "PROD_LIST_TOO_LONG",
-        `운영 DB 접속을 확인 화면에 다 보일 수 없습니다. ${PROD_SHOWN_LIMIT}건 이하, 짧은 이름으로 줄이세요.`,
+        `${project} 운영 DB 접속을 확인 화면에 다 보일 수 없습니다. ${PROD_SHOWN_LIMIT}건 이하, 짧은 이름으로 줄이세요.`,
       );
     }
-    await refreshWorkspaceAndStates();
-    if (workspaceOf("selected")?.workspaceKey !== workspaceKey) return STALE;
     const instance = find(workspaceKey);
     const control = controlOf(instance, pending.has(workspaceKey));
     const fits =
@@ -400,7 +412,7 @@ export function createActions(input: ActionsInput): Actions {
     const instanceUuid = kind === "start" ? (instance?.instanceUuid ?? null) : requested;
     const token = randomUUID();
     const expiresAt = input.now() + PROD_CONFIRM_SECONDS * 1_000;
-    prodTickets.set(workspaceKey, { token, workspaceKey, kind, instanceUuid, expiresAt, prodDatabases });
+    prodTickets.set(workspaceKey, { token, workspaceKey, project, kind, instanceUuid, expiresAt, prodDatabases });
     input.announceProd({ requestId, workspaceKey, kind, instanceUuid: requested, token, targets: list.entries, expiresInSeconds: PROD_CONFIRM_SECONDS });
     return { ok: true, targets: list.entries, expiresInSeconds: PROD_CONFIRM_SECONDS };
   }
@@ -462,6 +474,7 @@ export function createActions(input: ActionsInput): Actions {
     async runCurrent(kind) {
       const ticket = takeTicket("active");
       const { active } = await refreshWorkspaceAndStates();
+      if (active.kind === "later") return `${active.displayName}: 이 프로젝트(erp-dcode)는 아직 지원하지 않습니다(다음 단계). 지금은 erp-gg, erp-ggfac만 기동합니다.`;
       if (active.kind !== "erp") return NOT_ERP;
       const isStart = kind === "start" || kind === "startDebug";
       if (!isStart && active.instance === null) return "이 워크트리에서 기동한 Tomcat이 없습니다.";
@@ -499,37 +512,42 @@ export function createActions(input: ActionsInput): Actions {
   };
 }
 
+type ExitResult = Pick<ActionNotice, "tone" | "message"> & { recheck: boolean };
+
 function describeExit(
   kind: ActionKind,
-  workspacePath: string,
+  project: ErpType,
+  prod: boolean,
   { code, stdout, spawnError }: RunnerExit,
   recorded: boolean,
   successNotice: string | null,
-): Pick<ActionNotice, "tone" | "message"> {
-  if (spawnError !== null) return { tone: "danger", message: `${LABELS[kind]} 명령을 실행하지 못했습니다: ${clampText(spawnError, MAX_MESSAGE_BYTES)}` };
+): ExitResult {
+  const result = (tone: ActionNotice["tone"], message: string, recheck = false): ExitResult => ({ tone, message, recheck });
+  if (spawnError !== null) {
+    return result("danger", `${LABELS[kind]} 명령을 실행하지 못했습니다: ${clampText(explainSystemError(spawnError), MAX_MESSAGE_BYTES)}`);
+  }
   if (kind === "start" || kind === "restart") {
-    if (code === 0) return { tone: "success", message: `${LABELS[kind]}했습니다.` };
+    const verb = `${prod ? "운영 DB로 " : ""}${LABELS[kind]}`;
+    if (code === 0) return result("success", `${verb}했습니다.`);
     // 기록된 실패의 자세한 이유는 인스턴스 카드의 마지막 오류에 계속 보인다. 안내는 결과만 알린다.
-    if (recorded) return { tone: "danger", message: `${LABELS[kind]}하지 못했습니다(종료 코드 ${code ?? "없음"}). 이유는 카드의 마지막 오류를 확인하세요.` };
+    if (recorded) return result("danger", `${verb}하지 못했습니다(종료 코드 ${code ?? "없음"}). 이유는 카드의 마지막 오류를 확인하세요.`);
     // 플러그인의 인자는 허용 목록으로 고정돼 있어, 종료 코드 2(INVALID_ARGUMENT)는 호환 표시를 모르는 이전 CLI다.
-    if (code === 2) return { tone: "danger", message: CLI_MISMATCH };
-    const fitsWhole = clampPath(workspacePath, MAX_FACT_BYTES) === workspacePath;
-    const doctor = fitsWhole
-      ? `터미널에서 orca-tomcat-runner doctor --workspace "${workspacePath}"로`
-      : "해당 워크트리의 터미널에서 orca-tomcat-runner doctor로";
-    return {
-      tone: "danger",
-      message: `${LABELS[kind]}하지 못했습니다(종료 코드 ${code ?? "없음"}). ${doctor} 원인을 확인하세요.`,
-    };
+    if (code === 2) return result("danger", CLI_MISMATCH);
+    const why = prod
+      ? `개발 기준 점검을 다시 돌려 카드 위쪽에 보입니다. 점검에 문제가 없으면 작업트리 context.xml의 Resource 이름이 설정 탭의 ${project} 운영 DB 접속에 모두 있는지 확인하세요.`
+      : "기동 전 점검을 다시 돌려 원인을 카드 위쪽에 보입니다. 점검에 문제가 없으면 다른 명령이 이 작업트리를 쓰는 중일 수 있으니 잠시 뒤 다시 누르세요.";
+    return result("danger", `${verb}하지 못했습니다(종료 코드 ${code ?? "없음"}, 기록 전에 멈춤). ${why}`, true);
   }
   const envelope = parseEnvelope(stdout);
-  if (envelope === null) return { tone: "danger", message: `${LABELS[kind]} 결과를 읽지 못했습니다(종료 코드 ${code ?? "없음"}).` };
+  if (envelope === null) return result("danger", `${LABELS[kind]} 결과를 읽지 못했습니다(종료 코드 ${code ?? "없음"}).`);
   if (!envelope.ok && envelope.error.code === "INVALID_ARGUMENT") {
-    return { tone: "danger", message: kind === "remove" ? REMOVE_CLI_MISMATCH : CLI_MISMATCH };
+    return result("danger", kind === "remove" ? REMOVE_CLI_MISMATCH : CLI_MISMATCH);
   }
-  if (!envelope.ok) return { tone: "danger", message: `${clampText(envelope.error.message, MAX_MESSAGE_BYTES)} (${envelope.error.code})` };
-  if (successNotice !== null) return { tone: "success", message: successNotice };
-  if (!("copied" in envelope.data)) return { tone: "success", message: `${LABELS[kind]}했습니다.` };
+  if (!envelope.ok) {
+    return result("danger", `${clampText(explainSystemError(envelope.error.message), MAX_MESSAGE_BYTES)} (${envelope.error.code})`);
+  }
+  if (successNotice !== null) return result("success", successNotice);
+  if (!("copied" in envelope.data)) return result("success", `${LABELS[kind]}했습니다.`);
   const { copied, skipped, removed } = envelope.data;
-  return { tone: "success", message: `복사 ${copied} · 건너뜀 ${skipped} · 정리 ${removed}` };
+  return result("success", `복사 ${copied} · 건너뜀 ${skipped} · 정리 ${removed}`);
 }

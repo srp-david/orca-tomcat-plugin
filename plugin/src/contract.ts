@@ -61,7 +61,23 @@ export type InstanceStatus = (typeof INSTANCE_STATUSES)[number];
 export const PHASES = ["preparing", "building", "staging", "launching", "health", "ready", "stopping", "idle"] as const;
 export type Phase = (typeof PHASES)[number];
 
-export type ErpType = "erp-gg";
+/** Gradle rootProject.name으로 알아보는 ERP 프로젝트. erp-dcode는 알아보기만 하고 아직 기동하지 않는다. */
+export const KNOWN_ERP_TYPES = ["erp-gg", "erp-ggfac", "erp-dcode"] as const;
+export type KnownErpType = (typeof KNOWN_ERP_TYPES)[number];
+/** 기동·설정을 지원하는 프로젝트. state.json·doctor의 erpType은 이 가운데 하나다. */
+export const ERP_TYPES = ["erp-gg", "erp-ggfac"] as const;
+export type ErpType = (typeof ERP_TYPES)[number];
+
+export function isErpType(value: unknown): value is ErpType {
+  return (ERP_TYPES as readonly unknown[]).includes(value);
+}
+
+/**
+ * 플러그인이 경로·개발 DB 목록 환경 변수(OTR_TOMCAT_HOME 등·OTR_DEV_DATABASES)에 담은 값이 어느 프로젝트의 것인지.
+ * CLI는 작업트리에서 알아본 프로젝트와 다르면 아무것도 하지 않는다. 이 값이 없으면 그 환경 변수들은 erp-gg의 값으로 본다
+ * (이전 버전과 같게). 팀 파일·config.json도 erp-gg에만 쓴다.
+ */
+export const SETTINGS_PROJECT_ENV = "OTR_SETTINGS_PROJECT";
 
 export interface ErrorInfo {
   code: ErrorCode;
@@ -224,7 +240,28 @@ export interface DoctorData {
   dbSummary: DbTarget[];
   dbConnectivity: "unverified";
   environment: DoctorEnvironment;
+  /**
+   * 기동은 막지 않지만 패널에 보일 DB 설정 경고. 자유 문구 대신 구조로 싣는다(이름은 CLI가 가린 JNDI 이름).
+   * 이 키가 생기기 전의 CLI는 싣지 않는다.
+   */
+  dbNotices?: DbNotice[];
 }
+
+export const DB_NOTICE_CODES = ["SECONDARY_JNDI_MISSING"] as const;
+export type DbNoticeCode = (typeof DB_NOTICE_CODES)[number];
+/** SECONDARY_JNDI_MISSING: sfw_conf.xml의 보조 JNDI(name)에 해당하는 Resource가 context.xml에 없다. */
+export interface DbNotice {
+  code: DbNoticeCode;
+  name: string;
+}
+
+/**
+ * CONFIG_MISSING·CONFIG_INVALID 오류의 details.kind. 어느 설정이 원인인지 패널이 나눠 보이는 데 쓴다.
+ * paths: 경로 4개(details.key), dev: 개발 DB 허용 목록, prod: 운영 DB 접속, config: config.json, fingerprints: 운영 지문,
+ * project: 플러그인이 넘긴 설정의 프로젝트가 작업트리와 다름.
+ */
+export const CONFIG_PROBLEM_KINDS = ["paths", "dev", "prod", "config", "fingerprints", "project"] as const;
+export type ConfigProblemKind = (typeof CONFIG_PROBLEM_KINDS)[number];
 
 export interface StatusData {
   id: string;
@@ -367,7 +404,7 @@ export function isInstanceState(value: unknown): value is InstanceState {
     value.schemaVersion === SCHEMA_VERSION &&
     isInstanceId(value.id) &&
     typeof value.instanceUuid === "string" &&
-    value.erpType === "erp-gg" &&
+    isErpType(value.erpType) &&
     typeof value.workspacePath === "string" &&
     typeof value.instanceDir === "string" &&
     isInstanceStatus(value.status) &&
@@ -446,12 +483,17 @@ function isDoctorData(value: unknown): value is DoctorData {
     isRecord(value) &&
     isInstanceId(value.id) &&
     typeof value.workspacePath === "string" &&
-    value.erpType === "erp-gg" &&
+    isErpType(value.erpType) &&
     Array.isArray(value.checks) &&
     value.checks.every(isDoctorCheck) &&
     isDbSummary(value.dbSummary) &&
     value.dbConnectivity === "unverified" &&
-    isDoctorEnvironment(value.environment)
+    isDoctorEnvironment(value.environment) &&
+    (value.dbNotices === undefined ||
+      (Array.isArray(value.dbNotices) &&
+        value.dbNotices.every(
+          (notice) => hasExactStrings(notice, ["code", "name"]) && (DB_NOTICE_CODES as readonly unknown[]).includes((notice as Record<string, unknown>).code),
+        )))
   );
 }
 
@@ -513,4 +555,27 @@ export function isEnvelope(value: unknown): value is Envelope {
     ((value.error as Record<string, unknown>).details === undefined ||
       isRecord((value.error as Record<string, unknown>).details))
   );
+}
+
+/**
+ * 운영체제·Node가 영문으로 주는 오류 코드의 한국어 설명. CLI와 플러그인이 오류 문구 앞에 붙여, 영문 원문만 보이지 않게 한다.
+ */
+export const SYSTEM_ERROR_HINTS: Readonly<Record<string, string>> = {
+  EBUSY: "다른 프로그램(탐색기·편집기·백신 등)이 파일이나 폴더를 쓰고 있습니다. 그 프로그램을 닫고 다시 하세요",
+  EPERM: "권한이 없거나 다른 프로그램이 잠가 두어 파일을 바꾸지 못했습니다. 그 파일을 연 프로그램을 닫고 다시 하세요",
+  EACCES: "파일이나 폴더에 접근할 권한이 없습니다. 폴더 권한을 확인하세요",
+  ENOENT: "필요한 파일이나 폴더가 없습니다. 경로를 확인하세요",
+  ENOTDIR: "폴더여야 할 자리에 파일이 있습니다. 경로를 확인하세요",
+  EEXIST: "같은 이름의 파일이나 폴더가 이미 있습니다",
+  ENOSPC: "디스크 공간이 부족합니다. 공간을 확보한 뒤 다시 하세요",
+  EMFILE: "열린 파일이 너무 많습니다. 잠시 뒤 다시 하세요",
+  ENAMETOOLONG: "경로가 너무 깁니다. 더 짧은 폴더에서 작업하세요",
+};
+
+/** `EBUSY: resource busy…`처럼 알려진 코드로 시작하는 문구면 한국어 설명을 앞에 붙인다. 이미 설명이 붙었으면 그대로 둔다. */
+export function explainSystemError(message: string, code?: unknown): string {
+  const found = typeof code === "string" && Object.hasOwn(SYSTEM_ERROR_HINTS, code) ? code : /\b(E[A-Z]{3,15})\b/.exec(message)?.[1];
+  if (found === undefined || !Object.hasOwn(SYSTEM_ERROR_HINTS, found)) return message;
+  const hint = `${SYSTEM_ERROR_HINTS[found]}(${found})`;
+  return message.startsWith(hint) ? message : `${hint}. 원문: ${message}`;
 }

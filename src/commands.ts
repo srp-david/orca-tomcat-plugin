@@ -130,7 +130,7 @@ function expectedProcess(home: string, state: InstanceState): ExpectedProcess {
   const paths = instancePaths(home, state.id);
   return {
     pid: state.pid,
-    javaExe: readLaunchRecord(paths)?.javaExe ?? javaExe(loadToolPaths(home).jdk8Home),
+    javaExe: readLaunchRecord(paths)?.javaExe ?? javaExe(loadToolPaths(home, state.erpType).jdk8Home),
     instanceUuid: state.instanceUuid,
     catalinaBase: paths.dir,
     shutdownPort: state.ports.shutdown,
@@ -230,9 +230,13 @@ function prepareStart(runtime: Runtime, options: StartOptions): PreparedStart {
   const workspace = detectWorkspace(options.workspace);
   const explicit = options.contextXml === null ? null : path.resolve(options.contextXml);
   const contextXml = resolveContextXml(workspace.path, explicit);
-  const config = loadConfig(runtime.home);
+  const config = loadConfig(runtime.home, workspace.erpType);
   if (options.allowProd && config.prodDatabases.length === 0) {
-    throw new OtrError("CONFIG_MISSING", "--allow-prod를 받았지만 운영 DB 허용 목록이 없습니다. 운영 목록은 플러그인 설정에서만 넘어옵니다.");
+    throw new OtrError(
+      "CONFIG_MISSING",
+      `--allow-prod를 받았지만 ${workspace.erpType} 운영 DB 허용 목록이 없습니다. 운영 목록은 플러그인 설정에서만 넘어옵니다.`,
+      { kind: "prod" },
+    );
   }
   const lists: DbLists = {
     dev: config.allowedDevDatabases,
@@ -343,7 +347,7 @@ async function startLocked(
     const marks = markLogs(paths.logs);
     const child = await launchJvm({
       javaExe: launch.javaExe,
-      args: jvmArguments({ tomcatHome: config.tomcatHome, paths, instanceUuid, jdwpPort: ports.jdwp }),
+      args: jvmArguments({ erpType: workspace.erpType, tomcatHome: config.tomcatHome, paths, instanceUuid, jdwpPort: ports.jdwp }),
       env: cleanEnv(config.jdk8Home),
       paths,
       detached: !options.foreground,
@@ -686,7 +690,7 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
   }
   // sync에는 운영 허용 인자가 없다. 운영 인스턴스에는 언제나 막는다.
   assertNotProdWithout(recorded, false, "동기화");
-  const setup = readSetup(runtime.home);
+  const setup = readSetup(runtime.home, workspace.erpType);
   const allowlist = requireAllowlist(setup);
   const prodFingerprints = requireProdFingerprints(setup);
   return withInstanceLock(runtime.home, workspace.id, async () => {
@@ -916,7 +920,7 @@ function allowlistLabel(home: string, source: Allowlist["source"]): string {
  */
 export function doctor(runtime: Runtime, options: { workspace: string }): Result<DoctorData> {
   const workspace = detectWorkspace(options.workspace);
-  const setup = readSetup(runtime.home);
+  const setup = readSetup(runtime.home, workspace.erpType);
   const environment = environmentOf(setup);
   let allowlist: Allowlist;
   let contextXml: string;
@@ -951,6 +955,7 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
       dbSummary: guard.dbSummary,
       dbConnectivity: "unverified",
       environment,
+      dbNotices: guard.notices,
     },
     warnings: [...allowlist.warnings, ...pathWarning, ...guard.warnings, UNGUARDED_WARNING],
   };

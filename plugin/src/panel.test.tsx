@@ -8,7 +8,13 @@ import {
   DEV_READY,
   ENV_READY,
   erp,
+  ggfac,
+  ggfacInstance,
   instance,
+  multiProject,
+  preflightOf,
+  prodLists,
+  prodSecretsOf,
   scenarios,
   selectedOf,
   snapshot,
@@ -81,6 +87,20 @@ function inCard(shown: TestPanel, text: RegExp): TestElement {
 }
 const buttons = (shown: TestPanel) => shown.findAll({ role: "button" }).map(({ text, label }) => text || label);
 
+/** 설정 탭의 접힌 구역을 편다(문제가 없으면 접혀 있다). */
+async function expand(shown: TestPanel, ...titles: string[]): Promise<void> {
+  const all = titles.length > 0 ? titles : ["점검 결과", "실행 경로", "개발 DB 허용 목록", "운영 DB 접속 (조회 확인용)"];
+  for (const title of all) {
+    const section = shown.find({ type: "Collapsible", label: title });
+    if (section !== null && section.props.open !== true) await shown.toggle({ type: "Collapsible", label: title });
+  }
+}
+
+/** 화면 어딘가(칸 오류·안내 글 포함)에 이 글이 보이는지 */
+const shows = (shown: TestPanel, text: RegExp): boolean => text.test(JSON.stringify(shown.tree()));
+
+const STATUS_TEXT: Record<string, string> = { stopped: "중지됨", stale: "기록만 남음", running: "실행 중", failed: "실패" };
+
 function assertClean(shown: TestPanel): void {
   assert.deepEqual(shown.errors, []);
   assert.deepEqual(shown.warnings, []);
@@ -92,7 +112,7 @@ describe("현재 워크트리 카드", () => {
     for (const own of [null, stoppedInstance(), stoppedInstance({ status: "stale" })]) {
       const { view } = await show(snapshot({ active: erp(own) }));
       assert.deepEqual(buttons(view), ["새로고침", "기동", "디버그 기동"]);
-      assert.ok(view.find({ text: own?.status ?? "stopped" }));
+      assert.ok(view.find({ type: "Badge", text: STATUS_TEXT[own?.status ?? "stopped"] }));
       assertClean(view);
       await view.unmount();
     }
@@ -159,7 +179,7 @@ describe("현재 워크트리 카드", () => {
       [scenarios["non-erp"].active, /지원하는 ERP/],
       [{ kind: "remote", workspacePath: "/home/fake", workspaceKey: null, ...labels }, /원격/],
       [{ kind: "truncated", workspacePath: null, workspaceKey: null, ...labels }, /목록이 잘려/],
-      [scenarios.empty.active, /erp-gg 작업트리를 열면/],
+      [scenarios.empty.active, /erp-gg 또는 erp-ggfac 작업트리를 열면/],
     ] as const) {
       const { view } = await show(snapshot({ active, instances: [] }));
       const empty = view.find({ type: "EmptyState", label: "열려 있는 로컬 ERP 작업트리가 없습니다" });
@@ -210,7 +230,7 @@ describe("작업트리 선택기", () => {
     await view.select({ type: "Select" }, MAIN_KEY);
     assert.deepEqual(requestsOf(host, "runner.selectWorkspace"), [{ workspaceKey: MAIN_KEY }]);
     assert.equal(view.valueOf({ type: "Select" }), MAIN_KEY);
-    assert.equal(view.find({ type: "Badge", text: "운영 DB 차단 예정" })?.props.tone, "danger");
+    assert.equal(view.find({ type: "Callout", label: "개발 DB가 아닌 접속이 있어 기동을 막습니다" })?.props.tone, "danger");
     assertClean(view);
   });
 
@@ -222,16 +242,20 @@ describe("작업트리 선택기", () => {
     assert.equal(view.find({ type: "Badge", text: "DEV 준비됨" })?.props.tone, "success");
   });
 
-  test("운영 DB 차단 예정·context.xml 없음이면 경고하고 기동을 막는다", async () => {
-    for (const [status, label, tone] of [
-      ["prod_blocked", "운영 DB 차단 예정", "danger"],
-      ["context_missing", "context.xml 없음", "warning"],
+  test("운영 DB 차단 예정·context.xml 없음이면 버튼 위에 한국어 제목과 고치는 법을 보이고 기동을 막는다", async () => {
+    for (const [status, label, code] of [
+      ["prod_blocked", "운영 DB 차단 예정", "PROD_DB_BLOCKED"],
+      ["context_missing", "context.xml 없음", "CONTEXT_XML_MISSING"],
     ] as const) {
-      const dbPreflight: DbPreflight = { status, label, detail: "사유" };
+      const dbPreflight = preflightOf({ status, label, title: `제목-${status}`, detail: "무엇이 어디서 틀렸고 어떻게 고치는지", code, fix: "workspace" });
       const { view, host } = await show(snapshot({ active: scenarios.stopped.active, selected: selectedOf(erp(stoppedInstance()), dbPreflight) }));
-      assert.equal(view.find({ type: "Badge", text: label })?.props.tone, tone);
-      const warning = view.find({ type: "Callout", text: /기동을 거절할 설정/ });
-      assert.deepEqual([warning?.props.tone, warning?.props.title], ["warning", label]);
+      assert.equal(view.find({ type: "Badge", text: label }), null, "배지와 안내에 같은 라벨을 되풀이하지 않는다");
+      const warning = only(view.findAll({ type: "Callout", label: `제목-${status}` }));
+      assert.equal(warning.props.tone, "danger");
+      assert.match(warning.text, /무엇이 어디서 틀렸고 어떻게 고치는지/);
+      assert.match(warning.text, new RegExp(`오류 코드 ${code}`), "영문 코드는 본문 끝에 작게 둔다");
+      const start = view.find({ role: "button", text: "기동" })!;
+      assert.ok(warning.path < start.path, "안내는 버튼보다 위에 있다");
       for (const text of ["기동", "디버그 기동"]) assert.equal(view.find({ role: "button", text })?.disabled, true, text);
       await assert.rejects(view.press({ text: "기동" }), /disabled/);
       assert.deepEqual(requestsOf(host, "runner.start"), []);
@@ -241,7 +265,7 @@ describe("작업트리 선택기", () => {
   });
 
   test("차단 예정이어도 이미 실행 중인 인스턴스의 중지와 브라우저 열기는 막지 않는다", async () => {
-    const blocked: DbPreflight = { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "" };
+    const blocked = preflightOf({ status: "prod_blocked", label: "운영 DB 차단 예정", title: "막음", detail: "" });
     const { view, host } = await show(botChatSelecting(blocked));
     assert.equal(inCard(view, /중지/).disabled, false);
     assert.equal(inCard(view, /브라우저 열기/).disabled, false);
@@ -252,20 +276,20 @@ describe("작업트리 선택기", () => {
     assert.equal(host.callsOf("shell.openExternal").length, 1);
   });
 
-  test("DB 사전 진단 상태마다 배지 색이 정해져 있고 확인 중·설정 문제에는 기동을 막지 않는다", async () => {
-    const tones = {
-      checking: "neutral",
-      dev_ready: "success",
-      prod_blocked: "danger",
-      context_missing: "warning",
-      config_issue: "warning",
-      cli_mismatch: "warning",
-      unknown: "warning",
+  test("확인 중·준비됨은 배지 한 줄, 문제는 버튼 위 안내로 보이고 막는 판정만 기동을 막는다", async () => {
+    const shapes = {
+      checking: ["Badge", "neutral"],
+      dev_ready: ["Badge", "success"],
+      prod_blocked: ["Callout", "danger"],
+      context_missing: ["Callout", "danger"],
+      config_issue: ["Callout", "warning"],
+      cli_mismatch: ["Callout", "danger"],
+      unknown: ["Callout", "warning"],
     } as const;
-    for (const [status, tone] of Object.entries(tones)) {
-      const dbPreflight = { status, label: `라벨-${status}`, detail: "" } as DbPreflight;
+    for (const [status, [type, tone]] of Object.entries(shapes)) {
+      const dbPreflight = preflightOf({ status: status as DbPreflight["status"], label: `라벨-${status}`, title: `라벨-${status}`, detail: "" });
       const { view } = await show(snapshot({ active: scenarios.stopped.active, selected: selectedOf(erp(null), dbPreflight) }));
-      assert.equal(view.find({ type: "Badge", text: `라벨-${status}` })?.props.tone, tone, status);
+      assert.equal(view.find({ type, label: `라벨-${status}` })?.props.tone ?? view.find({ type, text: `라벨-${status}` })?.props.tone, tone, status);
       const blocks = status === "prod_blocked" || status === "context_missing" || status === "cli_mismatch";
       assert.equal(view.find({ role: "button", text: "기동" })?.disabled, blocks, status);
       await view.unmount();
@@ -296,14 +320,16 @@ describe("작업트리 선택기", () => {
 
 describe("실행 환경 점검 (설정 탭)", () => {
   const environmentOf = (shown: TestPanel) =>
-    (shown.find({ type: "KeyValue", label: "실행 환경 점검" })?.props.items as { label: string; value: unknown; tone?: string }[]) ?? null;
+    (shown.find({ type: "KeyValue", label: "erp-gg 실행 환경 점검" })?.props.items as { label: string; value: unknown; tone?: string }[]) ?? null;
   const showSettings = (state: RunnerSnapshot) => show(state, {}, { tab: "settings" });
 
-  test("경로 네 개와 허용 목록 점검 결과는 설정 탭에만 있고, 실행 탭에는 없다", async () => {
+  test("경로 네 개와 허용 목록 점검 결과는 설정 탭에만 있고, 문제가 없으면 접혀 있다", async () => {
     const onRun = await show(scenarios.stopped);
     assert.equal(environmentOf(onRun.view), null);
     await onRun.view.unmount();
     const { view } = await showSettings(scenarios.stopped);
+    assert.equal(environmentOf(view), null, "문제가 없으면 접어 둔다");
+    await expand(view, "점검 결과");
     const items = environmentOf(view);
     assert.deepEqual(
       items?.map(({ label, value, tone }) => [label, value, tone]),
@@ -313,27 +339,32 @@ describe("실행 환경 점검 (설정 탭)", () => {
         undefined,
       ]),
     );
-    assert.equal(view.find({ type: "Callout", label: "경로를 지정하세요" }), null);
-    assert.deepEqual(buttons(view), ["다시 점검", "저장", "되돌리기"]);
+    assert.deepEqual(buttons(view), ["다시 점검", "되돌리기", "저장"]);
     assertClean(view);
   });
 
-  test("경로를 정하지 못하거나 허용 목록이 없으면 아래 설정 칸에서 고치라고 안내한다", async () => {
+  test("경로를 정하지 못하거나 허용 목록이 없으면 그 구역을 펼치고, 실행 탭에는 설정 열기 버튼과 함께 알린다", async () => {
+    const onRun = await show(scenarios["env-needs-setting"]);
+    const callout = only(onRun.view.findAll({ type: "Callout", label: "개발 DB 허용 목록이 없습니다" }));
+    assert.equal(callout.props.tone, "warning");
+    assert.match(callout.text, /\[erp-gg\] 개발 DB 허용 목록이 비어 있어/);
+    await onRun.view.press({ role: "button", text: "erp-gg 설정 열기" });
+    assert.equal(onRun.view.valueOf({ type: "Tabs" }), "settings", "설정 열기는 그 프로젝트 설정 탭으로 간다");
+    assert.equal(onRun.view.valueOf({ type: "Select", label: "프로젝트" }), "erp-gg");
+    await onRun.view.unmount();
     const { view } = await showSettings(scenarios["env-needs-setting"]);
+    assert.equal(view.find({ type: "Collapsible", label: "점검 결과" })?.props.open, true, "문제가 있으면 펼친다");
+    assert.equal(view.find({ type: "Collapsible", label: "실행 경로" })?.props.open, true);
+    assert.equal(view.find({ type: "Collapsible", label: "개발 DB 허용 목록" })?.props.open, true);
     const items = environmentOf(view)!;
     assert.deepEqual(items.map(({ tone }) => tone), ["warning", undefined, undefined, "warning", "warning", undefined]);
-    const setting = view.find({ type: "Callout", label: "경로를 지정하세요" });
-    assert.equal(setting?.props.tone, "warning");
-    assert.ok(view.find({ type: "Callout", text: /Tomcat 7 홈, WebSquare 홈 경로를 정하지 못해 기동할 수 없습니다. 아래 경로 칸에/ }));
-    assert.ok(view.find({ type: "Callout", label: "개발 DB 허용 목록 확인", text: /아래 개발 DB 허용 목록에 입력하고 저장/ }));
     assertClean(view);
   });
 
   test("경로 안내는 자동 탐지를 약속하지 않는다(WebSquare는 탐지하지 않는다)", async () => {
     const { view } = await showSettings(scenarios["env-needs-setting"]);
-    const setting = view.find({ type: "Callout", label: "경로를 지정하세요" });
-    assert.ok(setting);
-    assert.equal(view.find({ type: "Callout", text: /자동 탐지합니다/ }), null);
+    assert.equal(shows(view, /자동 탐지합니다/), false);
+    assert.equal(view.find({ type: "Field", label: "WebSquare 홈" })?.props.description, "자동 탐지하지 않음");
   });
 
   test("허용 목록이 두 곳에 있으면 config.json 목록을 쓰지 않는다고 알린다", async () => {
@@ -343,17 +374,17 @@ describe("실행 환경 점검 (설정 탭)", () => {
       view.find({
         type: "Callout",
         label: "개발 DB 허용 목록이 여러 곳에 있음",
-        text: /allowed-dev-databases\.json·config\.json의 개발 DB 허용 목록은 쓰지 않습니다/,
+        text: /allowed-dev-databases\.json·config\.json의 목록은 쓰지 않습니다/,
       }),
     );
     assertClean(view);
   });
 
   test("이전 CLI라 doctor를 거절했으면 CLI 버전 확인을 알리고 기동을 막으며 실행 환경 표는 그리지 않는다", async () => {
-    const mismatch: DbPreflight = { status: "cli_mismatch", label: "CLI 버전 확인 필요", detail: "cliPath를 확인하세요" };
+    const mismatch = preflightOf({ status: "cli_mismatch", label: "CLI 버전 확인 필요", title: "CLI 버전을 확인하세요", detail: "cliPath를 확인하세요", code: "INVALID_ARGUMENT", fix: "cli" });
     const { view, host } = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), mismatch, null) }));
-    assert.equal(view.find({ type: "Badge", text: "CLI 버전 확인 필요" })?.props.tone, "warning");
-    assert.equal(environmentOf(view), null);
+    assert.equal(view.find({ type: "Callout", label: "CLI 버전을 확인하세요" })?.props.tone, "danger");
+    assert.equal(view.find({ role: "button", text: /설정 열기/ }), null, "플러그인 설정(cliPath) 문제라 설정 탭 버튼은 두지 않는다");
     for (const text of ["기동", "디버그 기동"]) assert.equal(view.find({ role: "button", text })?.disabled, true, text);
     assert.deepEqual(requestsOf(host, "runner.start"), []);
     await view.select({ type: "Tabs" }, "settings");
@@ -401,7 +432,7 @@ describe("제어 요청", () => {
 
   test("새로고침은 worker에 다시 묻고 그 결과를 그린다", async () => {
     const { view, host } = await show(scenarios.running, { "runner.refresh": scenarios.stopped });
-    await view.press({ text: "새로고침" });
+    await view.press({ role: "button", label: "새로고침" });
     assert.equal(requestsOf(host, "runner.refresh").length, 1);
     assert.ok(view.find({ text: "기동" }));
   });
@@ -482,14 +513,16 @@ describe("인스턴스 목록", () => {
     assert.deepEqual(view.findAll({ type: "ListItem" }).map(({ label }) => label), ["erp-gg", "deleted"]);
     assert.equal(only(view.findAll({ type: "List" })).label, "erp-gg Tomcat 인스턴스");
     assert.ok(view.find({ type: "Text", text: "erp-gg" }), "프로젝트 이름이 머리로 나온다");
-    const badges = view.findAll({ text: "워크트리 없음" });
+    assert.ok(view.find({ type: "Badge", text: "실행 중 2" }), "묶음 머리에 실행 중 수를 보인다");
+    assert.ok(view.find({ type: "Text", text: "인스턴스 없음" }), "인스턴스가 없는 프로젝트도 머리만 보인다");
+    const badges = view.findAll({ text: "작업트리 없음" });
     assert.equal(badges.length, 1);
     assert.equal(badges[0]?.props.tone, "warning");
     assert.ok(view.find({ type: "Heading", text: /인스턴스 2 · 실행 중 2/ }));
     assertClean(view);
   });
 
-  test("중지된 인스턴스에는 버튼이 없고 다른 워크트리의 결과도 보인다", async () => {
+  test("중지된 인스턴스에는 버튼이 없고 다른 탭에서 누른 명령의 결과는 되풀이하지 않는다", async () => {
     const other = stoppedInstance({ id: "bbbbbbbbbbbb", workspaceName: "other", workspaceKey: "key-other" });
     const { view } = await showList(
       snapshot({
@@ -498,9 +531,36 @@ describe("인스턴스 목록", () => {
         notices: [{ actionId: "a", kind: "stop", workspaceKey: other.workspaceKey, tone: "danger", message: "끝나지 않았습니다" }],
       }),
     );
-    assert.deepEqual(buttons(view), ["새로고침", "안내 닫기"], "실패 안내에는 닫기만 있다");
-    assert.match(view.find({ type: "Callout" })?.text ?? "", /끝나지 않았습니다/);
+    assert.deepEqual(buttons(view), ["새로고침"]);
+    assert.equal(view.find({ type: "Callout", text: /끝나지 않았습니다/ }), null);
     assert.ok(view.find({ type: "Text", text: /2개/ }));
+  });
+
+  test("인스턴스 탭에서 누른 중지의 결과는 이 탭에 보인다", async () => {
+    const state = scenarios.running;
+    const { view } = await showList(state);
+    await view.press(inRow(view, DELETED_ID, /중지/));
+    await view.press(inRow(view, DELETED_ID, /중지/));
+    const notice = { actionId: ACCEPTED.ok ? ACCEPTED.actionId : "", kind: "stop" as const, workspaceKey: "key-deleted", tone: "danger" as const, message: "중지하지 못했습니다" };
+    await view.post("runner.changed", { ...state, notices: [notice] });
+    assert.ok(view.find({ type: "Callout", text: /중지하지 못했습니다/ }));
+    assert.ok(view.find({ label: "안내 닫기" }));
+  });
+
+  test("여러 프로젝트의 인스턴스를 실제 프로젝트별로 묶고 행 배지는 상태와 보조 표시 하나로 줄인다", async () => {
+    const { view } = await showList(multiProject());
+    assert.deepEqual(view.findAll({ type: "List" }).map(({ label }) => label), ["erp-gg Tomcat 인스턴스", "erp-ggfac Tomcat 인스턴스"]);
+    const ggfacRows = view.findAll({ type: "ListItem" }).filter(({ path }) => path.startsWith(view.find({ type: "List", label: "erp-ggfac Tomcat 인스턴스" })!.path));
+    assert.deepEqual(ggfacRows.map(({ label }) => label), ["fix-sys0117-save"]);
+    assert.ok(view.find({ type: "Badge", text: "실행 중 0" }));
+    const goneRow = view.findAll({ type: "ListItem" }).find(({ label }) => label === "gone")!;
+    const goneBadges = view.findAll({ type: "Badge" }).filter(({ path }) => path.startsWith(`${goneRow.path}/`));
+    assert.deepEqual(goneBadges.map(({ text }) => text), ["중지됨", "정리 대상 · 240 MB"], "작업트리 없음과 정리 대상을 하나로 합친다");
+    const heading = view.find({ type: "Heading" })!;
+    const summary = view.find({ type: "Callout", label: /^정리 대상/ })!;
+    const firstList = view.findAll({ type: "List" })[0]!;
+    assert.ok(heading.path < summary.path && summary.path < firstList.path, "제목 → 정리 합계 → 묶음 순서다");
+    assertClean(view);
   });
 
   for (const [total, shown, omitted] of [[49, 49, null], [50, 50, null], [51, 50, "외 1개 더 있음"]] as const) {
@@ -663,7 +723,7 @@ describe("가시성", () => {
       },
     });
     await view.settled();
-    await view.press({ text: "새로고침" });
+    await view.press({ role: "button", label: "새로고침" });
     await view.settled();
     assert.deepEqual(requestsOf(host, "runner.visibility"), [{ visible: true }, { visible: true }]);
     await view.rerender();
@@ -772,9 +832,10 @@ describe("가시성", () => {
 });
 
 describe("운영 DB 조회 모드", () => {
-  const PROD_LIST = { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null };
+  const LIST = { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null };
+  const PROD_LIST = prodLists({ "erp-gg": LIST });
   /** 요청 응답에는 토큰이 없다. 토큰은 worker가 열린 패널로 보내는 runner.prodArmed로만 온다. */
-  const ARMED = { ok: true, targets: PROD_LIST.entries, expiresInSeconds: 60 };
+  const ARMED = { ok: true, targets: LIST.entries, expiresInSeconds: 60 };
   /** 패널이 마지막으로 보낸 1단계 요청의 식별자와 그 밖의 입력 */
   function lastArm(host: MockHost): { requestId: string; rest: Record<string, unknown> } {
     const { requestId, ...rest } = requestsOf(host, "runner.armProd").at(-1) as { requestId: string };
@@ -788,7 +849,7 @@ describe("운영 DB 조회 모드", () => {
     instanceUuid: string | null = null,
     requestId = lastArm(host).requestId,
   ) =>
-    view.post("runner.prodArmed", { requestId, workspaceKey: "key-erp-gg", kind, instanceUuid, token, targets: PROD_LIST.entries, expiresInSeconds: 60 });
+    view.post("runner.prodArmed", { requestId, workspaceKey: "key-erp-gg", kind, instanceUuid, token, targets: LIST.entries, expiresInSeconds: 60 });
 
   test("운영 목록이 없으면 운영 기동 버튼을 보이지 않는다", async () => {
     const { view } = await show(scenarios.stopped);
@@ -802,17 +863,17 @@ describe("운영 DB 조회 모드", () => {
     assert.deepEqual(lastArm(host).rest, { workspaceKey: "key-erp-gg", kind: "start" });
     assert.equal(requestsOf(host, "runner.armProd").length, 1);
     assert.deepEqual(requestsOf(host, "runner.start"), [], "첫 누름으로는 기동하지 않는다");
-    assert.equal(view.find({ type: "Callout", label: "운영 DB로 기동할까요?" }), null, "토큰이 오기 전에는 확인 단계를 열지 않는다");
+    assert.equal(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할까요?" }), null, "토큰이 오기 전에는 확인 단계를 열지 않는다");
     await announce(view, host, "token-other", "start", null, "someone-else");
-    assert.equal(view.find({ type: "Callout", label: "운영 DB로 기동할까요?" }), null, "이 패널이 기다리지 않는 확인은 보이지 않는다");
+    assert.equal(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할까요?" }), null, "이 패널이 기다리지 않는 확인은 보이지 않는다");
     await announce(view, host, "token-1");
-    const confirm = view.find({ type: "Callout", label: "운영 DB로 기동할까요?" });
+    const confirm = view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할까요?" });
     assert.equal(confirm?.props.tone, "danger");
     assert.ok(view.find({ type: "Callout", text: /운영 조회 PROD \*\*\*:1521\/prod1/ }));
     assert.ok(view.find({ type: "Callout", text: /운영 데이터가 실제로 바뀝니다/ }));
     await view.press({ role: "button", text: "운영 DB로 기동 확인" });
     assert.deepEqual(requestsOf(host, "runner.start"), [{ workspaceKey: "key-erp-gg", debug: false, prodToken: "token-1" }]);
-    assert.equal(view.find({ type: "Callout", label: "운영 DB로 기동할까요?" }), null);
+    assert.equal(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할까요?" }), null);
     assertClean(view);
   });
 
@@ -821,17 +882,17 @@ describe("운영 DB 조회 모드", () => {
     await view.press({ role: "button", text: "운영 DB로 기동" });
     await announce(view, host, "token-1");
     await view.press({ role: "button", text: "취소" });
-    assert.equal(view.find({ type: "Callout", label: "운영 DB로 기동할까요?" }), null);
+    assert.equal(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할까요?" }), null);
     assert.deepEqual(requestsOf(host, "runner.start"), []);
   });
 
   test("운영 DB 차단 예정(개발 기준)이어도 운영 기동은 열어 두고, context.xml이 없으면 막는다", async () => {
-    const blocked: DbPreflight = { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "" };
+    const blocked = preflightOf({ status: "prod_blocked", label: "운영 DB 차단 예정", title: "막음", detail: "" });
     const { view } = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), blocked), prodAllowlist: PROD_LIST }));
     assert.equal(view.find({ role: "button", text: "기동" })?.disabled, true);
     assert.equal(view.find({ role: "button", text: "운영 DB로 기동" })?.disabled, false);
     await view.unmount();
-    const missing: DbPreflight = { status: "context_missing", label: "context.xml 없음", detail: "" };
+    const missing = preflightOf({ status: "context_missing", label: "context.xml 없음", title: "없음", detail: "" });
     const second = await show(snapshot({ active: erp(null), selected: selectedOf(erp(null), missing), prodAllowlist: PROD_LIST }));
     assert.equal(second.view.find({ role: "button", text: "운영 DB로 기동" })?.disabled, true);
   });
@@ -843,7 +904,9 @@ describe("운영 DB 조회 모드", () => {
     assert.ok(view.findAll({ type: "Badge", text: "운영 DB" }).every((badge) => badge.props.tone === "danger"));
     assert.equal(view.findAll({ type: "Badge", text: "운영 DB" }).length, 1, "카드");
     assert.ok(view.find({ type: "Callout", label: "운영 DB로 실행 중" }));
-    assert.deepEqual(buttons(view), ["새로고침", "운영 DB로 재시작", "중지", "브라우저 열기 ↗"]);
+    assert.deepEqual(buttons(view), ["새로고침", "중지", "브라우저 열기 ↗", "운영 DB로 재시작"], "운영 버튼은 구분선 아래에 떨어뜨려 둔다");
+    assert.ok(view.find({ type: "Separator" }));
+    assert.ok(view.find({ type: "Text", text: "erp-gg 운영 접속 0/1" }), "운영 버튼 옆에 그 프로젝트 운영 접속 요약을 둔다");
     await view.press({ role: "button", text: "운영 DB로 재시작" });
     assert.deepEqual(lastArm(host).rest, { workspaceKey: "key-erp-gg", kind: "restart", instanceUuid: "00000000-0000-4000-8000-000000000001" });
     await announce(view, host, "token-2", "restart", "00000000-0000-4000-8000-000000000001");
@@ -877,10 +940,11 @@ describe("운영 DB 조회 모드", () => {
   });
 
   test("설정 탭 점검 결과에 운영 목록 건수와 보관함 저장 수를 보이고, 설정 화면과 같은 값이라고 알린다", async () => {
-    const prodSecrets = { protection: "os-keyring" as const, saved: [true], blocked: null };
+    const prodSecrets = prodSecretsOf({ "erp-gg": { protection: "os-keyring" as const, saved: [true], blocked: null } });
     const { view } = await show(snapshot({ active: erp(null), prodAllowlist: PROD_LIST, prodSecrets }), {}, { tab: "settings" });
-    const items = view.find({ type: "KeyValue", label: "실행 환경 점검" })?.props.items as { label: string; value: string }[];
-    assert.equal(items.at(-1)?.value, "1건 · 비밀번호 보관함 1/1 · 운영 기동을 확인할 때만 CLI에 넘김");
+    await expand(view, "점검 결과");
+    const items = view.find({ type: "KeyValue", label: "erp-gg 실행 환경 점검" })?.props.items as { label: string; value: string }[];
+    assert.equal(items.at(-1)?.value, "1건 · 비밀번호 보관함 1/1");
     assert.ok(view.find({ type: "Text", text: /Tomcat Runner 플러그인 설정과 같은 값입니다/ }));
   });
 });
@@ -907,18 +971,17 @@ describe("삭제된 작업트리 인스턴스 정리", () => {
 
   test("정리 대상에만 배지·용량·정리 버튼을 두고, 인스턴스 탭 위쪽에 개수와 합계 용량을 보인다", async () => {
     const { view } = await showList(scenarios.cleanup);
-    const badges = view.findAll({ type: "Badge", text: "정리 대상" });
-    assert.equal(badges.length, 2);
+    const badges = view.findAll({ type: "Badge", text: /^정리 대상 · / });
+    assert.deepEqual(badges.map(({ text }) => text), ["정리 대상 · 240 MB", "정리 대상 · 용량 확인 중"]);
     assert.ok(badges.every(({ props }) => props.tone === "accent"));
     assert.ok(inRow(view, GONE.id, /^정리$/));
     assert.ok(inRow(view, "dddddddddddd", /^정리$/));
     assert.equal(view.findAll({ role: "button", text: /^정리$/ }).length, 2, "실행 중인 행에는 정리 버튼이 없다");
-    assert.ok(view.find({ type: "Text", text: "240 MB" }));
-    assert.ok(view.find({ type: "Text", text: "용량 확인 중" }));
     const summary = only(view.findAll({ type: "Callout", label: /^정리 대상/ }));
     assert.equal(summary.props.title, "정리 대상 2개 · 240 MB (확인 중 1개 제외)");
     const heading = view.find({ type: "Heading" });
-    assert.ok(summary.path < (heading?.path ?? ""), "합계는 인스턴스 목록보다 위에 있다");
+    const list = view.find({ type: "List" });
+    assert.ok((heading?.path ?? "") < summary.path && summary.path < (list?.path ?? ""), "합계는 제목 아래, 인스턴스 목록 위에 있다");
     assertClean(view);
   });
 
@@ -988,7 +1051,7 @@ describe("삭제된 작업트리 인스턴스 정리", () => {
 
     const failed = cleanupInstance({ id: "eeeeeeeeeeee", workspaceKey: "key-failed", sizeBytes: null, sizeUnknown: true });
     await view.post("runner.changed", snapshot({ instances: [cleanupInstance(), failed] }));
-    assert.ok(view.find({ type: "Text", text: "용량 확인 불가" }));
+    assert.ok(view.find({ type: "Badge", text: "정리 대상 · 용량 확인 불가" }));
     assert.equal(only(view.findAll({ type: "Callout", label: /^정리 대상/ })).props.title, "정리 대상 2개 · 240 MB (확인 불가 1개 제외)");
     await view.post("runner.changed", snapshot({ instances: [failed] }));
     assert.equal(only(view.findAll({ type: "Callout", label: /^정리 대상/ })).props.title, "정리 대상 1개 · 용량 확인 불가");
@@ -1017,23 +1080,31 @@ describe("삭제된 작업트리 인스턴스 정리", () => {
 describe("탭 3개와 설정 탭 편집", () => {
   const STRIPPED = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
   const SETTINGS = {
-    tomcatHome: "C:\\fake\\tomcat",
-    devDatabases: "dev=dev-db.fake.example:1521:dev",
-    prodDatabases: `${STRIPPED}|fake-legacy-pass`,
+    "erp-gg.tomcatHome": "C:\\fake\\tomcat",
+    "erp-gg.devDatabases": "dev=dev-db.fake.example:1521:dev",
+    "erp-gg.prodDatabases": `${STRIPPED}|fake-legacy-pass`,
+    "erp-ggfac.devDatabases": "fac=dev-db.fake.example:1521:dev",
+    "erp-ggfac.prodDatabases": "CONTROL=prod-fac.fake.example:1521:PROD3|fake-f",
   };
   const PROD_LIST = { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod1"], error: null };
   const SAVED = { protection: "os-keyring" as const, saved: [true], blocked: null };
   const SAVE_REQUESTS = { "runner.armSettings": { ok: true, expiresInSeconds: 60 }, "runner.saveSettings": { ok: true } };
-  const withProd = (prodSecrets: ProdSecretsView = SAVED) => snapshot({ active: erp(stoppedInstance()), prodAllowlist: PROD_LIST, prodSecrets });
-  const openSettings = (state: RunnerSnapshot, requests: Record<string, unknown> = SAVE_REQUESTS) =>
-    show(state, requests, { tab: "settings", settings: SETTINGS });
+  const withProd = (prodSecrets: ProdSecretsView = SAVED) =>
+    snapshot({ active: erp(stoppedInstance()), prodAllowlist: prodLists({ "erp-gg": PROD_LIST }), prodSecrets: prodSecretsOf({ "erp-gg": prodSecrets }) });
+  const openSettings = async (state: RunnerSnapshot, requests: Record<string, unknown> = SAVE_REQUESTS, settings: Record<string, string> = SETTINGS) => {
+    const shown = await show(state, requests, { tab: "settings", settings });
+    await expand(shown.view);
+    return shown;
+  };
   /** worker가 이 패널에 보낸 저장 토큰. 요청 식별자는 패널이 마지막으로 보낸 1단계의 것이다. */
   const announceSave = (view: TestPanel, host: MockHost, token = "save-token", requestId?: string) =>
     view.post("runner.settingsArmed", {
       requestId: requestId ?? (requestsOf(host, "runner.armSettings").at(-1) as { requestId: string }).requestId,
       token,
     });
-  const valueOfLabel = (view: TestPanel, label: string) => view.valueOf({ label });
+  /** 칸 이름만 주면 erp-gg 칸이다. */
+  const valueOfLabel = (view: TestPanel, label: string) => view.valueOf({ label: label.startsWith("erp-") ? label : `erp-gg ${label}` });
+  const field = (label: string) => ({ label: label.startsWith("erp-") ? label : `erp-gg ${label}` });
 
   test("실행·인스턴스·설정 탭이 있고 처음에는 실행 탭이며, 마지막으로 본 탭을 기억한다", async () => {
     const { view: first } = await show(scenarios.running);
@@ -1073,12 +1144,13 @@ describe("탭 3개와 설정 탭 편집", () => {
     await view.select({ type: "Tabs" }, "settings");
     assert.equal(view.find({ type: "Card" }), null);
     assert.equal(view.find({ type: "List" }), null);
-    assert.ok(view.find({ type: "KeyValue", label: "실행 환경 점검" }));
+    await expand(view);
+    assert.ok(view.find({ type: "KeyValue", label: "erp-gg 실행 환경 점검" }));
     assert.deepEqual(
       view.findAll({ type: "Input" }).map(({ label }) => label),
-      ["Tomcat 7 홈", "JDK 8 홈", "JDK 17 홈 (Gradle)", "WebSquare 홈", "HYPERTEXERP 비밀번호"],
+      ["erp-gg Tomcat 7 홈", "erp-gg JDK 8 홈", "erp-gg JDK 17 홈 (Gradle)", "erp-gg WebSquare 홈", "erp-gg HYPERTEXERP 비밀번호"],
     );
-    assert.deepEqual(view.findAll({ type: "Textarea" }).map(({ label }) => label), ["개발 DB 허용 목록", "운영 DB 접속 (조회 확인용)"]);
+    assert.deepEqual(view.findAll({ type: "Textarea" }).map(({ label }) => label), ["erp-gg 개발 DB 허용 목록", "erp-gg 운영 DB 접속"]);
     assertClean(view);
   });
 
@@ -1086,19 +1158,21 @@ describe("탭 3개와 설정 탭 편집", () => {
     const { view } = await openSettings(withProd());
     assert.equal(valueOfLabel(view, "Tomcat 7 홈"), "C:\\fake\\tomcat");
     assert.equal(valueOfLabel(view, "JDK 8 홈"), "");
-    assert.equal(valueOfLabel(view, "개발 DB 허용 목록"), SETTINGS.devDatabases);
-    assert.equal(valueOfLabel(view, "운영 DB 접속 (조회 확인용)"), STRIPPED);
+    assert.equal(valueOfLabel(view, "개발 DB 허용 목록"), SETTINGS["erp-gg.devDatabases"]);
+    assert.equal(valueOfLabel(view, "운영 DB 접속"), STRIPPED);
     assert.equal(JSON.stringify(view.tree()).includes("fake-legacy-pass"), false);
-    assert.match(String(view.find({ type: "Input", label: "JDK 8 홈" })?.props.placeholder), /비우면 자동 탐지/);
+    assert.match(String(view.find({ type: "Field", label: "JDK 8 홈" })?.props.description), /비우면 자동 탐지/);
+    assert.ok(view.find({ type: "Text", text: "erp-gg 고친 칸 없음" }));
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, true, "바꾼 것이 없으면 저장할 수 없다");
     assertClean(view);
   });
 
   test("저장은 1단계 뒤 이 패널에 온 토큰으로 값과 비밀번호 변경을 보내고, 성공하면 알린다", async () => {
     const { view, host } = await openSettings(withProd());
-    await view.type({ label: "Tomcat 7 홈" }, "C:\\fake\\tomcat7", { replace: true });
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-new-pass");
+    await view.type(field("Tomcat 7 홈"), "C:\\fake\\tomcat7", { replace: true });
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-new-pass");
     assert.equal(view.find({ type: "Badge", text: "바꿀 예정" })?.props.tone, "accent");
+    assert.ok(view.find({ type: "Text", text: "erp-gg 고친 칸 2개" }), "저장 근처에 고친 칸 수를 보인다");
     await view.press({ role: "button", text: "저장" });
     assert.equal(requestsOf(host, "runner.armSettings").length, 1);
     assert.deepEqual(requestsOf(host, "runner.saveSettings"), [], "토큰이 오기 전에는 저장하지 않는다");
@@ -1108,13 +1182,14 @@ describe("탭 3개와 설정 탭 편집", () => {
     assert.deepEqual(requestsOf(host, "runner.saveSettings"), [
       {
         token: "save-token",
+        project: "erp-gg",
         changes: { tomcatHome: "C:\\fake\\tomcat7" },
         base: { tomcatHome: "C:\\fake\\tomcat" },
         passwords: { HYPERTEXERP: "fake-new-pass" },
         prodView: STRIPPED,
       },
     ]);
-    assert.ok(view.find({ type: "Callout", text: /저장했습니다/ }));
+    assert.ok(view.find({ type: "Callout", text: /erp-gg 설정을 저장했습니다/ }));
     assert.equal(valueOfLabel(view, "HYPERTEXERP 비밀번호"), "", "저장한 비밀번호는 칸에 남기지 않는다");
     assertClean(view);
   });
@@ -1130,16 +1205,16 @@ describe("탭 3개와 설정 탭 편집", () => {
       },
     };
     const { view, host } = await openSettings(withProd(), { ...SAVE_REQUESTS, "runner.saveSettings": refused });
-    await view.type({ label: "Tomcat 7 홈" }, "tomcat", { replace: true });
-    await view.type({ label: "개발 DB 허용 목록" }, "\nbroken");
+    await view.type(field("Tomcat 7 홈"), "tomcat", { replace: true });
+    await view.type(field("개발 DB 허용 목록"), "\nbroken");
     await view.press({ role: "button", text: "저장" });
     await announceSave(view, host);
     assert.ok(view.find({ type: "Callout", label: "저장하지 못했습니다", text: /아무것도 저장하지 않았습니다/ }));
-    assert.ok(view.find({ type: "Text", text: /2번째 줄의 형식이 이름=host:port:SID이 아닙니다/ }));
-    assert.ok(view.find({ type: "Text", text: /Tomcat 7 홈: 절대 경로가 필요합니다/ }));
-    assert.equal(view.find({ type: "Input", label: "Tomcat 7 홈" })?.props.invalid, true);
-    assert.equal(view.find({ type: "Textarea", label: "개발 DB 허용 목록" })?.props.invalid, true);
-    assert.equal(view.find({ type: "Textarea", label: "운영 DB 접속 (조회 확인용)" })?.props.invalid, false);
+    assert.match(String(view.find({ type: "Field", label: "개발 DB 허용 목록" })?.props.error), /2번째 줄의 형식이 이름=host:port:SID이 아닙니다/, "틀린 칸 바로 아래에 줄 번호를 보인다");
+    assert.match(String(view.find({ type: "Field", label: "Tomcat 7 홈" })?.props.error), /Tomcat 7 홈: 절대 경로가 필요합니다/);
+    assert.equal(view.find({ type: "Input", ...field("Tomcat 7 홈") })?.props.invalid, true);
+    assert.equal(view.find({ type: "Textarea", ...field("개발 DB 허용 목록") })?.props.invalid, true);
+    assert.equal(view.find({ type: "Textarea", ...field("운영 DB 접속") })?.props.invalid, false);
     assert.equal(valueOfLabel(view, "Tomcat 7 홈"), "tomcat");
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, false, "고쳐서 다시 저장할 수 있다");
   });
@@ -1147,7 +1222,7 @@ describe("탭 3개와 설정 탭 편집", () => {
   test("저장된 비밀번호는 다시 보이지 않고 저장 여부만 보이며, 지우기를 보낸다", async () => {
     const { view, host } = await openSettings(withProd());
     assert.equal(view.find({ type: "Badge", text: "저장됨" })?.props.tone, "success");
-    const input = view.find({ type: "Input", label: "HYPERTEXERP 비밀번호" });
+    const input = view.find({ type: "Input", ...field("HYPERTEXERP 비밀번호") });
     assert.deepEqual([input?.props.type, view.valueOf(input!)], ["password", ""]);
     await view.press({ role: "button", text: "지우기" });
     assert.ok(view.find({ type: "Badge", text: "지울 예정" }));
@@ -1157,11 +1232,13 @@ describe("탭 3개와 설정 탭 편집", () => {
   });
 
   test("비밀번호가 없으면 없음으로 보이고, 운영 줄을 더하면 그 이름의 비밀번호 칸이 생긴다", async () => {
-    const { view } = await openSettings(withProd({ protection: "os-keyring", saved: [false], blocked: "비밀번호가 보관함에 없는 운영 접속이 1건 있어 운영 DB로 기동할 수 없습니다. 설정 탭에서 입력하세요." }));
+    const blocked = "erp-gg 운영 접속 1건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 erp-gg을(를) 고르고 입력하세요.";
+    const { view } = await openSettings(withProd({ protection: "os-keyring", saved: [false], blocked }));
+    assert.equal(view.find({ type: "Collapsible", label: "운영 DB 접속 (조회 확인용)" })?.props.open, true, "문제가 있는 구역은 펼친다");
     assert.equal(view.find({ type: "Badge", text: "없음" })?.props.tone, "warning");
-    assert.ok(view.find({ type: "Callout", label: "운영 DB로 기동할 수 없음", text: /보관함에 없는 운영 접속이 1건/ }));
-    await view.type({ label: "운영 DB 접속 (조회 확인용)" }, "\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u");
-    assert.ok(view.find({ type: "Input", label: "FACTORY 비밀번호" }));
+    assert.ok(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할 수 없습니다", text: /1건의 비밀번호가 보관함에 없어/ }));
+    await view.type(field("운영 DB 접속"), "\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u");
+    assert.ok(view.find({ type: "Input", ...field("FACTORY 비밀번호") }));
   });
 
   test("보관함을 쓸 수 없으면 설정 탭에 이유를 보이고 비밀번호 칸과 실행 탭의 운영 기동 버튼을 막는다", async () => {
@@ -1170,18 +1247,20 @@ describe("탭 3개와 설정 탭 편집", () => {
     const prodStart = view.find({ role: "button", text: "운영 DB로 기동" });
     assert.equal(prodStart?.disabled, true);
     assert.match(String(prodStart?.props.tooltip), /암호화 보관함\(OS 키링\)을 쓸 수 없어/);
-    assert.ok(view.find({ type: "Text", text: /운영 DB 기동을 막았습니다/ }));
+    const why = view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할 수 없습니다", text: /OS 키링/ });
+    assert.ok(why && why.path < prodStart!.path, "운영 기동을 막는 이유는 버튼 위에 보인다");
     assert.equal(view.find({ role: "button", text: "기동" })?.disabled, false, "개발 기동은 막지 않는다");
-    await view.select({ type: "Tabs" }, "settings");
-    assert.ok(view.find({ type: "Callout", label: "운영 DB로 기동할 수 없음", text: /OS 키링/ }));
-    assert.equal(view.find({ type: "Input", label: "HYPERTEXERP 비밀번호" })?.disabled, true);
+    await view.press({ role: "button", text: "erp-gg 설정 열기" });
+    assert.equal(view.valueOf({ type: "Tabs" }), "settings");
+    assert.ok(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할 수 없습니다", text: /OS 키링/ }));
+    assert.equal(view.find({ type: "Input", ...field("HYPERTEXERP 비밀번호") })?.disabled, true);
     assertClean(view);
   });
 
   test("되돌리기는 고치던 값과 비밀번호 변경을 지금 설정 값으로 되돌린다", async () => {
     const { view, host } = await openSettings(withProd());
-    await view.type({ label: "JDK 8 홈" }, "C:\\fake\\jdk8");
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-x");
+    await view.type(field("JDK 8 홈"), "C:\\fake\\jdk8");
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-x");
     await view.press({ role: "button", text: "되돌리기" });
     assert.equal(valueOfLabel(view, "JDK 8 홈"), "");
     assert.equal(valueOfLabel(view, "HYPERTEXERP 비밀번호"), "");
@@ -1192,16 +1271,16 @@ describe("탭 3개와 설정 탭 편집", () => {
   test("worker가 저장 1단계를 거절하면 이유를 보이고 다시 누를 수 있다", async () => {
     const refused = { ok: false, code: "INVALID_INPUT", message: "요청 형식이 올바르지 않습니다." };
     const { view } = await openSettings(withProd(), { ...SAVE_REQUESTS, "runner.armSettings": refused });
-    await view.type({ label: "JDK 8 홈" }, "C:\\fake\\jdk8");
+    await view.type(field("JDK 8 홈"), "C:\\fake\\jdk8");
     await view.press({ role: "button", text: "저장" });
     assert.ok(view.find({ type: "Callout", label: "저장하지 못했습니다", text: /요청 형식/ }));
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, false);
   });
   test("고치는 동안 다른 화면에서 바뀐 칸은 새 값을 따르고, 저장에는 고친 칸만 보낸다", async () => {
     const { view, host } = await openSettings(withProd());
-    await view.type({ label: "Tomcat 7 홈" }, "C:\\fake\\tomcat7", { replace: true });
+    await view.type(field("Tomcat 7 홈"), "C:\\fake\\tomcat7", { replace: true });
     // Orca 설정 화면에서 다른 칸을 바꾼 것과 같다.
-    await settings.set("jdk8Home", "C:\\fake\\jdk8-other");
+    await settings.set("erp-gg.jdk8Home", "C:\\fake\\jdk8-other");
     await view.settled();
     assert.equal(valueOfLabel(view, "JDK 8 홈"), "C:\\fake\\jdk8-other", "고치지 않은 칸은 새 값을 따른다");
     assert.equal(valueOfLabel(view, "Tomcat 7 홈"), "C:\\fake\\tomcat7", "고치는 칸은 입력을 그대로 둔다");
@@ -1213,24 +1292,24 @@ describe("탭 3개와 설정 탭 편집", () => {
 
   test("저장하는 동안에는 비밀번호 칸과 지우기도 잠근다", async () => {
     const { view } = await openSettings(withProd());
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-new");
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-new");
     await view.press({ role: "button", text: "저장" });
-    assert.equal(view.find({ type: "Input", label: "HYPERTEXERP 비밀번호" })?.disabled, true);
+    assert.equal(view.find({ type: "Input", ...field("HYPERTEXERP 비밀번호") })?.disabled, true);
     assert.equal(view.find({ role: "button", text: "저장하는 중" })?.disabled, true);
   });
 
   test("운영 접속이 아직 없어도 보관함을 쓸 수 없으면 그 이유를 보인다", async () => {
-    const empty = snapshot({ active: erp(null), prodSecrets: { protection: "unavailable", saved: [], blocked: null } });
-    const { view } = await show(empty, SAVE_REQUESTS, { tab: "settings", settings: { ...SETTINGS, prodDatabases: "" } });
+    const empty = snapshot({ active: erp(null), prodSecrets: prodSecretsOf({ "erp-gg": { protection: "unavailable", saved: [], blocked: null } }) });
+    const { view } = await openSettings(empty, SAVE_REQUESTS, { ...SETTINGS, "erp-gg.prodDatabases": "" });
     assert.ok(view.find({ type: "Callout", label: "암호화 보관함을 쓸 수 없음", text: /OS 키링/ }));
-    await view.type({ label: "운영 DB 접속 (조회 확인용)" }, STRIPPED);
-    assert.equal(view.find({ type: "Input", label: "HYPERTEXERP 비밀번호" })?.disabled, true);
+    await view.type(field("운영 DB 접속"), STRIPPED);
+    assert.equal(view.find({ type: "Input", ...field("HYPERTEXERP 비밀번호") })?.disabled, true);
   });
   test("고친 칸을 시작 값으로 되돌리면 다시 다른 화면의 새 값을 따른다", async () => {
     const { view } = await openSettings(withProd());
-    await view.type({ label: "Tomcat 7 홈" }, "C:\\fake\\edit", { replace: true });
-    await view.type({ label: "Tomcat 7 홈" }, "C:\\fake\\tomcat", { replace: true });
-    await settings.set("tomcatHome", "C:\\fake\\external");
+    await view.type(field("Tomcat 7 홈"), "C:\\fake\\edit", { replace: true });
+    await view.type(field("Tomcat 7 홈"), "C:\\fake\\tomcat", { replace: true });
+    await settings.set("erp-gg.tomcatHome", "C:\\fake\\external");
     await view.settled();
     assert.equal(valueOfLabel(view, "Tomcat 7 홈"), "C:\\fake\\external");
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, true);
@@ -1238,25 +1317,22 @@ describe("탭 3개와 설정 탭 편집", () => {
 
   test("호스트·포트에 오타가 있는 예전 줄 주석의 비밀번호도 편집 칸에 싣지 않는다", async () => {
     const typo = "# HYPERTEXERP=prod db.fake.example:15x21:PROD1|fake-u";
-    const { view } = await show(withProd(), SAVE_REQUESTS, {
-      tab: "settings",
-      settings: { ...SETTINGS, prodDatabases: `${typo}|fake-typo-pass\n# 설명 | 메모\n${STRIPPED}` },
-    });
-    assert.equal(valueOfLabel(view, "운영 DB 접속 (조회 확인용)"), `${typo}\n# 설명 | 메모\n${STRIPPED}`);
+    const { view } = await openSettings(withProd(), SAVE_REQUESTS, { ...SETTINGS, "erp-gg.prodDatabases": `${typo}|fake-typo-pass\n# 설명 | 메모\n${STRIPPED}` });
+    assert.equal(valueOfLabel(view, "운영 DB 접속"), `${typo}\n# 설명 | 메모\n${STRIPPED}`);
     assertClean(view);
   });
 
   test("비밀번호를 입력하는 동안 다른 화면에서 그 이름의 접속이 바뀌면 입력을 버리고 다시 입력하라고 알린다", async () => {
     const { view, host } = await openSettings(withProd());
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-pass-for-a");
-    await settings.set("prodDatabases", "HYPERTEXERP=prod-db-b.fake.example:1521:PROD1|fake-u");
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-pass-for-a");
+    await settings.set("erp-gg.prodDatabases", "HYPERTEXERP=prod-db-b.fake.example:1521:PROD1|fake-u");
     await view.settled();
     assert.equal(valueOfLabel(view, "HYPERTEXERP 비밀번호"), "");
-    assert.ok(view.find({ type: "Text", text: /HYPERTEXERP의 운영 접속이 바뀌거나 목록에서 빠져 입력한 비밀번호를 지웠습니다/ }));
+    assert.ok(shows(view, /erp-gg의 HYPERTEXERP 운영 접속이 바뀌거나 목록에서 빠져 입력한 비밀번호를 지웠습니다/));
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, true, "보낼 변경이 남지 않는다");
 
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-pass-for-b");
-    await settings.set("tomcatHome", "C:\\fake\\other");
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-pass-for-b");
+    await settings.set("erp-gg.tomcatHome", "C:\\fake\\other");
     await view.settled();
     assert.equal(valueOfLabel(view, "HYPERTEXERP 비밀번호"), "fake-pass-for-b", "접속이 그대로면 입력을 둔다");
     await view.press({ role: "button", text: "저장" });
@@ -1267,30 +1343,136 @@ describe("탭 3개와 설정 탭 편집", () => {
 
   test("비밀번호를 입력하는 동안 다른 화면에서 운영 접속을 모두 지워도 입력을 버린 이유를 보인다", async () => {
     const { view } = await openSettings(withProd());
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-input");
-    await settings.set("prodDatabases", "");
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-input");
+    await settings.set("erp-gg.prodDatabases", "");
     await view.settled();
-    assert.equal(view.find({ type: "Input", label: "HYPERTEXERP 비밀번호" }), null);
+    assert.equal(view.find({ type: "Input", ...field("HYPERTEXERP 비밀번호") }), null);
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, true);
-    assert.ok(view.find({ type: "Text", text: /HYPERTEXERP의 운영 접속이 바뀌거나 목록에서 빠져/ }));
+    assert.ok(view.find({ type: "Text", text: /erp-gg의 HYPERTEXERP 운영 접속이 바뀌거나 목록에서 빠져/ }));
   });
 
   test("지우기를 눌러 둔 이름은 대소문자·선행 0만 다른 같은 접속이면 그대로 두고, 다른 접속으로 바뀌면 취소한다", async () => {
     const { view } = await openSettings(withProd());
     await view.press({ role: "button", text: "지우기" });
-    await settings.set("prodDatabases", "HYPERTEXERP=PROD-DB.FAKE.EXAMPLE:01521:prod1|fake-u");
+    await settings.set("erp-gg.prodDatabases", "HYPERTEXERP=PROD-DB.FAKE.EXAMPLE:01521:prod1|fake-u");
     await view.settled();
     assert.ok(view.find({ type: "Badge", text: "지울 예정" }));
-    await settings.set("prodDatabases", "HYPERTEXERP=prod-b.fake.example:1521:PROD1|fake-u");
+    await settings.set("erp-gg.prodDatabases", "HYPERTEXERP=prod-b.fake.example:1521:PROD1|fake-u");
     await view.settled();
     assert.equal(view.find({ type: "Badge", text: "지울 예정" }), null);
   });
 
   test("직접 고친 접속은 화면에 보이므로 비밀번호 입력을 그대로 둔다", async () => {
     const { view } = await openSettings(withProd());
-    await view.type({ label: "HYPERTEXERP 비밀번호" }, "fake-pass");
-    await view.type({ label: "운영 DB 접속 (조회 확인용)" }, "HYPERTEXERP=prod-db-c.fake.example:1521:PROD1|fake-u", { replace: true });
+    await view.type(field("HYPERTEXERP 비밀번호"), "fake-pass");
+    await view.type(field("운영 DB 접속"), "HYPERTEXERP=prod-db-c.fake.example:1521:PROD1|fake-u", { replace: true });
     assert.equal(valueOfLabel(view, "HYPERTEXERP 비밀번호"), "fake-pass");
+  });
+});
+
+describe("여러 프로젝트", () => {
+  const SETTINGS = {
+    "erp-gg.devDatabases": "dev=dev-db.fake.example:1521:dev",
+    "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u",
+    "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
+  };
+  const SAVE_REQUESTS = { "runner.armSettings": { ok: true, expiresInSeconds: 60 }, "runner.saveSettings": { ok: true } };
+
+  test("선택기는 프로젝트 머리 아래 작업트리를 두고, 아직 지원하지 않는 erp-dcode는 고를 수 없게 보이며 이유를 적는다", async () => {
+    const { view } = await show(multiProject());
+    const select = view.find({ type: "Select", label: "로컬 ERP 작업트리" })!;
+    assert.deepEqual(select.props.options, [
+      { value: "project:erp-gg", label: "erp-gg", disabled: true },
+      { value: "key-erp-gg", label: "\u3000erp-gg · feat/fake [실행 중 :18080]" },
+      { value: "project:erp-ggfac", label: "erp-ggfac", disabled: true },
+      { value: "key-erp-ggfac", label: "\u3000fix-sys0117-save · fix/sys0117-save" },
+      { value: "project:erp-dcode", label: "erp-dcode (아직 지원하지 않음)", disabled: true },
+      { value: "later:erp-dcode:0", label: "\u3000erp-dcode · main", disabled: true },
+    ]);
+    assert.ok(view.find({ type: "Text", text: /erp-dcode 작업트리 1개는 아직 지원하지 않아 고를 수 없습니다/ }));
+    assert.equal(only(view.findAll({ type: "Card" })).props.description, "erp-ggfac · fix/sys0117-save", "카드 설명에 프로젝트 이름을 둔다");
+    const refresh = view.find({ role: "button", label: "새로고침" })!;
+    const row = refresh.path.slice(0, refresh.path.lastIndexOf("/"));
+    assert.ok(select.path.startsWith(`${row}/`), "선택기와 새로고침은 한 줄에 있다");
+    assertClean(view);
+  });
+
+  test("운영 기동 안내·요약은 고른 작업트리의 프로젝트 것만 쓴다", async () => {
+    const { view } = await show(multiProject());
+    assert.ok(view.find({ type: "Callout", label: "erp-ggfac 운영 DB로 기동할 수 없습니다" }));
+    assert.equal(view.find({ type: "Callout", label: "erp-gg 운영 DB로 기동할 수 없습니다" }), null);
+    assert.equal(view.find({ role: "button", text: "운영 DB로 기동" })?.disabled, true);
+    assert.ok(view.find({ type: "Text", text: "erp-ggfac 운영 접속 1/2" }));
+    await view.press({ role: "button", text: "erp-ggfac 설정 열기" });
+    assert.equal(view.valueOf({ type: "Select", label: "프로젝트" }), "erp-ggfac");
+  });
+
+  test("오류 안내는 버튼 위에 무엇·어디·어떻게와 오류 코드를 보이고, 기동을 막지 않는 DB 경고와 기록 전 실패 안내도 함께 둔다", async () => {
+    const { view } = await show(scenarios["error-guide"]);
+    const paths = only(view.findAll({ type: "Callout", label: "실행 경로를 정하지 못했습니다" }));
+    assert.match(paths.text, /\[erp-ggfac\] WebSquare 홈 경로를 정하지 못해/);
+    assert.match(paths.text, /오류 코드 CONFIG_MISSING/);
+    assert.ok(view.find({ role: "button", text: "erp-ggfac 설정 열기" }));
+    assert.match(view.find({ type: "Callout", label: "DB 설정 경고" })?.text ?? "", /보조 JNDI CONTROL의 Resource가 작업트리 context.xml에 없습니다/);
+    const failed = view.find({ type: "Callout", text: /기록 전에 멈춤/ })!;
+    assert.equal(failed.props.tone, "danger");
+    assert.equal(shows(view, /orca-tomcat-runner doctor/), false, "터미널 명령을 요구하지 않는다");
+    assert.ok(failed.path < view.find({ role: "button", text: "기동" })!.path, "결과 안내도 버튼보다 위에 있다");
+    assertClean(view);
+  });
+
+  test("설정 탭은 고른 작업트리의 프로젝트로 열리고, 프로젝트를 바꾸면 그 프로젝트의 칸과 비밀번호를 고치며 저장은 그 프로젝트 몫만 보낸다", async () => {
+    const { view, host } = await show(multiProject(), SAVE_REQUESTS, { tab: "settings", settings: SETTINGS });
+    const picker = view.find({ type: "Select", label: "프로젝트" })!;
+    assert.equal(view.valueOf(picker), "erp-ggfac");
+    assert.deepEqual(
+      (picker.props.options as { value: string; label: string }[]).map(({ label }) => label),
+      ["erp-gg · 문제 없음", "erp-ggfac · 개발 DB 없음 · 운영 1/2"],
+      "프로젝트마다 상태 요약을 붙인다",
+    );
+    await expand(view);
+    assert.equal(view.valueOf({ label: "erp-ggfac 개발 DB 허용 목록" }), "");
+    assert.ok(view.find({ type: "Input", label: "erp-ggfac CONTROL 비밀번호" }));
+    await view.type({ label: "erp-ggfac 개발 DB 허용 목록" }, "fac=dev-db.fake.example:1521:dev");
+    await view.type({ label: "erp-ggfac CONTROL 비밀번호" }, "fake-fac-pass");
+    assert.ok(view.find({ type: "Text", text: "erp-ggfac 고친 칸 2개" }));
+    await view.select({ type: "Select", label: "프로젝트" }, "erp-gg");
+    await expand(view);
+    assert.ok(view.find({ type: "Text", text: "erp-gg 고친 칸 없음" }), "다른 프로젝트의 고친 값은 이 프로젝트 저장에 섞이지 않는다");
+    assert.equal(view.find({ type: "Input", label: "erp-gg CONTROL 비밀번호" }), null);
+    await view.select({ type: "Select", label: "프로젝트" }, "erp-ggfac");
+    await expand(view);
+    assert.equal(view.valueOf({ label: "erp-ggfac CONTROL 비밀번호" }), "fake-fac-pass", "프로젝트를 오가도 고친 값은 남는다");
+    await view.press({ role: "button", text: "저장" });
+    const { requestId } = requestsOf(host, "runner.armSettings").at(-1) as { requestId: string };
+    await view.post("runner.settingsArmed", { requestId, token: "t" });
+    assert.deepEqual(requestsOf(host, "runner.saveSettings"), [
+      {
+        token: "t",
+        project: "erp-ggfac",
+        changes: { devDatabases: "fac=dev-db.fake.example:1521:dev" },
+        base: { devDatabases: "" },
+        passwords: { CONTROL: "fake-fac-pass" },
+        prodView: SETTINGS["erp-ggfac.prodDatabases"],
+      },
+    ]);
+    assert.ok(view.find({ type: "Callout", text: /erp-ggfac 설정을 저장했습니다/ }));
+    assertClean(view);
+  });
+
+  test("예전 설정을 erp-gg로 옮기지 못했거나 충돌하면 설정 탭에 이유와 할 일을 보인다", async () => {
+    const { view } = await show(scenarios["legacy-conflict"], {}, { tab: "settings", settings: SETTINGS });
+    const notice = view.find({ type: "Callout", label: "예전 설정을 erp-gg로 옮기는 중 문제가 있습니다" });
+    assert.match(notice?.text ?? "", /예전 칸\(운영 DB 접속\)과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다/);
+    assert.match(notice?.text ?? "", /'\(예전 값\)' 칸을 비우세요/);
+  });
+
+  test("erp-ggfac 작업트리의 인스턴스 카드도 같은 명령을 쓴다", async () => {
+    const own = ggfacInstance();
+    const { view, host } = await show(snapshot({ active: ggfac(own), instances: [own] }));
+    assert.equal(only(view.findAll({ type: "Card" })).props.description, "erp-ggfac · fix/sys0117-save");
+    await view.press({ text: "재시작" });
+    assert.deepEqual(requestsOf(host, "runner.restart"), [{ workspaceKey: "key-erp-ggfac", instanceId: own.id, instanceUuid: own.instanceUuid }]);
   });
 });
 
@@ -1311,11 +1493,11 @@ describe("명령 결과 안내 닫기", () => {
     assert.equal(view.find({ type: "Callout", label: "요청을 처리하지 못했습니다" }), null);
   });
 
-  test("고른 작업트리의 결과 안내도 인스턴스 탭에서 보인다", async () => {
+  test("실행 탭에서 누른 명령의 결과는 카드에만 보이고 인스턴스 탭에 되풀이하지 않는다", async () => {
     const { view } = await show(snapshot({ active: erp(stoppedInstance()), notices: [FAILED] }));
-    await view.select({ type: "Tabs" }, "instances");
     assert.ok(view.find({ type: "Callout", text: /끝나지 않았습니다/ }));
-    assert.ok(view.find({ label: "안내 닫기" }));
+    await view.select({ type: "Tabs" }, "instances");
+    assert.equal(view.find({ type: "Callout", text: /끝나지 않았습니다/ }), null);
   });
 
   test("닫기(×)를 누르면 그 안내를 worker에 지우라고 하고 답한 상태를 그린다", async () => {

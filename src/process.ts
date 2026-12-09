@@ -4,7 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV } from "../plugin/src/contract.ts";
+import { DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV, type ErpType } from "../plugin/src/contract.ts";
 import { errorMessage, OtrError } from "./errors.ts";
 import { isProcessAlive, type InstancePaths } from "./state.ts";
 
@@ -35,14 +35,24 @@ export function cleanEnv(javaHome: string, source: NodeJS.ProcessEnv = process.e
   return { ...Object.fromEntries(kept), JAVA_HOME: javaHome };
 }
 
+/**
+ * 프로젝트마다 IntelliJ 실행 설정(.run/WEB.run.xml)과 같은 시스템 속성. erp-gg와 erp-ggfac은 S-Framework 3.1.0
+ * (FrameworkListener, logback-${sfw.profile})으로 같은 구조다.
+ */
+export const PROJECT_JVM_PROPERTIES: Readonly<Record<ErpType, readonly string[]>> = {
+  "erp-gg": ["-Dsfw.profile=local", "-Dgg.role=web"],
+  "erp-ggfac": ["-Dsfw.profile=local", "-Dgg.role=web"],
+};
+
 export interface JvmOptions {
+  erpType: ErpType;
   tomcatHome: string;
   paths: InstancePaths;
   instanceUuid: string;
   jdwpPort: number | null;
 }
 
-export function jvmArguments({ tomcatHome, paths, instanceUuid, jdwpPort }: JvmOptions): string[] {
+export function jvmArguments({ erpType, tomcatHome, paths, instanceUuid, jdwpPort }: JvmOptions): string[] {
   const bin = path.join(tomcatHome, "bin");
   return [
     "-Xms256m",
@@ -55,8 +65,7 @@ export function jvmArguments({ tomcatHome, paths, instanceUuid, jdwpPort }: JvmO
     `-Djava.io.tmpdir=${path.join(paths.dir, "temp")}`,
     `-Djava.util.logging.config.file=${path.join(paths.conf, "logging.properties")}`,
     "-Djava.util.logging.manager=org.apache.juli.ClassLoaderLogManager",
-    "-Dsfw.profile=local",
-    "-Dgg.role=web",
+    ...PROJECT_JVM_PROPERTIES[erpType],
     `-Dotr.instance=${instanceUuid}`,
     // JDK 8은 주소 없이 포트만 주면 모든 인터페이스에 연다.
     ...(jdwpPort === null

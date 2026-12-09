@@ -76,6 +76,18 @@ test("운영 값이 없는 Resource가 남으면 MIXED_DB_BLOCKED, 이름이 맞
   );
 });
 
+test("운영 기동에서 빠진 Resource 이름을 오류에 싣되, 운영 값과 겹치는 이름은 숨긴다", () => {
+  let caught: unknown;
+  assert.throws(() => prodContextXml(context(resource("HYPERTEXERP"), resource("FACTORY"), resource("fake-prod-user_DS")), prod), (error) => {
+    caught = error;
+    return error instanceof OtrError && error.code === "MIXED_DB_BLOCKED";
+  });
+  const error = caught as OtrError;
+  assert.deepEqual(error.details?.missing, [{ name: "FACTORY" }, { name: "***" }]);
+  assert.match(error.message, /\(FACTORY, \*\*\*\)/);
+  assert.equal(JSON.stringify(error.details).includes("fake-prod-user"), false);
+});
+
 test("운영 항목은 JNDI이름=host:port:SID|계정|비밀번호이고, 틀린 줄은 줄 번호만 알린다", () => {
   const [entry] = parseProdLines(`# 주석\nHYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-user|a|b|c`, "운영");
   assert.deepEqual([entry?.name, entry?.username, entry?.password], ["HYPERTEXERP", "fake-user", "a|b|c"]);
@@ -140,17 +152,17 @@ test("플러그인은 링크된 OTR_HOME이나 링크된 지문 파일 자리에
     fs.mkdirSync(outside);
     const linkedHome = path.join(root, "linked-home");
     fs.symlinkSync(outside, linkedHome, "junction");
-    assert.throws(() => writeProdFingerprints(linkedHome, `HYPERTEXERP=${PROD_HOST}:1521:PROD1|u|p`));
+    assert.throws(() => writeProdFingerprints(linkedHome, [`HYPERTEXERP=${PROD_HOST}:1521:PROD1|u|p`]));
     assert.deepEqual(fs.readdirSync(outside), [], "링크 대상 폴더에는 아무것도 쓰지 않는다");
 
     const home = path.join(root, "home");
     fs.mkdirSync(home);
     fs.symlinkSync(outside, path.join(home, "prod-fingerprints.json"), "junction");
-    assert.throws(() => writeProdFingerprints(home, ""));
+    assert.throws(() => writeProdFingerprints(home, [""]));
     assert.deepEqual(fs.readdirSync(outside), []);
 
     const plain = path.join(root, "plain");
-    writeProdFingerprints(plain, `HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-u|fake-p`);
+    writeProdFingerprints(plain, [`HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-u|fake-p`]);
     const written = fs.readFileSync(path.join(plain, "prod-fingerprints.json"), "utf8");
     assert.deepEqual(JSON.parse(written).prodFingerprints, [databaseFingerprint({ host: PROD_HOST, port: 1521, sid: "PROD1" })]);
     assert.equal(written.includes(PROD_HOST) || written.includes("fake-p"), false);
@@ -162,7 +174,7 @@ test("플러그인은 링크된 OTR_HOME이나 링크된 지문 파일 자리에
 test("지문 게시에 실패하면 그 자리에 invalid를 덮어써 CLI가 이전 지문을 믿지 않게 한다", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "otr-unpublished-"));
   try {
-    writeProdFingerprints(root, `HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-u|fake-p`);
+    writeProdFingerprints(root, [`HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-u|fake-p`]);
     const pending = path.join(root, "prod-fingerprints.pending");
     assert.equal(fs.existsSync(pending), false, "갱신을 마치면 갱신 중 표시를 지운다");
     // 다른 프로그램이 지문 파일을 열어 두어 바꿔치기가 실패한 경우: 지문 자리에 폴더를 두어 rename을 실패시킨다.
@@ -170,7 +182,7 @@ test("지문 게시에 실패하면 그 자리에 invalid를 덮어써 CLI가 �
     try {
       fs.mkdirSync(path.join(blocked, "prod-fingerprints.json"));
       fs.writeFileSync(path.join(blocked, "prod-fingerprints.json", "keep"), "");
-      assert.throws(() => writeProdFingerprints(blocked, `HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-u|fake-p`));
+      assert.throws(() => writeProdFingerprints(blocked, [`HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-u|fake-p`]));
       assert.equal(fs.existsSync(path.join(blocked, "prod-fingerprints.pending")), true, "바꾸지 못하면 갱신 중 표시가 남는다");
     } finally {
       fs.rmSync(blocked, { recursive: true, force: true });

@@ -3,13 +3,12 @@ import { win32 } from "node:path";
 import type { HostResult } from "orca/host";
 import type { OrcaWorkerApi } from "orca/worker";
 import { clampPath, clampText, MAX_DISPLAY_PATH_BYTES, MAX_LABEL_BYTES } from "./budget.ts";
-import type { ErpType } from "./contract.ts";
+import { isErpType, KNOWN_ERP_TYPES, type ErpType, type KnownErpType } from "./contract.ts";
 import type { ActiveWorkspace } from "./protocol.ts";
 import { workspaceKeyOf } from "./workspace-key.ts";
 
 type Row = HostResult<"workspace.list">["workspaces"][number];
 
-const SUPPORTED: ErpType = "erp-gg";
 const REQUIRED_FILES = ["src/main/webapp/WEB-INF/web.xml", "gradle/wrapper/gradle-wrapper.jar"];
 export const NO_WORKSPACE: ActiveWorkspace = {
   kind: "none",
@@ -35,13 +34,15 @@ function isLocal({ hostId, kind, path }: Row): boolean {
   return localHost && /^[A-Za-z]:[\\/]/.test(path);
 }
 
-function isSupportedErp(workspacePath: string): boolean {
+/** CLI(src/detector.ts)와 같은 규칙으로 알아본 ERP 프로젝트. 아니면 null이다. 지원 여부는 부르는 쪽이 isErpType으로 가린다. */
+function erpProjectOf(workspacePath: string): KnownErpType | null {
   try {
     const settings = fs.readFileSync(win32.join(workspacePath, "settings.gradle"), "utf8");
     const name = settings.match(/^\s*rootProject\.name\s*=\s*['"]([^'"]+)['"]/m)?.[1];
-    return name === SUPPORTED && REQUIRED_FILES.every((file) => fs.existsSync(win32.join(workspacePath, file)));
+    const known = (KNOWN_ERP_TYPES as readonly string[]).includes(name ?? "");
+    return known && REQUIRED_FILES.every((file) => fs.existsSync(win32.join(workspacePath, file))) ? (name as KnownErpType) : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -49,32 +50,39 @@ export async function readFocusedId(host: OrcaWorkerApi["host"]): Promise<string
   return (await host.call("workspace.readContext"))?.workspaceId ?? null;
 }
 
-/** 패널에서 고를 수 있는 이 컴퓨터의 erp-gg 작업트리. 경로는 worker 안에만 두고 선택기 옵션과 selected에는 싣지 않는다. */
-export type LocalErp = { workspaceKey: string; workspacePath: string; displayName: string; branch: string | null };
+/** 패널에서 고를 수 있는 이 컴퓨터의 ERP 작업트리. 경로는 worker 안에만 두고 선택기 옵션과 selected에는 싣지 않는다. */
+export type LocalErp = { workspaceKey: string; workspacePath: string; erpType: ErpType; displayName: string; branch: string | null };
+
+/** 알아보지만 아직 기동하지 않는 프로젝트의 작업트리. 선택기에 고를 수 없게만 보인다. */
+export type LaterErp = { project: Exclude<KnownErpType, ErpType>; displayName: string; branch: string | null };
 
 export type Located = {
   active: ActiveWorkspace;
   erps: LocalErp[];
+  later: LaterErp[];
   truncated: boolean;
   contextError: unknown;
   listError: unknown;
 };
 
-function localErps(rows: readonly Row[]): LocalErp[] {
+function localErps(rows: readonly Row[]): { erps: LocalErp[]; later: LaterErp[] } {
   const found = new Map<string, LocalErp>();
+  const later = new Map<string, LaterErp>();
   for (const row of rows) {
     if (!isLocal(row)) continue;
     const workspacePath = physicalPath(row.path);
     const workspaceKey = workspaceKeyOf(workspacePath);
-    if (found.has(workspaceKey) || !isSupportedErp(workspacePath)) continue;
-    found.set(workspaceKey, {
-      workspaceKey,
-      workspacePath,
+    if (found.has(workspaceKey) || later.has(workspaceKey)) continue;
+    const project = erpProjectOf(workspacePath);
+    if (project === null) continue;
+    const labels = {
       displayName: clampText(row.name, MAX_LABEL_BYTES),
       branch: row.branch === null ? null : clampText(row.branch, MAX_LABEL_BYTES) || null,
-    });
+    };
+    if (isErpType(project)) found.set(workspaceKey, { workspaceKey, workspacePath, erpType: project, ...labels });
+    else later.set(workspaceKey, { project, ...labels });
   }
-  return [...found.values()];
+  return { erps: [...found.values()], later: [...later.values()] };
 }
 
 export async function locateWorkspaces(
@@ -92,9 +100,9 @@ export async function locateWorkspaces(
   try {
     const { workspaces, truncated } = await host.call("workspace.list");
     const active = contextError === null ? activeOf(context, workspaces, truncated) : NO_WORKSPACE;
-    return { active, erps: localErps(workspaces), truncated, contextError, listError: null };
+    return { active, ...localErps(workspaces), truncated, contextError, listError: null };
   } catch (listError) {
-    return { active: NO_WORKSPACE, erps: [], truncated: false, contextError, listError };
+    return { active: NO_WORKSPACE, erps: [], later: [], truncated: false, contextError, listError };
   }
 }
 
@@ -114,7 +122,7 @@ function activeOf(
     return { kind: "truncated", workspacePath: null, workspaceKey: null, ...labels, erpType: null, instance: null };
   }
   if (row === undefined || rows.length > 1) return NO_WORKSPACE;
-  const unsupported = (kind: "remote" | "non-erp"): ActiveWorkspace => ({
+  const unsupported = (kind: "remote" | "non-erp" | "later"): ActiveWorkspace => ({
     kind,
     workspacePath: clampPath(row.path, MAX_DISPLAY_PATH_BYTES),
     workspaceKey: null,
@@ -124,6 +132,8 @@ function activeOf(
   });
   if (!isLocal(row)) return unsupported("remote");
   const workspacePath = physicalPath(row.path);
-  if (!isSupportedErp(workspacePath)) return unsupported("non-erp");
-  return { kind: "erp", workspacePath, workspaceKey: workspaceKeyOf(workspacePath), ...labels, erpType: SUPPORTED, instance: null };
+  const project = erpProjectOf(workspacePath);
+  if (project === null) return unsupported("non-erp");
+  if (!isErpType(project)) return unsupported("later");
+  return { kind: "erp", workspacePath, workspaceKey: workspaceKeyOf(workspacePath), ...labels, erpType: project, instance: null };
 }

@@ -3,16 +3,28 @@ import path from "node:path";
 import { parseEnvelope, type RunnerClient, type RunnerExit } from "./adapter/runner-client.ts";
 import { clampComposed, clampList, MAX_FACT_BYTES } from "./budget.ts";
 import { isMaskedName, maskTarget } from "./output-mask.ts";
-import { ALLOWLIST_FILE, isDoctorEnvironment, type DbTarget, type ErrorCode } from "./contract.ts";
+import {
+  ALLOWLIST_FILE,
+  DB_SOURCES,
+  isDoctorEnvironment,
+  TOOL_KEYS,
+  type DbNotice,
+  type DbTarget,
+  type DoctorEnvironment,
+  type ErpType,
+  type ErrorCode,
+} from "./contract.ts";
 import { environmentView } from "./environment-view.ts";
 import type { Workspace } from "./monitor.ts";
-import { CLI_MISMATCH, type DbPreflight, type DbPreflightStatus, type EnvironmentView } from "./protocol.ts";
+import { LEGACY_PROJECT } from "./projects.ts";
+import { TOOL_LABELS } from "./settings-format.ts";
+import { CLI_MISMATCH, type DbPreflight, type DbPreflightStatus, type EnvironmentView, type PreflightFix } from "./protocol.ts";
 
 export interface DbPreviewInput {
   client: RunnerClient;
   otrRoot: string;
-  /** doctor 결과를 바꾸는 플러그인 설정. 바뀌면 이전 결과를 쓰지 않는다. */
-  settingsKey(): string;
+  /** 그 프로젝트의 doctor 결과를 바꾸는 플러그인 설정. 바뀌면 이전 결과를 쓰지 않는다. */
+  settingsKey(project: ErpType): string;
   preflightChanged(): void;
 }
 
@@ -30,43 +42,40 @@ const LABELS: Record<DbPreflightStatus, string> = {
   dev_ready: "DEV 준비됨",
   prod_blocked: "운영 DB 차단 예정",
   context_missing: "context.xml 없음",
-  config_issue: "DB 설정 확인 필요",
+  config_issue: "설정 확인 필요",
   cli_mismatch: "CLI 버전 확인 필요",
   unknown: "사전 진단 불가",
 };
 
-/** 배지에는 CLI가 보낸 오류 문구를 싣지 않는다. 다른 버전의 CLI가 호스트명이나 토큰을 문구에 남길 수 있다. */
-const FAILURES: Partial<Record<ErrorCode, [DbPreflightStatus, string]>> = {
-  PROD_DB_BLOCKED: ["prod_blocked", "DEV 허용 목록 밖의 DB 접속이 있어 기동하면 CLI가 막습니다."],
-  CONTEXT_XML_MISSING: ["context_missing", "src/main/webapp/META-INF/context.xml이 없습니다."],
-  CONFIG_MISSING: ["config_issue", `DEV DB 허용 목록(${ALLOWLIST_FILE})이 없습니다.`],
-  CONFIG_INVALID: ["config_issue", "config.json, 개발 DB 허용 목록, 운영 DB 접속의 값이 올바르지 않습니다."],
-  SFW_CONF_MISSING: ["config_issue", "WEB-INF/config/sfw_conf.xml이 없습니다."],
-  XML_REJECTED: ["config_issue", "DB 설정 XML을 안전하게 해석할 수 없습니다."],
-  URL_UNRECOGNIZED: ["config_issue", "대상을 판정할 수 없는 DB 접속 정의가 있습니다."],
-  DEFAULT_JNDI_MISSING: ["config_issue", "context.xml에 기본 JNDI Resource가 없습니다."],
-  INVALID_ARGUMENT: ["cli_mismatch", CLI_MISMATCH],
-};
-
-const LAUNCH_FAILURES: Record<string, string> = {
-  CLI_NOT_FOUND: "CLI(orca-tomcat-runner.mjs)를 찾지 못했습니다. 설정의 CLI 경로를 확인하세요.",
-  NODE_NOT_FOUND: "Node.js(node.exe)를 찾지 못했습니다. 설정의 Node.js 경로를 확인하세요.",
-  PROD_FINGERPRINTS_UNPUBLISHED: "운영 DB 지문 파일을 쓰지 못해 DB 점검을 하지 않았습니다. OTR_HOME 폴더 권한을 확인하세요.",
-};
+type Judged = { status: DbPreflightStatus; title: string; detail: string; fix: PreflightFix };
 
 /**
- * CLI의 db-guard가 만드는 요약 모양. 그 밖의 문자열은 가린 값인지 알 수 없어 싣지 않는다.
- * SID는 민감값을 담아 `***`로 가려져 올 수 있으므로 `*`도 받는다.
+ * CLI가 보낸 오류 문구는 싣지 않는다(다른 버전의 CLI가 호스트명이나 토큰을 문구에 남길 수 있다). 대신 오류 코드와
+ * 검증한 구조(가린 JNDI 이름, 파일 이름, 칸 이름, 줄 번호)로 무엇이·어디서 틀렸고 어떻게 고치는지를 만든다.
  */
 const SAFE_NAME = /^[A-Za-z][\w/-]{0,63}$/;
 const SAFE_TARGET = /^DEV \*\*\*:\d{1,5}\/[A-Za-z0-9_$#*]{1,64}$/;
+const SAFE_KEY = /^[A-Za-z][\w.[\]]{0,63}$/;
 const HEX_RUN = /[0-9a-f]{32,}/i;
 
-const CHECKING = preflight("checking", "");
+const CHECKING = preflight({ status: "checking", title: "", detail: "", fix: null }, null);
 
-function preflight(status: DbPreflightStatus, detail: string): DbPreflight {
-  // detail은 고정 문구나 가린 부품으로 조립한 요약뿐이다.
-  return { status, label: LABELS[status], detail: clampComposed(detail, MAX_FACT_BYTES) };
+function preflight({ status, title, detail, fix }: Judged, code: string | null, warnings: string[] = []): DbPreflight {
+  // 모든 글은 고정 문구나 검증한 부품으로 조립한 것이다.
+  return {
+    status,
+    label: LABELS[status],
+    title: clampComposed(title, MAX_FACT_BYTES),
+    detail: clampComposed(detail, MAX_FACT_BYTES),
+    code,
+    fix,
+    warnings: warnings.map((warning) => clampComposed(warning, MAX_FACT_BYTES)),
+  };
+}
+
+/** 이름이 가려졌거나(`***`) 모양이 다르면 이름을 숨긴다. */
+function safeName(name: unknown): string {
+  return typeof name === "string" && !isMaskedName(name) && SAFE_NAME.test(name) && !HEX_RUN.test(name) ? name : "(이름 숨김)";
 }
 
 /** 이름이 가려졌거나(`***`) 모양이 다르면 이름만 숨기고, 검증된 대상(모드·포트·가린 SID)은 보인다. */
@@ -75,10 +84,258 @@ function summaryText(dbSummary: readonly DbTarget[]): string {
     dbSummary.map(({ name, target: raw }) => {
       const target = maskTarget(raw);
       if (!SAFE_TARGET.test(target) || HEX_RUN.test(target)) return "(형식 확인 불가)";
-      const safeName = !isMaskedName(name) && SAFE_NAME.test(name) && !HEX_RUN.test(name);
-      return safeName ? `${name} · ${target}` : `(이름 숨김) · ${target}`;
+      return `${safeName(name)} · ${target}`;
     }),
   );
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** CLI 오류 details의 DB 위반 목록을 `context.xml의 HYPERTEXERP`처럼 안전한 부품으로 보인다. */
+function violationsText(details: Record<string, unknown> | undefined, code: string): string | null {
+  const list = Array.isArray(details?.violations) ? details.violations : [];
+  const items = list.flatMap((entry) => {
+    if (!isRecord(entry) || entry.code !== code) return [];
+    const source = (DB_SOURCES as readonly unknown[]).includes(entry.source) ? (entry.source as string) : "DB 설정 파일";
+    return [`${source}의 ${safeName(entry.name)}`];
+  });
+  return items.length === 0 ? null : clampList([...new Set(items)]);
+}
+
+function missingText(details: Record<string, unknown> | undefined): string | null {
+  const list = Array.isArray(details?.missing) ? details.missing : [];
+  const names = list.flatMap((entry) => (isRecord(entry) ? [safeName(entry.name)] : []));
+  return names.length === 0 ? null : clampList(names);
+}
+
+const lineOf = (details: Record<string, unknown> | undefined): number | null =>
+  Number.isInteger(details?.line) && (details!.line as number) > 0 && (details!.line as number) < 100_000 ? (details!.line as number) : null;
+
+function configMissing(project: ErpType, details: Record<string, unknown> | undefined): Judged {
+  const kind = details?.kind;
+  if (kind === "paths" || (kind === undefined && typeof details?.key === "string")) {
+    const key = TOOL_KEYS.find((candidate) => candidate === details?.key);
+    const label = key === undefined ? "실행 경로" : TOOL_LABELS[key];
+    return {
+      status: "config_issue",
+      title: "실행 경로를 찾지 못했습니다",
+      detail: `[${project}] ${label} 경로가 비어 있고 자동 탐지하지 못했습니다. 설정 탭에서 ${project}의 ${label}에 절대 경로를 입력하고 저장하세요.`,
+      fix: "settings",
+    };
+  }
+  if (kind === "prod") {
+    return {
+      status: "config_issue",
+      title: `${project} 운영 DB 접속이 없습니다`,
+      detail: `[${project}] 운영 DB 접속이 비어 있습니다. 설정 탭에서 ${project}을(를) 고르고 운영 DB 접속을 입력하세요.`,
+      fix: "settings",
+    };
+  }
+  const team = project === LEGACY_PROJECT ? ` 또는 팀에서 받은 ${ALLOWLIST_FILE}을(를) .orca-tomcat-runner 폴더에 넣으세요` : "";
+  return {
+    status: "config_issue",
+    title: "개발 DB 허용 목록이 없습니다",
+    detail: `[${project}] 개발 DB 허용 목록이 비어 있어 어떤 DB 접속도 허용하지 않습니다. 설정 탭에서 ${project}의 개발 DB 허용 목록을 입력하고 저장하세요${team}.`,
+    fix: "settings",
+  };
+}
+
+function configInvalid(project: ErpType, details: Record<string, unknown> | undefined): Judged {
+  const kind = details?.kind;
+  const line = lineOf(details);
+  const key = typeof details?.key === "string" && SAFE_KEY.test(details.key) ? details.key : null;
+  const at = line === null ? "" : ` ${line}번째 줄`;
+  switch (kind) {
+    case "dev":
+      if (details?.file === ALLOWLIST_FILE) {
+        return {
+          status: "config_issue",
+          title: "팀 개발 DB 허용 목록 파일이 올바르지 않습니다",
+          detail: `[${project}] .orca-tomcat-runner\\${ALLOWLIST_FILE}의 ${key ?? "내용"}이(가) 올바르지 않습니다. 파일을 고치거나 설정 탭에서 ${project}의 개발 DB 허용 목록을 입력하세요(설정이 우선).`,
+          fix: "settings",
+        };
+      }
+      return {
+        status: "config_issue",
+        title: `${project} 개발 DB 허용 목록 형식이 올바르지 않습니다`,
+        detail: `[${project}] 개발 DB 허용 목록${at}의 형식이 이름=host:port:SID가 아닙니다. 설정 탭에서 ${project}을(를) 골라 고치고 저장하세요.`,
+        fix: "settings",
+      };
+    case "prod":
+      return {
+        status: "config_issue",
+        title: `${project} 운영 DB 접속 형식이 올바르지 않습니다`,
+        detail: `[${project}] 운영 DB 접속${at}의 형식이 JNDI이름=host:port:SID|계정이 아닙니다. 설정 탭에서 ${project}을(를) 골라 고치고 저장하세요.`,
+        fix: "settings",
+      };
+    case "config":
+      return {
+        status: "config_issue",
+        title: "config.json이 올바르지 않습니다",
+        detail: `[${project}] .orca-tomcat-runner\\config.json의 ${key ?? "내용"}이(가) 올바르지 않습니다. 파일을 고치거나 지우고, 설정 탭의 ${project} 칸에 값을 넣으세요.`,
+        fix: "settings",
+      };
+    case "fingerprints":
+      return {
+        status: "config_issue",
+        title: "운영 DB 지문을 확인하지 못했습니다",
+        detail:
+          "어느 프로젝트의 운영 DB 접속 형식이 틀렸거나 지문 파일(prod-fingerprints.json)을 읽지 못해 DB 접속을 판정하지 않습니다. 설정 탭에서 프로젝트마다 운영 DB 접속을 확인하세요.",
+        fix: "settings",
+      };
+    case "project":
+      return {
+        status: "unknown",
+        title: "다른 프로젝트의 설정이 넘어갔습니다",
+        detail: `[${project}] 고른 작업트리와 다른 프로젝트의 설정으로 점검해 멈췄습니다. 새로고침한 뒤 다시 점검하세요.`,
+        fix: null,
+      };
+    default:
+      return {
+        status: "config_issue",
+        title: "설정 값이 올바르지 않습니다",
+        detail: `[${project}] config.json, 개발 DB 허용 목록, 운영 DB 접속 가운데 올바르지 않은 값이 있습니다. 설정 탭의 점검 결과에서 칸별 이유를 확인하세요.`,
+        fix: "settings",
+      };
+  }
+}
+
+/** doctor 실패 봉투를 판정한다. 지원하지 않는 코드는 코드만 보이고 다시 점검하게 한다. */
+function describeFailure(code: ErrorCode, details: Record<string, unknown> | undefined, project: ErpType): Judged {
+  switch (code) {
+    case "PROD_DB_BLOCKED": {
+      const where = violationsText(details, "PROD_DB_BLOCKED") ?? "DB 설정 파일의 접속";
+      return {
+        status: "prod_blocked",
+        title: "개발 DB가 아닌 접속이 있어 기동을 막습니다",
+        detail: `[${project}] ${where}이(가) ${project} 개발 DB 허용 목록에 없거나 운영 DB입니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.`,
+        fix: "workspace",
+      };
+    }
+    case "URL_UNRECOGNIZED": {
+      const where = violationsText(details, "URL_UNRECOGNIZED") ?? "DB 설정 파일의 접속";
+      return {
+        status: "config_issue",
+        title: "판정할 수 없는 DB 접속 형식이 있습니다",
+        detail: `[${project}] ${where} 형식을 확인할 수 없어 기동을 막습니다(Oracle host:port:SID만 지원). 쓰지 않는 테스트 연결이면 지우고, 필요한 연결이면 형식을 확인하세요.`,
+        fix: "workspace",
+      };
+    }
+    case "MIXED_DB_BLOCKED": {
+      const missing = missingText(details);
+      return {
+        status: "config_issue",
+        title: "개발·운영 DB 접속이 섞여 기동을 막았습니다",
+        detail:
+          missing === null
+            ? `[${project}] 한 기동에 개발 DB와 운영 DB 접속이 섞여 있습니다. 작업트리 context.xml의 Resource 이름이 설정 탭의 ${project} 운영 DB 접속에 모두 있는지 확인하세요.`
+            : `[${project}] 작업트리 context.xml의 ${missing}이(가) ${project} 운영 DB 접속에 없습니다. 설정 탭의 ${project} 운영 DB 접속에 같은 이름으로 모두 넣으세요.`,
+        fix: "settings",
+      };
+    }
+    case "CONTEXT_XML_MISSING":
+      return {
+        status: "context_missing",
+        title: "context.xml 파일이 없습니다",
+        detail: `[${project}] 작업트리에 src/main/webapp/META-INF/context.xml이 없습니다. 메인 checkout의 개발용 context.xml을 복사하거나 context.xml.example을 참고해 만든 뒤 새로고침하세요.`,
+        fix: "workspace",
+      };
+    case "DEFAULT_JNDI_MISSING":
+      return {
+        status: "config_issue",
+        title: "기본 JNDI 설정이 빠져 있습니다",
+        detail: `[${project}] 작업트리 context.xml에 sfw_conf.xml의 기본 연결(보통 HYPERTEXERP)과 이름이 같은 Resource가 없습니다. context.xml을 확인하세요.`,
+        fix: "workspace",
+      };
+    case "SFW_CONF_MISSING":
+      return {
+        status: "config_issue",
+        title: "sfw_conf.xml 파일이 없습니다",
+        detail: `[${project}] 작업트리에 src/main/webapp/WEB-INF/config/sfw_conf.xml이 없습니다. 작업트리 파일을 확인하세요.`,
+        fix: "workspace",
+      };
+    case "XML_REJECTED":
+      return {
+        status: "config_issue",
+        title: "DB 설정 XML을 해석할 수 없습니다",
+        detail: `[${project}] 작업트리의 context.xml 또는 sfw_conf.xml에 안전하게 해석할 수 없는 내용(DOCTYPE, 외부 참조 등)이 있습니다. 파일을 확인하세요.`,
+        fix: "workspace",
+      };
+    case "CONFIG_MISSING":
+      return configMissing(project, details);
+    case "CONFIG_INVALID":
+      return configInvalid(project, details);
+    case "UNSUPPORTED_YET":
+      return {
+        status: "cli_mismatch",
+        title: `설정의 CLI가 ${project}을(를) 지원하지 않습니다`,
+        detail: `[${project}] 설정의 CLI가 이 프로젝트를 모르는 이전 버전입니다. 설정의 CLI 경로(cliPath)를 이 저장소의 최신 CLI로 바꾸세요.`,
+        fix: "cli",
+      };
+    case "UNSUPPORTED_WORKSPACE":
+      return {
+        status: "unknown",
+        title: "ERP 작업트리로 알아보지 못했습니다",
+        detail: `[${project}] CLI가 이 폴더를 ERP 작업트리로 알아보지 못했습니다(settings.gradle의 rootProject.name, WEB-INF/web.xml, gradle-wrapper.jar 확인). 새로고침해 다시 점검하세요.`,
+        fix: "workspace",
+      };
+    case "INVALID_ARGUMENT":
+      return { status: "cli_mismatch", title: "CLI 버전을 확인하세요", detail: CLI_MISMATCH, fix: "cli" };
+    default:
+      return {
+        status: "unknown",
+        title: "기동 전 점검이 실패했습니다",
+        detail: `[${project}] 점검(doctor)이 오류로 끝났습니다. 새로고침해 다시 점검하세요. 계속되면 아래 오류 코드로 문의하세요.`,
+        fix: null,
+      };
+  }
+}
+
+const LAUNCH_FAILURES: Record<string, Judged> = {
+  CLI_NOT_FOUND: {
+    status: "unknown",
+    title: "Tomcat Runner CLI를 찾지 못했습니다",
+    detail: "CLI(orca-tomcat-runner.mjs)를 찾지 못했습니다. Orca 설정의 Tomcat Runner 플러그인 설정에서 CLI 경로(cliPath)를 확인하세요.",
+    fix: "cli",
+  },
+  NODE_NOT_FOUND: {
+    status: "unknown",
+    title: "Node.js를 찾지 못했습니다",
+    detail: "Node.js 24(node.exe)를 찾지 못했습니다. Orca 설정의 Tomcat Runner 플러그인 설정에서 Node.js 경로(nodePath)를 확인하세요.",
+    fix: "cli",
+  },
+  PROD_FINGERPRINTS_UNPUBLISHED: {
+    status: "unknown",
+    title: "운영 DB 지문 파일을 쓰지 못했습니다",
+    detail: "운영 DB 지문 파일을 쓰지 못해 DB 점검을 하지 않았습니다. .orca-tomcat-runner 폴더 권한을 확인하세요. 플러그인이 30초마다 다시 씁니다.",
+    fix: null,
+  },
+  PROD_LIST_INVALID: {
+    status: "config_issue",
+    title: "운영 DB 접속 형식이 틀린 프로젝트가 있습니다",
+    detail: "모든 프로젝트의 운영 DB를 막는 지문을 만들 수 없어 DB 점검을 하지 않았습니다. 설정 탭에서 프로젝트마다 운영 DB 접속을 확인하세요.",
+    fix: "settings",
+  },
+};
+
+/** 기동을 막지 않는 DB 설정 경고. CLI의 구조(dbNotices)로만 만든다. */
+function noticeText({ code, name }: DbNotice): string | null {
+  if (code === "SECONDARY_JNDI_MISSING") {
+    return `보조 JNDI ${safeName(name)}의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다.`;
+  }
+  return null;
+}
+
+/** doctor가 성공해도 경로를 정하지 못했으면 start가 막힌다. 그 사실을 판정에 담는다. */
+function unresolvedPaths(environment: DoctorEnvironment, project: ErpType): Judged | null {
+  const unresolved = environment.paths.filter(({ ok }) => !ok).map(({ key }) => TOOL_LABELS[key]);
+  if (unresolved.length === 0) return null;
+  return {
+    status: "config_issue",
+    title: "실행 경로를 정하지 못했습니다",
+    detail: `[${project}] ${unresolved.join(", ")} 경로를 정하지 못해 기동하면 CLI가 막습니다. 설정 탭에서 ${project}의 경로를 절대 경로로 입력하고 저장하세요.`,
+    fix: "settings",
+  };
 }
 
 function fingerprintOf(workspacePath: string, otrRoot: string, settingsKey: string): string {
@@ -106,58 +363,73 @@ interface Diagnosis {
 
 const only = (preflight: DbPreflight): Diagnosis => ({ preflight, environment: null });
 
-function judge({ code, stdout, spawnError, timedOut }: RunnerExit): Diagnosis {
-  if (timedOut) return only(preflight("unknown", "doctor가 10초 안에 끝나지 않았습니다."));
-  if (spawnError !== null) return only(preflight("unknown", "doctor를 실행하지 못했습니다."));
+function judge({ code, stdout, spawnError, timedOut }: RunnerExit, project: ErpType): Diagnosis {
+  const stopped = (title: string, detail: string) => only(preflight({ status: "unknown", title, detail, fix: null }, null));
+  if (timedOut) return stopped("기동 전 점검이 끝나지 않았습니다", "점검(doctor)이 10초 안에 끝나지 않았습니다. 새로고침해 다시 점검하세요.");
+  if (spawnError !== null) return stopped("기동 전 점검을 실행하지 못했습니다", "점검(doctor)을 실행하지 못했습니다. 설정의 CLI·Node.js 경로를 확인하세요.");
   const envelope = parseEnvelope(stdout);
-  if (envelope === null) return only(preflight("unknown", `doctor 결과를 읽지 못했습니다(종료 코드 ${code ?? "없음"}).`));
+  if (envelope === null) {
+    return stopped("기동 전 점검 결과를 읽지 못했습니다", `점검(doctor) 결과를 읽지 못했습니다(종료 코드 ${code ?? "없음"}). 설정의 CLI가 이 플러그인과 같은 버전인지 확인하세요.`);
+  }
   if (envelope.ok) {
-    if (envelope.command !== "doctor" || !("checks" in envelope.data)) return only(preflight("unknown", "doctor 결과가 아닙니다."));
-    return {
-      preflight: preflight("dev_ready", summaryText(envelope.data.dbSummary) || "확인한 DB 접속이 없습니다."),
-      environment: environmentView(envelope.data.environment),
-    };
+    if (envelope.command !== "doctor" || !("checks" in envelope.data)) return stopped("기동 전 점검 결과가 아닙니다", "점검(doctor) 결과가 아닌 응답을 받았습니다. 새로고침하세요.");
+    const { dbSummary, environment, dbNotices } = envelope.data;
+    const summary = summaryText(dbSummary) || "확인한 DB 접속이 없습니다.";
+    const warnings = (dbNotices ?? []).flatMap((notice) => noticeText(notice) ?? []);
+    const paths = unresolvedPaths(environment, project);
+    const judged: Judged = paths === null
+      ? { status: "dev_ready", title: "개발 DB로 기동할 수 있습니다", detail: summary, fix: null }
+      : { ...paths, detail: `${paths.detail} DB 접속: ${summary}` };
+    return { preflight: preflight(judged, paths === null ? null : "CONFIG_MISSING", warnings), environment: environmentView(environment) };
   }
   const { code: failure, details } = envelope.error;
-  const [status, detail] = FAILURES[failure] ?? ["unknown", `doctor가 ${failure} 오류로 끝났습니다.`];
   const environment = details?.environment;
-  return { preflight: preflight(status, detail), environment: isDoctorEnvironment(environment) ? environmentView(environment) : null };
+  return {
+    preflight: preflight(describeFailure(failure, details, project), failure),
+    environment: isDoctorEnvironment(environment) ? environmentView(environment) : null,
+  };
 }
 
 export function createDbPreview({ client, otrRoot, settingsKey, preflightChanged }: DbPreviewInput): DbPreview {
-  /** settings는 진단을 시작할 때의 설정·가림 목록 키. 지금 키와 다르면 그 표시 문자열은 쓰지 않는다. */
-  const results = new Map<string, { fingerprint: string; settings: string } & Diagnosis>();
+  /** settings는 진단을 시작할 때의 그 프로젝트 설정·가림 목록 키. 지금 키와 다르면 그 표시 문자열은 쓰지 않는다. */
+  const results = new Map<string, { fingerprint: string; settings: string; project: ErpType } & Diagnosis>();
   const running = new Map<string, { fingerprint: string; againGeneration: number | null; generation: number }>();
   let currentSelection: { workspaceKey: string | null; generation: number } = { workspaceKey: null, generation: 0 };
   let disposed = false;
 
-  async function diagnose(workspacePath: string): Promise<Diagnosis> {
-    const launched = client.launch({ kind: "doctor", workspacePath });
-    if (!launched.ok) return only(preflight("unknown", LAUNCH_FAILURES[launched.code] ?? "doctor를 실행할 수 없습니다."));
-    return judge(await launched.exit);
+  async function diagnose({ workspacePath, erpType }: Workspace): Promise<Diagnosis> {
+    const launched = client.launch({ kind: "doctor", workspacePath }, erpType);
+    if (!launched.ok) {
+      const known = LAUNCH_FAILURES[launched.code];
+      const judged = known ?? { status: "unknown", title: "기동 전 점검을 실행할 수 없습니다", detail: "점검(doctor)을 실행할 수 없습니다. 새로고침해 다시 점검하세요.", fix: null };
+      return only(preflight(judged, launched.code));
+    }
+    return judge(await launched.exit, erpType);
   }
 
-  const fingerprint = (workspacePath: string) => fingerprintOf(workspacePath, otrRoot, settingsKey());
-  /** 가림 목록이 바뀐 뒤에는 이전 doctor의 표시 문자열(사전 진단 detail, 실행 환경 카드)을 쓰지 않는다. */
+  const fingerprint = ({ workspacePath, erpType }: Workspace) => fingerprintOf(workspacePath, otrRoot, settingsKey(erpType));
+  /** 설정·가림 목록이 바뀐 뒤에는 이전 doctor의 표시 문자열(사전 진단 글, 실행 환경 카드)을 쓰지 않는다. */
   const fresh = (workspaceKey: string) => {
     const result = results.get(workspaceKey);
-    return result !== undefined && result.settings === settingsKey() ? result : undefined;
+    return result !== undefined && result.settings === settingsKey(result.project) ? result : undefined;
   };
 
   /** 같은 작업트리의 doctor는 하나만 띄우고, 그동안 들어온 재확인은 끝난 뒤 한 번으로 모은다. */
   function start(workspace: Workspace, seen: string): void {
-    const { workspaceKey, workspacePath } = workspace;
+    const { workspaceKey, erpType } = workspace;
     results.delete(workspaceKey);
-    const started = { fingerprint: seen, settings: settingsKey(), againGeneration: null as number | null, generation: currentSelection.generation };
+    const started = { fingerprint: seen, settings: settingsKey(erpType), againGeneration: null as number | null, generation: currentSelection.generation };
     running.set(workspaceKey, started);
-    void diagnose(workspacePath).then((result) => {
+    void diagnose(workspace).then((result) => {
       running.delete(workspaceKey);
       if (disposed) return;
       const current = currentSelection.workspaceKey === workspaceKey;
       if (current && started.againGeneration === currentSelection.generation) {
-        return start(workspace, fingerprint(workspacePath));
+        return start(workspace, fingerprint(workspace));
       }
-      if (current && started.generation === currentSelection.generation) results.set(workspaceKey, { fingerprint: seen, settings: started.settings, ...result });
+      if (current && started.generation === currentSelection.generation) {
+        results.set(workspaceKey, { fingerprint: seen, settings: started.settings, project: erpType, ...result });
+      }
       preflightChanged();
     });
   }
@@ -167,9 +439,9 @@ export function createDbPreview({ client, otrRoot, settingsKey, preflightChanged
   }
 
   function request(workspace: Workspace, cache: "use" | "ignore"): void {
-    const { workspaceKey, workspacePath } = workspace;
+    const { workspaceKey } = workspace;
     if (currentSelection.workspaceKey !== workspaceKey) retargetWithoutDiagnosis(workspaceKey);
-    const seen = fingerprint(workspacePath);
+    const seen = fingerprint(workspace);
     const run = running.get(workspaceKey);
     if (run !== undefined) {
       const stale = cache === "ignore" || run.fingerprint !== seen || run.generation !== currentSelection.generation;

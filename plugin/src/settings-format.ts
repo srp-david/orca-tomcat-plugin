@@ -227,6 +227,13 @@ export const TOOL_LABELS: Record<ToolKey, string> = {
   websquareHome: "WebSquare 홈",
 };
 
+/** 오류 문구에 쓰는 칸 이름 */
+export const FIELD_LABELS: Record<EditableKey, string> = {
+  ...TOOL_LABELS,
+  devDatabases: "개발 DB 허용 목록",
+  prodDatabases: "운영 DB 접속",
+};
+
 export function isToolKey(key: string): key is ToolKey {
   return (TOOL_KEYS as readonly string[]).includes(key);
 }

@@ -3,7 +3,19 @@ import type { JsonValue } from "orca";
 import type { OrcaWorkerApi } from "orca/worker";
 import { TOOL_KEYS } from "./contract.ts";
 import {
+  LEGACY_KEYS,
+  LEGACY_PASSWORDS_KEY,
+  LEGACY_PROJECT,
+  PROJECTS,
+  isProject,
+  passwordsKey,
+  perProject,
+  settingKey,
+  type Project,
+} from "./projects.ts";
+import {
   EDITABLE_KEYS,
+  FIELD_LABELS,
   composeProd,
   devSettingError,
   inlinePasswordLine,
@@ -22,13 +34,21 @@ import {
   type SettingsValues,
   TOOL_LABELS,
 } from "./settings-format.ts";
-import type { ProdSecretsView, SecretProtection, SettingsArmed, SettingsConfirmation, SettingsReply } from "./protocol.ts";
+import type {
+  LegacyMigrationView,
+  ProdSecretsView,
+  SecretProtection,
+  SettingsArmed,
+  SettingsConfirmation,
+  SettingsReply,
+} from "./protocol.ts";
 
 /**
- * 운영 비밀번호를 JNDI 이름별로 담은 JSON 하나를 이 키로 보관함에 둔다. 값마다 저장할 때의 접속 대상
- * (settings-format.ts의 targetOf)을 함께 둬, 이름이 같아도 대상이 바뀐 줄에는 붙이지 않는다.
+ * 운영 비밀번호를 프로젝트마다 JNDI 이름별로 담은 JSON 하나를 보관함 키 `prodPasswords.<프로젝트>`에 둔다(projects.ts).
+ * 값마다 저장할 때의 접속 대상(settings-format.ts의 targetOf)을 함께 둬, 이름이 같아도 대상이 바뀐 줄에는 붙이지 않는다.
+ * 프로젝트마다 JNDI 이름이 같고 운영 DB는 다르므로 한 프로젝트의 저장·정리는 다른 프로젝트 키를 건드리지 않는다.
  */
-export const PASSWORDS_KEY = "prodPasswords";
+export const PASSWORDS_KEY = LEGACY_PASSWORDS_KEY;
 
 /** 보관함 한 항목 */
 export type StoredPassword = { target: string; password: string };
@@ -43,23 +63,34 @@ const UNKNOWN = "Orca 암호화 보관함의 상태를 확인하지 못해 운�
 const UNREADABLE = "암호화 보관함에서 운영 비밀번호를 읽지 못해 운영 DB로 기동하지 않습니다.";
 const PENDING =
   "설정에 아직 옮기지 못한 운영 비밀번호가 있어 운영 DB 접속과 비밀번호를 저장하지 않았습니다. 설정 탭 위쪽의 이유를 해결하거나 Orca 설정에서 고치세요.";
+const VAULT_PENDING =
+  "예전 보관함의 erp-gg 운영 비밀번호를 아직 옮기지 못해 비밀번호를 저장하지 않았습니다. 설정 탭 위쪽의 이유를 확인하세요.";
 /** 이전 중 다른 화면이 운영 접속을 계속 바꾸면 이만큼만 다시 계산하고 다음 변경 알림에 맡긴다. */
 const MIGRATE_TRIES = 3;
 
 /** settings.get이 돌려준 값. 설정 화면과 설정 탭이 같은 값을 쓴다. */
 export type RawSettings = Record<string, JsonValue>;
 
-export interface LoadedSettings {
-  /** 운영 설정 글은 보관함으로 옮긴 뒤의 값이다. */
-  values: RawSettings;
+/** 한 프로젝트의 설정을 worker가 쓰는 모양으로 읽은 값 */
+export interface ProjectSettings {
+  /** 그 프로젝트의 칸 값(운영 설정 글은 보관함으로 옮긴 뒤의 값, 비밀번호 포함 가능). 경로는 앞뒤 공백을 지우지 않은 원문이다. */
+  values: SettingsValues;
   /**
    * CLI가 읽는 운영 목록. 보관함의 비밀번호를 붙였다. 형식이 틀리면 설정 글 그대로다.
    * 확인된 운영 start·restart에만 CLI에 넘긴다.
    */
   prodDatabases: string;
-  /** 출력에서 가릴 운영 계정·비밀번호. 형식 검사와 상관없이 보관함 값과 설정 글의 값을 모두 담는다. */
-  maskSecrets: string[];
   prodSecrets: ProdSecretsView;
+}
+
+export interface LoadedSettings {
+  /** 이전을 마친 뒤의 설정 전체 */
+  values: RawSettings;
+  projects: Record<Project, ProjectSettings>;
+  /** 출력에서 가릴 운영 계정·비밀번호. 모든 프로젝트·예전 칸·보관함 값을 형식 검사와 상관없이 모은다. */
+  maskSecrets: string[];
+  /** 예전 전역 설정·보관함 키를 erp-gg로 옮기는 일의 상태 */
+  legacy: LegacyMigrationView;
 }
 
 export interface SettingsStoreInput {
@@ -73,7 +104,7 @@ export interface SettingsStoreInput {
 }
 
 export interface SettingsStore {
-  /** 설정과 보관함을 읽는다. 설정에 예전 형식의 비밀번호가 있으면 보관함으로 옮기고 설정에서 지운다. 한 번에 하나씩 돈다. */
+  /** 설정과 보관함을 읽는다. 예전 칸·예전 형식의 비밀번호를 옮긴다. 한 번에 하나씩 돈다. */
   load(): Promise<LoadedSettings>;
   arm(input: unknown, panelId: string): SettingsConfirmation | SettingsReply;
   save(input: unknown, panelId: string): Promise<SettingsReply>;
@@ -108,12 +139,21 @@ const refuse = (code: string, message: string, fields?: Partial<Record<SettingsF
 /** 합친 운영 줄이 CLI 형식으로 다시 읽히는 비밀번호만 쓴다. 아니면 없는 것으로 본다(지문·개발 명령을 깨지 않게). */
 const usable = (password: string | undefined): password is string => password !== undefined && passwordProblem(password) === null;
 
+/** 한 프로젝트의 칸 값 */
+export function projectValues(values: RawSettings, project: Project): SettingsValues {
+  return Object.fromEntries(EDITABLE_KEYS.map((field) => [field, textOf(values[settingKey(project, field)])])) as SettingsValues;
+}
+
+const NO_LEGACY: LegacyMigrationView = { pending: [], conflicts: [], error: null };
+
 export function createSettingsStore({ orca, now, log, announce, saved }: SettingsStoreInput): SettingsStore {
   let protection: SecretProtection = "unknown";
-  /** 보관함의 운영 비밀번호. 읽지 못했으면 null이다(그 상태로는 비밀번호를 바꾸지 않는다). */
-  let passwords: Stored | null = {};
-  /** 설정에 아직 옮기지 못한 예전 비밀번호가 남아 있다. 그동안 설정 탭은 운영 접속 칸을 덮어쓰지 않는다. */
-  let migrationPending = false;
+  /** 프로젝트별 보관함의 운영 비밀번호. 읽지 못했으면 null이다(그 상태로는 비밀번호를 바꾸지 않는다). */
+  const passwords = perProject<Stored | null>(() => ({}));
+  /** 설정에 아직 옮기지 못한 예전 형식 비밀번호가 남은 프로젝트. 그동안 설정 탭은 그 프로젝트의 운영 접속 칸을 덮어쓰지 않는다. */
+  const migrationPending = perProject(() => false);
+  /** 예전 보관함 키를 erp-gg 키로 아직 옮기지 못했다. 그동안 erp-gg 비밀번호는 바꾸지 않는다. */
+  let vaultPending = false;
   /** 이 worker가 설정 글·보관함에서 본 적 있는 계정·비밀번호. 바꾸거나 지운 값도 남은 기록·로그에서 계속 가린다. */
   const seenSecrets = new Set<string>();
   const remember = (stored: Stored | null) => {
@@ -133,98 +173,194 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     }
   }
 
-  async function readPasswords(): Promise<Stored | null> {
+  async function readPasswords(project: Project): Promise<Stored | null> {
     try {
-      const parsed = parsePasswords(await orca.secrets.get(PASSWORDS_KEY));
-      if (parsed === null) log("암호화 보관함의 운영 비밀번호 형식이 올바르지 않습니다.");
+      const parsed = parsePasswords(await orca.secrets.get(passwordsKey(project)));
+      if (parsed === null) log(`암호화 보관함의 ${project} 운영 비밀번호 형식이 올바르지 않습니다.`);
       remember(parsed);
       return parsed;
     } catch (error) {
-      log(`암호화 보관함에서 운영 비밀번호를 읽지 못했습니다(${codeOf(error)}).`);
+      log(`암호화 보관함에서 ${project} 운영 비밀번호를 읽지 못했습니다(${codeOf(error)}).`);
       return null;
     }
   }
 
-  async function writePasswords(next: Stored): Promise<void> {
+  async function writePasswords(project: Project, next: Stored): Promise<void> {
     remember(next);
-    if (Object.keys(next).length === 0) await orca.secrets.delete(PASSWORDS_KEY);
-    else await orca.secrets.set(PASSWORDS_KEY, JSON.stringify(next));
-    passwords = next;
+    if (Object.keys(next).length === 0) await orca.secrets.delete(passwordsKey(project));
+    else await orca.secrets.set(passwordsKey(project), JSON.stringify(next));
+    passwords[project] = next;
   }
 
   /**
-   * 예전 형식의 비밀번호를 보관함으로 옮긴다. 옮기지 못하면 그 이유(운영 기동을 막는다)를 준다.
+   * 예전 전역 칸(경로 4개·개발 DB·운영 접속)을 erp-gg 칸으로 옮긴다. erp-gg 칸이 비었으면 복사하고 다시 읽어 같은지 본 뒤 예전 칸을 비운다.
+   * 이미 같은 값이면 예전 칸만 비운다. 둘 다 값이 있고 다르면 아무것도 바꾸지 않고(erp-gg 칸을 쓴다) 충돌로 알린다.
+   * Orca 설정에는 지우기가 없어 비운 값("")이 "지운 것"이다.
+   */
+  async function migrateLegacySettings(values: RawSettings): Promise<{ values: RawSettings; view: LegacyMigrationView }> {
+    let current = values;
+    const pending: EditableKey[] = [];
+    const conflicts: EditableKey[] = [];
+    let error: string | null = null;
+    for (const field of LEGACY_KEYS) {
+      const legacy = textOf(current[field]);
+      if (field === "prodDatabases") for (const value of prodSecretCandidates(legacy)) seenSecrets.add(value);
+      if (legacy === "") continue;
+      const key = settingKey(LEGACY_PROJECT, field);
+      const target = textOf(current[key]);
+      if (target !== "" && target !== legacy) {
+        conflicts.push(field);
+        continue;
+      }
+      try {
+        if (target === "") {
+          await orca.settings.set(key, legacy);
+          if (textOf(await orca.settings.get(key)) !== legacy) throw new Error("copy_mismatch");
+        }
+        await orca.settings.set(field, "");
+        log(`예전 설정 ${field}을(를) ${key}로 옮겼습니다.`);
+      } catch (cause) {
+        log(`예전 설정 ${field}을(를) ${key}로 옮기지 못했습니다(${codeOf(cause)}).`);
+        pending.push(field);
+        error = "예전 설정을 erp-gg 칸으로 옮기지 못했습니다. 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
+      }
+      current = await orca.settings.get();
+    }
+    return { values: current, view: { pending, conflicts, error } };
+  }
+
+  /**
+   * 예전 보관함 키(prodPasswords)를 erp-gg 키로 옮긴다. 새 키에 이미 있는 이름은 새 값을 둔다. 새 키에 쓰고 다시 읽어 같은지 본 뒤에만
+   * 예전 키를 지운다. 옮기지 못하면 예전 키를 그대로 두고 erp-gg 운영 기동을 막는 이유를 준다(다음에 읽을 때 다시 옮긴다).
+   */
+  async function migrateLegacyVault(): Promise<{ block: string | null; notice: string | null }> {
+    vaultPending = false;
+    if (protection !== "os-keyring") return { block: null, notice: null };
+    let legacyRaw: string | null;
+    try {
+      legacyRaw = await orca.secrets.get(LEGACY_PASSWORDS_KEY);
+    } catch (cause) {
+      log(`예전 보관함 키를 읽지 못했습니다(${codeOf(cause)}).`);
+      vaultPending = true;
+      const block = "예전 보관함의 erp-gg 운영 비밀번호를 읽지 못해 erp-gg 운영 DB로 기동하지 않습니다. Orca를 다시 시작한 뒤 확인하세요(다시 입력하지 않아도 됩니다).";
+      return { block, notice: block };
+    }
+    if (legacyRaw === null) return { block: null, notice: null };
+    const legacy = parsePasswords(legacyRaw);
+    if (legacy === null) {
+      // 읽을 수 없는 값은 옮길 것이 없다. 지우지 않고 두며, erp-gg 비밀번호는 새로 입력할 수 있게 막지 않는다.
+      log("예전 보관함 키의 형식이 올바르지 않아 옮기지 않았습니다.");
+      return { block: null, notice: "예전 보관함의 운영 비밀번호 형식이 올바르지 않아 옮기지 않았습니다. 설정 탭에서 erp-gg 운영 비밀번호를 다시 입력하세요." };
+    }
+    remember(legacy);
+    const failed = "예전 보관함의 erp-gg 운영 비밀번호를 새 자리로 옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다. 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
+    vaultPending = true;
+    try {
+      const key = passwordsKey(LEGACY_PROJECT);
+      const existing = parsePasswords(await orca.secrets.get(key));
+      if (existing === null) throw new Error("target_unreadable");
+      remember(existing);
+      const merged: Stored = { ...legacy, ...existing };
+      if (JSON.stringify(merged) !== JSON.stringify(existing)) {
+        await orca.secrets.set(key, JSON.stringify(merged));
+        const written = parsePasswords(await orca.secrets.get(key));
+        if (written === null || JSON.stringify(written) !== JSON.stringify(merged)) throw new Error("copy_mismatch");
+      }
+      await orca.secrets.delete(LEGACY_PASSWORDS_KEY);
+    } catch (cause) {
+      log(`예전 보관함 키를 erp-gg 키로 옮기지 못했습니다(${codeOf(cause)}).`);
+      return { block: failed, notice: failed };
+    }
+    vaultPending = false;
+    log("예전 보관함 키의 운영 비밀번호를 erp-gg 키로 옮기고 예전 키를 지웠습니다.");
+    return { block: null, notice: null };
+  }
+
+  /**
+   * 한 프로젝트의 예전 형식 비밀번호를 보관함으로 옮긴다. 옮기지 못하면 그 이유(그 프로젝트의 운영 기동을 막는다)를 준다.
    * 보관함에 쓰는 동안 다른 화면이 운영 접속을 바꿨으면 옛 글로 덮어쓰지 않고 바뀐 글로 다시 계산한다.
    */
-  async function migrate(values: RawSettings, tries = MIGRATE_TRIES): Promise<{ values: RawSettings; error: string | null }> {
-    const raw = textOf(values.prodDatabases);
+  async function migrate(
+    project: Project,
+    values: RawSettings,
+    tries = MIGRATE_TRIES,
+  ): Promise<{ values: RawSettings; error: string | null }> {
+    const key = settingKey(project, "prodDatabases");
+    const raw = textOf(values[key]);
     for (const value of prodSecretCandidates(raw)) seenSecrets.add(value);
     const stripped = stripProdPasswords(raw);
-    migrationPending = stripped !== raw;
-    if (!migrationPending) return { values, error: null };
+    migrationPending[project] = stripped !== raw;
+    if (!migrationPending[project]) return { values, error: null };
     const parsed = parseProdSetting(raw);
     if (parsed.error !== null) {
       return {
         values,
-        error: "운영 DB 접속 형식이 틀려 설정에 남은 비밀번호를 암호화 보관함으로 옮기지 못했습니다. Orca 설정에서 형식을 고치면 옮깁니다.",
+        error: `${project} 운영 DB 접속 형식이 틀려 설정에 남은 비밀번호를 암호화 보관함으로 옮기지 못했습니다. 설정 탭에서 형식을 고치면 옮깁니다.`,
       };
     }
     if (protection !== "os-keyring") {
       return { values, error: `${protection === "unavailable" ? UNAVAILABLE : UNKNOWN} 설정에 남은 운영 비밀번호는 쓰지 않으니 Orca 설정에서 지우세요.` };
     }
-    if (passwords === null) return { values, error: `${UNREADABLE} 설정에 남은 운영 비밀번호도 옮기지 못했습니다.` };
+    const stored = passwords[project];
+    if (stored === null) return { values, error: `${UNREADABLE} 설정에 남은 운영 비밀번호도 옮기지 못했습니다.` };
+    if (project === LEGACY_PROJECT && vaultPending) return { values, error: VAULT_PENDING };
     const inline = parsed.entries.filter((entry): entry is ProdLine & { password: string } => entry.password !== null);
     const broken = inline.find(({ password }) => passwordProblem(password) !== null);
     if (broken !== undefined) {
-      return { values, error: `운영 DB 접속 ${broken.line}번째 줄의 비밀번호를 CLI에 넘길 수 없어 옮기지 않았습니다. Orca 설정에서 고치세요.` };
+      return { values, error: `${project} 운영 DB 접속 ${broken.line}번째 줄의 비밀번호를 CLI에 넘길 수 없어 옮기지 않았습니다. Orca 설정에서 고치세요.` };
     }
-    const merged: Stored = { ...passwords };
+    const merged: Stored = { ...stored };
     for (const entry of inline) merged[entry.name] = { target: targetOf(entry), password: entry.password };
     try {
-      if (inline.length > 0) await writePasswords(merged);
+      if (inline.length > 0) await writePasswords(project, merged);
     } catch (error) {
-      log(`운영 비밀번호를 암호화 보관함으로 옮기지 못했습니다(${codeOf(error)}).`);
+      log(`${project} 운영 비밀번호를 암호화 보관함으로 옮기지 못했습니다(${codeOf(error)}).`);
       return { values, error: "운영 비밀번호를 암호화 보관함으로 옮기지 못해 운영 DB로 기동하지 않습니다. Orca를 다시 시작한 뒤 확인하세요." };
     }
     const latest = await orca.settings.get();
-    if (textOf(latest.prodDatabases) !== raw) {
+    if (textOf(latest[key]) !== raw) {
       // 보관함에 쓰는 사이 다른 화면이 운영 접속을 바꿨다. 옛 글로 덮어쓰지 않는다.
-      if (tries > 1) return migrate(latest, tries - 1);
+      if (tries > 1) return migrate(project, latest, tries - 1);
       return { values: latest, error: "운영 DB 접속이 계속 바뀌어 예전 비밀번호를 옮기지 못했습니다. 잠시 뒤 다시 확인하세요." };
     }
     try {
-      await orca.settings.set("prodDatabases", stripped);
+      await orca.settings.set(key, stripped);
     } catch (error) {
-      log(`보관함으로 옮긴 운영 비밀번호를 설정에서 지우지 못했습니다(${codeOf(error)}).`);
+      log(`보관함으로 옮긴 ${project} 운영 비밀번호를 설정에서 지우지 못했습니다(${codeOf(error)}).`);
       return { values, error: "운영 비밀번호를 암호화 보관함에 옮겼지만 설정에서 지우지 못해 운영 DB로 기동하지 않습니다. Orca 설정에서 비밀번호 부분을 지우세요." };
     }
-    migrationPending = false;
-    log("설정에 있던 운영 비밀번호를 암호화 보관함으로 옮기고 설정에서 지웠습니다.");
-    return { values: { ...latest, prodDatabases: stripped }, error: null };
+    migrationPending[project] = false;
+    log(`설정에 있던 ${project} 운영 비밀번호를 암호화 보관함으로 옮기고 설정에서 지웠습니다.`);
+    return { values: { ...latest, [key]: stripped }, error: null };
+  }
+
+  /** 그 프로젝트의 비밀번호를 지금 바꿀 수 없는 이유. 없으면 null이다. */
+  function secretsLocked(project: Project): boolean {
+    return protection !== "os-keyring" || passwords[project] === null || migrationPending[project] || (project === LEGACY_PROJECT && vaultPending);
   }
 
   /**
-   * 형식이 맞는 목록에서 빠졌거나 접속 대상이 바뀐 이름의 비밀번호를 보관함에서 지운다. 어느 화면에서 바꿨든 같다.
+   * 형식이 맞는 목록에서 빠졌거나 접속 대상이 바뀐 이름의 비밀번호를 그 프로젝트의 보관함 키에서 지운다. 어느 화면에서 바꿨든 같다.
    * 형식이 틀리면 건드리지 않는다. 지우지 못해도 대상이 묶여 있어 다른 접속에는 붙지 않는다.
    */
-  async function prune(raw: string): Promise<void> {
-    if (protection !== "os-keyring" || passwords === null || migrationPending) return;
+  async function prune(project: Project, raw: string): Promise<void> {
+    const current = passwords[project];
+    if (secretsLocked(project) || current === null) return;
     const parsed = parseProdSetting(raw);
     if (parsed.error !== null) return;
     const targets = new Map(parsed.entries.map((entry) => [entry.name, targetOf(entry)]));
-    const current = passwords;
     const next = Object.fromEntries(Object.entries(current).filter(([name, { target }]) => targets.get(name) === target));
     if (Object.keys(next).length === Object.keys(current).length) return;
     try {
-      await writePasswords(next);
+      await writePasswords(project, next);
     } catch (error) {
-      log(`목록에서 빠진 운영 비밀번호를 보관함에서 지우지 못했습니다(${codeOf(error)}).`);
+      log(`목록에서 빠진 ${project} 운영 비밀번호를 보관함에서 지우지 못했습니다(${codeOf(error)}).`);
     }
   }
 
-  function view(raw: string, migrationError: string | null): Omit<LoadedSettings, "values"> {
+  function view(project: Project, raw: string, migrationError: string | null): Omit<ProjectSettings, "values"> {
     const parsed = parseProdSetting(raw);
-    const stored = passwords ?? {};
+    const stored = passwords[project] ?? {};
     /** 보관값은 지금 줄과 접속 대상이 같을 때만 쓴다. */
     const storedFor = (entry: ProdLine) => {
       const value = stored[entry.name];
@@ -243,24 +379,43 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
             ? UNAVAILABLE
             : protection === "unknown"
               ? UNKNOWN
-              : passwords === null
+              : passwords[project] === null
                 ? UNREADABLE
                 : missing > 0
-                  ? `비밀번호가 보관함에 없는 운영 접속이 ${missing}건 있어 운영 DB로 기동할 수 없습니다. 설정 탭에서 입력하세요.`
+                  ? `${project} 운영 접속 ${missing}건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 ${project}을(를) 고르고 입력하세요.`
                   : null));
-    // 한 줄이 틀려도 다른 줄·보관함의 값이 가림에서 빠지지 않게, 형식과 상관없이 모은다.
-    const maskSecrets = [...new Set([...prodSecretCandidates(raw), ...seenSecrets])];
-    return { prodDatabases, maskSecrets, prodSecrets: { protection, saved, blocked } };
+    return { prodDatabases, prodSecrets: { protection, saved, blocked } };
   }
 
   async function read(): Promise<LoadedSettings> {
     protection = await readProtection();
+    const legacySettings = await migrateLegacySettings(await orca.settings.get());
+    const vault = await migrateLegacyVault();
     // 보관함을 쓸 수 없거나 상태를 모르면 읽지도 쓰지도 않는다(평문으로 되돌아가지 않는다).
-    passwords = protection === "os-keyring" ? await readPasswords() : {};
-    const migrated = await migrate(await orca.settings.get());
-    const raw = textOf(migrated.values.prodDatabases);
-    await prune(raw);
-    return { values: migrated.values, ...view(raw, migrated.error) };
+    for (const project of PROJECTS) passwords[project] = protection === "os-keyring" ? await readPasswords(project) : {};
+    let values = legacySettings.values;
+    const errors = perProject<string | null>(() => null);
+    for (const project of PROJECTS) {
+      const migrated = await migrate(project, values);
+      values = migrated.values;
+      errors[project] = migrated.error;
+    }
+    const legacyProdConflict = legacySettings.view.conflicts.includes("prodDatabases") || legacySettings.view.pending.includes("prodDatabases");
+    if (legacyProdConflict) {
+      errors[LEGACY_PROJECT] ??=
+        "예전 운영 DB 접속 칸(prodDatabases)에 erp-gg 운영 접속과 다른 값이 남아 erp-gg 운영 DB로 기동하지 않습니다. Orca 설정의 예전 칸을 확인해 비우세요.";
+    }
+    if (vault.block !== null) errors[LEGACY_PROJECT] ??= vault.block;
+    const projects = perProject((project): ProjectSettings => {
+      const raw = textOf(values[settingKey(project, "prodDatabases")]);
+      return { values: projectValues(values, project), ...view(project, raw, errors[project]) };
+    });
+    for (const project of PROJECTS) await prune(project, textOf(values[settingKey(project, "prodDatabases")]));
+    // 한 줄이 틀려도 다른 줄·보관함·예전 칸의 값이 가림에서 빠지지 않게, 형식과 상관없이 모은다.
+    const fromText = PROJECTS.flatMap((project) => prodSecretCandidates(textOf(values[settingKey(project, "prodDatabases")])));
+    const maskSecrets = [...new Set([...fromText, ...prodSecretCandidates(textOf(values.prodDatabases)), ...seenSecrets])];
+    const legacy = { ...legacySettings.view, error: legacySettings.view.error ?? vault.notice };
+    return { values, projects, maskSecrets, legacy: legacy.pending.length + legacy.conflicts.length === 0 && legacy.error === null ? NO_LEGACY : legacy };
   }
 
   function serialized<T>(run: () => Promise<T>): Promise<T> {
@@ -278,8 +433,9 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     return owner[0] === panelId && now() <= owner[1].expiresAt;
   }
 
-  /** 고친 칸만 검사한다. 고치지 않은 칸은 다른 화면에서 들어온 그대로 둔다. */
+  /** 고친 칸만 검사한다. 고치지 않은 칸은 다른 화면에서 들어온 그대로 둔다. 문구에는 프로젝트 이름과 칸 이름을 앞에 둔다. */
   function validate(
+    project: Project,
     changes: Partial<SettingsValues>,
     prodText: string,
     edits: Record<string, string | null>,
@@ -288,19 +444,19 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     for (const key of TOOL_KEYS) {
       const value = changes[key];
       const error = value === undefined ? null : toolPathError(value.trim());
-      if (error !== null) fields[key] = `${TOOL_LABELS[key]}: ${error}`;
+      if (error !== null) fields[key] = `${project} ${TOOL_LABELS[key]}: ${error}`;
     }
     const dev = changes.devDatabases === undefined ? null : devSettingError(changes.devDatabases);
-    if (dev !== null) fields.devDatabases = `개발 DB 허용 목록 ${dev}`;
+    if (dev !== null) fields.devDatabases = `${project} 개발 DB 허용 목록 ${dev}`;
     if (changes.prodDatabases !== undefined) {
       const inline = inlinePasswordLine(changes.prodDatabases);
       const prod = parseProdSetting(changes.prodDatabases);
-      if (migrationPending) {
+      if (migrationPending[project]) {
         fields.prodDatabases = PENDING;
       } else if (inline !== null) {
-        fields.prodDatabases = `운영 DB 접속 ${inline}번째 줄: 비밀번호는 줄에 적지 말고 아래 비밀번호 칸에 입력하세요(주석 줄도 같습니다).`;
+        fields.prodDatabases = `${project} 운영 DB 접속 ${inline}번째 줄: 비밀번호는 줄에 적지 말고 아래 비밀번호 칸에 입력하세요(주석 줄도 같습니다).`;
       } else if (prod.error !== null) {
-        fields.prodDatabases = `운영 DB 접속 ${prod.error}`;
+        fields.prodDatabases = `${project} 운영 DB 접속 ${prod.error}`;
       }
     }
     const names = prodNames(prodText);
@@ -308,8 +464,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     const problems = entries.flatMap(([name, value]) => {
       if (value === null) return [];
       const problem = passwordProblem(value);
-      if (problem !== null) return [problem];
-      return names.includes(name) ? [] : ["운영 DB 접속 목록에 없는 JNDI 이름의 비밀번호는 저장하지 않습니다."];
+      if (problem !== null) return [`${name}: ${problem}`];
+      return names.includes(name) ? [] : [`${project} 운영 DB 접속 목록에 없는 JNDI 이름(${name})의 비밀번호는 저장하지 않습니다.`];
     });
     const problem =
       problems[0] ??
@@ -319,16 +475,19 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
           ? protection === "unavailable"
             ? UNAVAILABLE
             : UNKNOWN
-          : passwords === null
+          : passwords[project] === null
             ? UNREADABLE
-            : migrationPending
+            : migrationPending[project]
               ? PENDING
-              : null);
+              : project === LEGACY_PROJECT && vaultPending
+                ? VAULT_PENDING
+                : null);
     if (problem !== null) fields.passwords = problem;
     return fields;
   }
 
   type SaveInput = {
+    project: Project;
     changes: Partial<SettingsValues>;
     base: Partial<SettingsValues>;
     edits: Record<string, string | null>;
@@ -337,7 +496,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   };
 
   function parseSave(input: unknown): SaveInput | null {
-    if (!isRecord(input) || !isRecord(input.changes) || !isRecord(input.base) || !isRecord(input.passwords)) return null;
+    if (!isRecord(input) || !isProject(input.project)) return null;
+    if (!isRecord(input.changes) || !isRecord(input.base) || !isRecord(input.passwords)) return null;
     const { changes, base } = input;
     const keys = Object.keys(changes);
     if (!keys.every((key) => (EDITABLE_KEYS as readonly string[]).includes(key) && typeof changes[key] === "string")) return null;
@@ -348,6 +508,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     const pick = (record: Record<string, unknown>) =>
       Object.fromEntries(keys.map((key) => [key, record[key] as string])) as Partial<SettingsValues>;
     return {
+      project: input.project,
       changes: pick(changes),
       base: pick(base),
       edits: Object.fromEntries(edits) as Record<string, string | null>,
@@ -356,28 +517,32 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   }
 
   /** 설정 탭이 보는 값. 운영 접속은 비밀번호를 지운 글이다. */
-  const shownValue = (key: EditableKey, current: RawSettings) =>
-    key === "prodDatabases" ? stripProdPasswords(textOf(current[key])) : textOf(current[key]);
+  const shownValue = (project: Project, key: EditableKey, current: RawSettings) => {
+    const value = textOf(current[settingKey(project, key)]);
+    return key === "prodDatabases" ? stripProdPasswords(value) : value;
+  };
 
-  const CHANGED_ELSEWHERE = "고치는 동안 다른 화면에서 이 칸이 바뀌었습니다. 되돌리기로 새 값을 불러온 뒤 다시 고치세요.";
+  const changedElsewhere = (project: Project, key: EditableKey) =>
+    `고치는 동안 다른 화면에서 ${project} ${FIELD_LABELS[key]}이(가) 바뀌었습니다. 되돌리기로 새 값을 불러온 뒤 다시 고치세요.`;
 
-  async function write({ changes, base, edits, prodView }: SaveInput): Promise<SettingsReply> {
+  async function write({ project, changes, base, edits, prodView }: SaveInput): Promise<SettingsReply> {
     const current = await orca.settings.get();
+    const prodKey = settingKey(project, "prodDatabases");
     const changedKeys = Object.keys(changes) as EditableKey[];
     const fields: Partial<Record<SettingsField, string>> = {};
-    for (const key of changedKeys) if (shownValue(key, current) !== base[key]) fields[key] = CHANGED_ELSEWHERE;
+    for (const key of changedKeys) if (shownValue(project, key, current) !== base[key]) fields[key] = changedElsewhere(project, key);
     // 비밀번호는 칸을 그릴 때의 운영 접속에 붙인다. 그사이 다른 화면이 접속을 바꿨으면 붙이지 않는다.
-    const prodText = changes.prodDatabases ?? textOf(current.prodDatabases);
+    const prodText = changes.prodDatabases ?? textOf(current[prodKey]);
     if (Object.keys(edits).length > 0 && prodView !== stripProdPasswords(prodText)) {
-      fields.passwords = "비밀번호를 입력하는 동안 다른 화면에서 운영 DB 접속이 바뀌었습니다. 되돌리기로 새 값을 불러온 뒤 다시 입력하세요.";
+      fields.passwords = `비밀번호를 입력하는 동안 다른 화면에서 ${project} 운영 DB 접속이 바뀌었습니다. 되돌리기로 새 값을 불러온 뒤 다시 입력하세요.`;
     }
-    if (Object.keys(fields).length > 0) return refuse("SETTINGS_CONFLICT", "다른 화면에서 바뀐 칸이 있어 아무것도 저장하지 않았습니다.", fields);
-    const invalid = validate(changes, prodText, edits);
-    if (Object.keys(invalid).length > 0) return refuse("SETTINGS_INVALID", "형식이 틀린 칸이 있어 아무것도 저장하지 않았습니다.", invalid);
+    if (Object.keys(fields).length > 0) return refuse("SETTINGS_CONFLICT", `다른 화면에서 바뀐 ${project} 칸이 있어 아무것도 저장하지 않았습니다.`, fields);
+    const invalid = validate(project, changes, prodText, edits);
+    if (Object.keys(invalid).length > 0) return refuse("SETTINGS_INVALID", `${project}에 형식이 틀린 칸이 있어 아무것도 저장하지 않았습니다.`, invalid);
 
-    const before = passwords;
+    const before = passwords[project];
     let secretsChanged = false;
-    if (protection === "os-keyring" && before !== null && !migrationPending && (changes.prodDatabases !== undefined || Object.keys(edits).length > 0)) {
+    if (!secretsLocked(project) && before !== null && (changes.prodDatabases !== undefined || Object.keys(edits).length > 0)) {
       const targets = prodTargets(prodText);
       const parsed = parseProdSetting(prodText);
       // 형식이 맞는 목록에서 빠졌거나 대상이 바뀐 이름은 지운다. 목록 형식이 틀리면 남은 값을 지우지 않는다.
@@ -391,11 +556,11 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       }
       if (JSON.stringify(next) !== JSON.stringify(before)) {
         try {
-          await writePasswords(next);
+          await writePasswords(project, next);
           secretsChanged = true;
         } catch (error) {
-          log(`운영 비밀번호를 암호화 보관함에 저장하지 못했습니다(${codeOf(error)}).`);
-          return refuse("SECRET_WRITE_FAILED", "운영 비밀번호를 암호화 보관함에 저장하지 못해 아무것도 바꾸지 않았습니다.");
+          log(`${project} 운영 비밀번호를 암호화 보관함에 저장하지 못했습니다(${codeOf(error)}).`);
+          return refuse("SECRET_WRITE_FAILED", `${project} 운영 비밀번호를 암호화 보관함에 저장하지 못해 아무것도 바꾸지 않았습니다.`);
         }
       }
     }
@@ -403,25 +568,28 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     const restore = async () => {
       if (!secretsChanged || before === null) return;
       try {
-        await writePasswords(before);
+        await writePasswords(project, before);
       } catch (error) {
-        log(`보관함을 저장 전으로 되돌리지 못했습니다(${codeOf(error)}).`);
+        log(`${project} 보관함을 저장 전으로 되돌리지 못했습니다(${codeOf(error)}).`);
       }
     };
-    if (secretsChanged && textOf((await orca.settings.get()).prodDatabases) !== textOf(current.prodDatabases)) {
+    if (secretsChanged && textOf((await orca.settings.get())[prodKey]) !== textOf(current[prodKey])) {
       // 보관함에 쓰는 사이 다른 화면이 운영 접속을 바꿨다. 덮어쓰지 않는다.
       await restore();
-      return refuse("SETTINGS_CONFLICT", "다른 화면에서 바뀐 칸이 있어 아무것도 저장하지 않았습니다.", { prodDatabases: CHANGED_ELSEWHERE });
+      return refuse("SETTINGS_CONFLICT", `다른 화면에서 바뀐 ${project} 칸이 있어 아무것도 저장하지 않았습니다.`, {
+        prodDatabases: changedElsewhere(project, "prodDatabases"),
+      });
     }
     for (const key of changedKeys) {
       const next = isToolKey(key) ? changes[key]!.trim() : changes[key]!;
-      if (next === textOf(current[key])) continue;
+      const settingName = settingKey(project, key);
+      if (next === textOf(current[settingName])) continue;
       try {
-        await orca.settings.set(key, next);
+        await orca.settings.set(settingName, next);
       } catch (error) {
-        log(`설정을 저장하지 못했습니다(${key}, ${codeOf(error)}).`);
+        log(`설정을 저장하지 못했습니다(${settingName}, ${codeOf(error)}).`);
         await restore();
-        return refuse("SETTINGS_WRITE_FAILED", "설정을 저장하지 못했습니다. 일부 칸은 저장됐을 수 있으니 다시 확인하세요.");
+        return refuse("SETTINGS_WRITE_FAILED", `${project} 설정을 저장하지 못했습니다. 일부 칸은 저장됐을 수 있으니 다시 확인하세요.`);
       }
     }
     return { ok: true };

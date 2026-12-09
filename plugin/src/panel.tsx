@@ -7,6 +7,7 @@ import {
   Code,
   Collapsible,
   EmptyState,
+  Field,
   Heading,
   IconButton,
   Input,
@@ -15,6 +16,7 @@ import {
   ListItem,
   Row,
   Select,
+  Separator,
   Skeleton,
   Spinner,
   Stack,
@@ -60,6 +62,7 @@ import {
 } from "./protocol.ts";
 import {
   EDITABLE_KEYS,
+  FIELD_LABELS,
   PROD_FORMAT,
   DEV_FORMAT,
   TOOL_LABELS,
@@ -67,10 +70,12 @@ import {
   prodNames,
   prodTargets,
   stripProdPasswords,
+  type EditableKey,
   type SettingsField,
   type SettingsValues,
 } from "./settings-format.ts";
-import { TOOL_KEYS, type Phase } from "./contract.ts";
+import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
+import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
 type Origin = "card" | "list";
 
@@ -80,6 +85,8 @@ const snapshot = atom<RunnerSnapshot | null>(null);
 const failure = atom<string | null>(null);
 const sending = atom(false);
 const armedStop = atom<string | null>(null);
+/** 인스턴스 탭에서 누른 명령. 인스턴스 탭은 이 명령의 결과만 보이고, 다른 탭의 안내는 되풀이하지 않는다. */
+const listActions = atom<string[]>([]);
 
 type ArmedProd = { workspaceKey: string; kind: "start" | "restart"; instanceUuid: string | null; token: string; targets: string[] };
 const armedProd = atom<ArmedProd | null>(null);
@@ -97,17 +104,26 @@ type TabKey = (typeof TABS)[number];
 /** 마지막으로 본 탭. 이 플러그인의 다음 패널 실행에도 남는다. */
 const tab = atom<string>("runnerTab", "run", { persist: "plugin" });
 
-/** 설정 탭이 마지막으로 읽은 설정(운영 설정 글은 비밀번호를 지운 것)과 고치는 중인 값 */
-const baseline = atom<SettingsValues | null>(null);
-const drafts = atom<SettingsValues | null>(null);
-/** 칸마다 고치기 시작할 때의 값. 저장할 때 고친 칸만 이 값과 함께 보내, 다른 화면에서 바뀐 칸을 덮어쓰지 않는다. */
-const editBases = atom<Partial<SettingsValues>>({});
-/** 운영 JNDI 이름별 비밀번호 변경. 문자열은 새 비밀번호, null은 지우기다. 저장하면 비운다. */
-const passwordEdits = atom<Record<string, string | null>>({});
-const fieldErrors = atom<Partial<Record<SettingsField, string>>>({});
+/**
+ * 설정 탭의 프로젝트별 편집 상태. baseline은 마지막으로 읽은 설정(운영 설정 글은 비밀번호를 지운 것), draft는 고치는 중인 값,
+ * bases는 칸마다 고치기 시작할 때의 값(저장할 때 고친 칸만 이 값과 함께 보내 다른 화면에서 바뀐 칸을 덮어쓰지 않는다),
+ * passwords는 운영 JNDI 이름별 비밀번호 변경(문자열은 새 비밀번호, null은 지우기)이다. 프로젝트를 바꿔도 고친 값은 남는다.
+ */
+type ProjectForm = {
+  baseline: SettingsValues;
+  draft: SettingsValues;
+  bases: Partial<SettingsValues>;
+  passwords: Record<string, string | null>;
+};
+const forms = atom<Record<Project, ProjectForm> | null>(null);
+/** 설정 탭에서 고른 프로젝트. 고르지 않았으면 실행 탭에서 고른 작업트리의 프로젝트를 따른다. */
+const chosenProject = atom<Project | null>(null);
+const fieldErrors = atom<Partial<Record<Project, Partial<Record<SettingsField, string>>>>>({});
 const saveError = atom<string | null>(null);
 const saveNotice = atom<string | null>(null);
 const saving = atom(false);
+/** 설정 탭 구역을 사람이 펼치거나 접은 기록(`프로젝트:구역`). 없으면 문제가 있을 때만 펼친다. */
+const sectionOpen = atom<Record<string, boolean>>({});
 /** 저장 1단계를 보내고 worker가 이 패널에 저장 토큰을 보내기를 기다리는 요청 */
 let pendingSave: { requestId: string; payload: Omit<SettingsSave, "token"> } | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -146,18 +162,55 @@ const STATUS_TONES: Record<InstanceSummary["status"], Tone> = {
   unknown: "warning",
 };
 
-const PREFLIGHT_TONES: Record<DbPreflightStatus, Tone> = {
-  checking: "neutral",
-  dev_ready: "success",
-  prod_blocked: "danger",
-  context_missing: "warning",
-  config_issue: "warning",
-  cli_mismatch: "warning",
-  unknown: "warning",
+const STATUS_LABELS: Record<InstanceSummary["status"], string> = {
+  starting: "기동 중",
+  running: "실행 중",
+  degraded: "응답 이상",
+  failed: "실패",
+  stopped: "중지됨",
+  stale: "기록만 남음",
+  unknown: "확인 불가",
 };
 
 /** CLI가 기동을 거절할 것이 분명한 판정. 실행 중인 인스턴스의 중지·브라우저 열기는 막지 않는다. */
 const BLOCKS_START: ReadonlySet<DbPreflightStatus> = new Set(["prod_blocked", "context_missing", "cli_mismatch"]);
+
+/** 운영 DB 기동을 막는 판정. 운영 DB 차단 예정(prod_blocked)은 개발 기준 판정이라 운영 기동은 막지 않는다. */
+const BLOCKS_PROD_START: ReadonlySet<DbPreflightStatus> = new Set(["context_missing", "cli_mismatch"]);
+
+/** 카드의 마지막 오류 제목. 영문 코드는 본문 끝에 작게 보인다. */
+const ERROR_TITLES: Partial<Record<ErrorCode, string>> = {
+  BUILD_FAILED: "Gradle 빌드가 실패했습니다",
+  BUILD_TIMEOUT: "Gradle 빌드가 시간 안에 끝나지 않았습니다",
+  BUILD_OUTPUT_MISSING: "빌드 결과물을 찾지 못했습니다",
+  PORT_CONFLICT: "포트가 이미 사용 중입니다",
+  JVM_EXITED: "Tomcat이 기동 중에 꺼졌습니다",
+  CONTEXT_FAILED: "웹앱 컨텍스트가 시작하지 못했습니다",
+  JNDI_FAILED: "기본 JNDI 조회에 실패했습니다",
+  HEALTH_TIMEOUT: "Tomcat 준비 확인이 시간 안에 끝나지 않았습니다",
+  STAGING_FAILED: "배포 파일을 만들지 못했습니다",
+  RENDER_FAILED: "Tomcat 설정을 만들지 못했습니다",
+  STOP_TIMEOUT: "Tomcat이 시간 안에 멈추지 않았습니다",
+  PROD_DB_BLOCKED: "개발 DB가 아닌 접속이 있어 기동을 막았습니다",
+  MIXED_DB_BLOCKED: "개발·운영 DB 접속이 섞여 기동을 막았습니다",
+  URL_UNRECOGNIZED: "판정할 수 없는 DB 접속 형식이 있습니다",
+  CONFIG_MISSING: "필요한 설정이 빠져 있습니다",
+  CONFIG_INVALID: "설정 값이 올바르지 않습니다",
+  PROD_MODE_REQUIRED: "운영 DB로 실행 중인 인스턴스입니다",
+  INTERRUPTED: "기동이 중간에 멈췄습니다",
+};
+
+/** 오류 코드별로 어디를 보면 되는지 덧붙인다. */
+const ERROR_HINTS: Partial<Record<ErrorCode, string>> = {
+  BUILD_FAILED: "아래 '자세히'의 로그 폴더에서 build.log를 열어 원인을 확인하세요.",
+  BUILD_TIMEOUT: "아래 '자세히'의 로그 폴더에서 build.log를 열어 원인을 확인하세요.",
+  JVM_EXITED: "아래 '자세히'의 stdout 로그를 확인하세요.",
+  CONTEXT_FAILED: "아래 '자세히'의 stdout·catalina 로그를 확인하세요.",
+  JNDI_FAILED: "아래 '자세히'의 stdout·catalina 로그를 확인하세요.",
+  HEALTH_TIMEOUT: "아래 '자세히'의 stdout·catalina 로그를 확인하세요.",
+  PORT_CONFLICT: "잠시 뒤 다시 기동하세요. 다른 Tomcat이 같은 포트를 쓰면 중지하세요.",
+  PROD_MODE_REQUIRED: "'운영 DB로 재시작'을 쓰거나 중지한 뒤 다시 기동하세요.",
+};
 
 function messageOf(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, 1_000);
@@ -255,22 +308,33 @@ export function setup(ctx: PanelContext): () => void {
 
 const textOf = (value: JsonValue | undefined): string => (typeof value === "string" ? value : "");
 
-/** 설정을 다시 읽는다. 고치는 중이 아니면 입력 칸도 새 값으로 바꾼다. 운영 설정 글의 비밀번호는 패널에 싣지 않는다. */
+/** 한 프로젝트의 칸 값. 운영 설정 글의 비밀번호는 패널에 싣지 않는다. */
+function shownValues(values: Record<string, JsonValue>, project: Project): SettingsValues {
+  return Object.fromEntries(
+    EDITABLE_KEYS.map((key) => {
+      const value = textOf(values[settingKey(project, key)]);
+      return [key, key === "prodDatabases" ? stripProdPasswords(value) : value];
+    }),
+  ) as SettingsValues;
+}
+
+/** 설정을 다시 읽는다. 고치는 중이 아닌 칸은 새 값으로 바꾸고, 고치는 칸은 입력을 그대로 둔다. */
 async function loadSettings(): Promise<void> {
   try {
     const values = await settings.get();
+    const before = read(forms);
     const next = Object.fromEntries(
-      EDITABLE_KEYS.map((key) => [key, key === "prodDatabases" ? stripProdPasswords(textOf(values[key])) : textOf(values[key])]),
-    ) as SettingsValues;
-    // 고치지 않은 칸은 다른 화면에서 바뀐 새 값을 따르고, 고치는 칸은 입력을 그대로 둔다.
-    const editing = read(editBases);
-    const current = read(drafts);
-    const following = Object.fromEntries(
-      EDITABLE_KEYS.map((key) => [key, key in editing && current !== null ? current[key] : next[key]]),
-    ) as SettingsValues;
-    set(baseline, next);
-    set(drafts, following);
-    if (current !== null) dropMovedPasswords(current.prodDatabases, following.prodDatabases);
+      PROJECTS.map((project) => {
+        const baseline = shownValues(values, project);
+        const current = before?.[project];
+        if (current === undefined) return [project, { baseline, draft: baseline, bases: {}, passwords: {} }];
+        const draft = Object.fromEntries(
+          EDITABLE_KEYS.map((key) => [key, key in current.bases ? current.draft[key] : baseline[key]]),
+        ) as SettingsValues;
+        return [project, { ...current, baseline, draft, passwords: keptPasswords(project, current, draft) }];
+      }),
+    ) as Record<Project, ProjectForm>;
+    set(forms, next);
   } catch (error) {
     set(saveError, `설정을 읽지 못했습니다: ${messageOf(error)}`);
   }
@@ -280,73 +344,83 @@ async function loadSettings(): Promise<void> {
  * 다른 화면에서 운영 접속이 바뀌어 입력 칸이 새 글을 따르면, 접속 대상이 바뀐 이름의 비밀번호 입력(지우기 포함)은 버린다.
  * 이전 접속에 쓰려던 비밀번호가 새 접속에 저장되지 않게 한다. 사용자가 직접 고친 접속은 화면에 보이므로 입력을 둔다.
  */
-function dropMovedPasswords(before: string, after: string): void {
-  if (before === after) return;
-  const edits = read(passwordEdits);
-  const old = prodTargets(before);
-  const now = prodTargets(after);
-  const moved = Object.keys(edits).filter((name) => edits[name] !== "" && old.get(name) !== now.get(name));
-  if (moved.length === 0) return;
-  set(passwordEdits, Object.fromEntries(Object.entries(edits).filter(([name]) => !moved.includes(name))));
-  set(fieldErrors, {
-    ...read(fieldErrors),
-    passwords: `다른 화면에서 ${moved.join(", ")}의 운영 접속이 바뀌거나 목록에서 빠져 입력한 비밀번호를 지웠습니다. 바뀐 접속을 확인하고 필요하면 다시 입력하세요.`,
+function keptPasswords(project: Project, current: ProjectForm, draft: SettingsValues): Record<string, string | null> {
+  if (current.draft.prodDatabases === draft.prodDatabases) return current.passwords;
+  const old = prodTargets(current.draft.prodDatabases);
+  const now = prodTargets(draft.prodDatabases);
+  const moved = Object.keys(current.passwords).filter((name) => current.passwords[name] !== "" && old.get(name) !== now.get(name));
+  if (moved.length === 0) return current.passwords;
+  setFieldErrors(project, {
+    ...(read(fieldErrors)[project] ?? {}),
+    passwords: `다른 화면에서 ${project}의 ${moved.join(", ")} 운영 접속이 바뀌거나 목록에서 빠져 입력한 비밀번호를 지웠습니다. 바뀐 접속을 확인하고 필요하면 다시 입력하세요.`,
+  });
+  return Object.fromEntries(Object.entries(current.passwords).filter(([name]) => !moved.includes(name)));
+}
+
+function setFieldErrors(project: Project, fields: Partial<Record<SettingsField, string>>): void {
+  set(fieldErrors, { ...read(fieldErrors), [project]: fields });
+}
+
+function updateForm(project: Project, change: (form: ProjectForm) => ProjectForm): void {
+  const all = read(forms);
+  if (all === null) return;
+  set(forms, { ...all, [project]: change(all[project]) });
+  set(saveNotice, null);
+}
+
+function editSetting(project: Project, key: EditableKey, value: string): void {
+  updateForm(project, (form) => {
+    const bases = { ...form.bases };
+    if (!(key in bases)) bases[key] = form.baseline[key];
+    // 시작 값으로 되돌아오면 고치지 않은 칸으로 본다(다른 화면의 새 값을 다시 따른다).
+    if (bases[key] === value) delete bases[key];
+    return { ...form, bases, draft: { ...form.draft, [key]: value } };
   });
 }
 
-function editSetting(key: (typeof EDITABLE_KEYS)[number], value: string): void {
-  const current = read(drafts);
-  const loaded = read(baseline);
-  if (current === null || loaded === null) return;
-  const bases = { ...read(editBases) };
-  if (!(key in bases)) bases[key] = loaded[key];
-  // 시작 값으로 되돌아오면 고치지 않은 칸으로 본다(다른 화면의 새 값을 다시 따른다).
-  if (bases[key] === value) delete bases[key];
-  set(editBases, bases);
-  set(drafts, { ...current, [key]: value });
-  set(saveNotice, null);
-}
-
 /** 고친 칸과 그 칸을 고치기 시작할 때의 값 */
-function changedSettings(): { changes: Partial<SettingsValues>; base: Partial<SettingsValues> } {
-  const current = read(drafts);
-  const bases = read(editBases);
-  const keys = EDITABLE_KEYS.filter((key) => key in bases && current !== null && current[key] !== bases[key]);
+function changedSettings(form: ProjectForm): { changes: Partial<SettingsValues>; base: Partial<SettingsValues> } {
+  const keys = EDITABLE_KEYS.filter((key) => key in form.bases && form.draft[key] !== form.bases[key]);
   return {
-    changes: Object.fromEntries(keys.map((key) => [key, current![key]])),
-    base: Object.fromEntries(keys.map((key) => [key, bases[key]!])),
+    changes: Object.fromEntries(keys.map((key) => [key, form.draft[key]])),
+    base: Object.fromEntries(keys.map((key) => [key, form.bases[key]!])),
   };
 }
 
-function editPassword(name: string, value: string | null): void {
-  set(passwordEdits, { ...read(passwordEdits), [name]: value });
-  set(saveNotice, null);
+/** 저장할 비밀번호 변경. 비운 칸은 바꾸지 않는 것이다. 목록에서 뺀 이름의 새 비밀번호는 보내지 않는다. */
+function passwordChanges(form: ProjectForm): Record<string, string | null> {
+  const names = new Set(prodNames(form.draft.prodDatabases));
+  return Object.fromEntries(Object.entries(form.passwords).filter(([name, value]) => value === null || (value !== "" && names.has(name))));
 }
 
-function revertSettings(): void {
-  set(editBases, {});
-  set(drafts, read(baseline));
-  set(passwordEdits, {});
-  set(fieldErrors, {});
+/** 고친 칸 수(경로·목록 칸 + 비밀번호 칸) */
+function editedCount(form: ProjectForm): number {
+  return Object.keys(changedSettings(form).changes).length + Object.keys(passwordChanges(form)).length;
+}
+
+function editPassword(project: Project, name: string, value: string | null): void {
+  updateForm(project, (form) => ({ ...form, passwords: { ...form.passwords, [name]: value } }));
+}
+
+function revertSettings(project: Project): void {
+  updateForm(project, (form) => ({ ...form, draft: form.baseline, bases: {}, passwords: {} }));
+  setFieldErrors(project, {});
   set(saveError, null);
-  set(saveNotice, null);
 }
 
-/** 저장 1단계. worker가 이 패널에만 보낸 토큰(runner.settingsArmed)을 받으면 2단계(submitSettings)를 보낸다. */
-async function saveSettings(): Promise<void> {
-  const values = read(drafts);
-  if (values === null || read(saving)) return;
-  set(fieldErrors, {});
+/** 저장 1단계. worker가 이 패널에만 보낸 토큰(runner.settingsArmed)을 받으면 2단계(submitSettings)를 보낸다. 고른 프로젝트 몫만 저장한다. */
+async function saveSettings(project: Project): Promise<void> {
+  const form = read(forms)?.[project];
+  if (form === undefined || read(saving)) return;
+  setFieldErrors(project, {});
   set(saveError, null);
   set(saveNotice, null);
   set(saving, true);
   const requestId = `settings-${Date.now().toString(36)}-${(armCounter += 1)}`;
-  // 비운 칸은 바꾸지 않는 것이다. 목록에서 뺀 이름의 새 비밀번호는 보내지 않는다(worker가 그 이름의 보관값을 지운다).
-  const names = new Set(prodNames(values.prodDatabases));
-  const passwords = Object.fromEntries(
-    Object.entries(read(passwordEdits)).filter(([name, value]) => value === null || (value !== "" && names.has(name))),
-  );
-  pendingSave = { requestId, payload: { ...changedSettings(), passwords, prodView: values.prodDatabases } };
+  pendingSave = {
+    requestId,
+    payload: { project, ...changedSettings(form), passwords: passwordChanges(form), prodView: form.draft.prodDatabases },
+  };
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     if (pendingSave?.requestId !== requestId) return;
@@ -370,15 +444,15 @@ async function saveSettings(): Promise<void> {
 }
 
 async function submitSettings(token: string, payload: Omit<SettingsSave, "token">): Promise<void> {
+  const { project } = payload;
   try {
     const reply: SettingsReply = await plugin.request("runner.saveSettings", { token, ...payload });
     if (reply.ok) {
-      set(passwordEdits, {});
-      set(editBases, {});
+      updateForm(project, (form) => ({ ...form, bases: {}, passwords: {} }));
       await loadSettings();
-      set(saveNotice, "저장했습니다. 바뀐 설정으로 점검을 다시 돌립니다.");
+      set(saveNotice, `${project} 설정을 저장했습니다. 바뀐 설정으로 점검을 다시 돌립니다.`);
     } else {
-      set(fieldErrors, reply.fields ?? {});
+      setFieldErrors(project, reply.fields ?? {});
       set(saveError, reply.message);
     }
   } catch (error) {
@@ -397,12 +471,13 @@ async function load(name: "runner.snapshot" | "runner.refresh", input?: { opened
   }
 }
 
-async function send(request: () => Promise<ActionReply>): Promise<void> {
+async function send(request: () => Promise<ActionReply>, from: Origin = "card"): Promise<void> {
   set(sending, true);
   set(failure, null);
   try {
     const reply = await request();
     if (!reply.ok) set(failure, reply.message);
+    else if (from === "list") set(listActions, [...read(listActions).slice(-19), reply.actionId]);
   } catch (error) {
     set(failure, messageOf(error));
   } finally {
@@ -430,6 +505,12 @@ async function openUrl(url: string): Promise<void> {
   }
 }
 
+/** 실행 탭에서 설정 탭으로 간다. 그 작업트리의 프로젝트 설정을 연다. */
+function openSettings(project: Project): void {
+  set(chosenProject, project);
+  set(tab, "settings");
+}
+
 function targetOf({ workspaceKey, id, instanceUuid }: InstanceCore): ActionTarget {
   return { workspaceKey, instanceId: id, instanceUuid };
 }
@@ -451,7 +532,7 @@ function StopButton({ instance, from }: { instance: InstanceCore; from: Origin }
   const press = () => {
     if (!confirming) return arm(key);
     disarm();
-    return send(() => plugin.request("runner.stop", { ...targetOf(instance), from }));
+    return send(() => plugin.request("runner.stop", { ...targetOf(instance), from }), from);
   };
   return (
     <Button
@@ -471,19 +552,11 @@ function OpenButton({ instance, from }: { instance: InstanceCore; from: Origin }
   const url = instance.openableUrl === null ? null : openableUrlOf(instance.openableUrl, instance.httpPort);
   if (url === null) return null;
   return (
-    <Button
-      size="sm"
-      variant="outline"
-      icon="open-external"
-      onPress={() => openUrl(url)}
-    >
+    <Button size="sm" variant="outline" icon="open-external" onPress={() => openUrl(url)}>
       {from === "card" ? "브라우저 열기 ↗" : "브라우저"}
     </Button>
   );
 }
-
-/** 운영 DB 기동을 막는 판정. 운영 DB 차단 예정(prod_blocked)은 개발 기준 판정이라 운영 기동은 막지 않는다. */
-const BLOCKS_PROD_START: ReadonlySet<DbPreflightStatus> = new Set(["context_missing", "cli_mismatch"]);
 
 async function armProd(workspaceKey: string, kind: "start" | "restart", instanceUuid?: string): Promise<void> {
   set(failure, null);
@@ -518,19 +591,23 @@ function prodReady(list: ProdAllowlistView | null): boolean {
   return list !== null && list.error === null && list.count > 0;
 }
 
-type ControlsProps = { workspace: SelectedWorkspace; busy: boolean; prodList: ProdAllowlistView | null; prodSecrets: ProdSecretsView };
+/** 운영 접속 요약(`erp-ggfac 운영 접속 1/2`). 비밀번호가 보관함에 있는 건수/전체 건수다. */
+function prodSummary(project: Project, list: ProdAllowlistView | null, secrets: ProdSecretsView): string {
+  if (list === null) return `${project} 운영 접속 없음`;
+  if (list.error !== null) return `${project} 운영 접속 형식 오류`;
+  return `${project} 운영 접속 ${secrets.saved.filter(Boolean).length}/${list.count}`;
+}
 
-function Controls({ workspace, busy, prodList, prodSecrets }: ControlsProps) {
+type CardProps = { workspace: SelectedWorkspace; state: RunnerSnapshot; busy: boolean };
+
+/** 일반 개발 명령(기동·디버그 기동 또는 동기화·재시작·중지·브라우저). 운영 명령은 ProdControls로 떨어뜨려 둔다. */
+function Controls({ workspace, busy }: CardProps) {
   const { instance, workspaceKey } = workspace;
   const control = controlOf(instance, busy);
   const disabled = read(sending);
-  /** 보관함을 쓸 수 없거나 비밀번호가 없으면 운영 기동 버튼을 막는다. 이유는 설정 탭과 버튼 설명에 보인다. */
-  const secretBlocked = prodSecrets.blocked;
-  const prodTooltip = secretBlocked ?? undefined;
   if (control === "busy" || control === "unverified") return null;
   if (control === "start" || instance === null) {
     const blocked = disabled || BLOCKS_START.has(workspace.dbPreflight.status);
-    const prodBlocked = disabled || secretBlocked !== null || BLOCKS_PROD_START.has(workspace.dbPreflight.status);
     const start = (debug: boolean) => () => send(() => plugin.request("runner.start", { workspaceKey, debug }));
     return (
       <Row gap="xs" wrap>
@@ -540,30 +617,6 @@ function Controls({ workspace, busy, prodList, prodSecrets }: ControlsProps) {
         <Button size="sm" variant="outline" icon="bug" disabled={blocked} onPress={start(true)}>
           디버그 기동
         </Button>
-        {prodReady(prodList) ? (
-          <Button
-            size="sm"
-            variant="outline"
-            tone="danger"
-            icon="warning"
-            disabled={prodBlocked}
-            tooltip={prodTooltip}
-            onPress={() => armProd(workspaceKey, "start")}
-          >
-            운영 DB로 기동
-          </Button>
-        ) : null}
-        {instance?.prodDatabase && instance.stateReadable ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            icon="stop"
-            disabled={disabled}
-            onPress={() => send(() => plugin.request("runner.stop", { ...targetOf(instance), from: "card" }))}
-          >
-            운영 기록 정리
-          </Button>
-        ) : null}
       </Row>
     );
   }
@@ -571,38 +624,12 @@ function Controls({ workspace, busy, prodList, prodSecrets }: ControlsProps) {
   return (
     <Row gap="xs" wrap>
       {control === "serve" && !prod ? (
-        <Button
-          size="sm"
-          variant="outline"
-          icon="upload"
-          disabled={disabled}
-          onPress={() => send(() => plugin.request("runner.sync", targetOf(instance)))}
-        >
+        <Button size="sm" variant="outline" icon="upload" disabled={disabled} onPress={() => send(() => plugin.request("runner.sync", targetOf(instance)))}>
           동기화
         </Button>
       ) : null}
-      {prod ? (
-        prodReady(prodList) ? (
-          <Button
-            size="sm"
-            variant="outline"
-            tone="danger"
-            icon="refresh"
-            disabled={disabled || secretBlocked !== null}
-            tooltip={prodTooltip}
-            onPress={() => armProd(workspaceKey, "restart", instance.instanceUuid)}
-          >
-            운영 DB로 재시작
-          </Button>
-        ) : null
-      ) : (
-        <Button
-          size="sm"
-          variant="outline"
-          icon="refresh"
-          disabled={disabled}
-          onPress={() => send(() => plugin.request("runner.restart", targetOf(instance)))}
-        >
+      {prod ? null : (
+        <Button size="sm" variant="outline" icon="refresh" disabled={disabled} onPress={() => send(() => plugin.request("runner.restart", targetOf(instance)))}>
           재시작
         </Button>
       )}
@@ -612,13 +639,81 @@ function Controls({ workspace, busy, prodList, prodSecrets }: ControlsProps) {
   );
 }
 
+/**
+ * 운영 DB 명령(운영 DB로 기동·재시작, 운영 기록 정리). 일반 버튼과 구분선으로 떨어뜨리고 그 프로젝트의 운영 접속 요약을 붙인다.
+ * 운영 접속이 없거나 형식이 틀리면 보이지 않는다(이유는 위쪽 안내와 설정 탭에 있다).
+ */
+function ProdControls({ workspace, state, busy }: CardProps) {
+  const { instance, workspaceKey, erpType: project } = workspace;
+  const list = state.prodAllowlist[project];
+  const secrets = state.prodSecrets[project];
+  const control = controlOf(instance, busy);
+  const disabled = read(sending);
+  const tooltip = secrets.blocked ?? undefined;
+  if (control === "busy" || control === "unverified") return null;
+  const starting = control === "start" || instance === null;
+  const showStart = prodReady(list) && starting;
+  const showRestart = prodReady(list) && !starting && instance.prodDatabase;
+  const showCleanup = starting && instance !== null && instance.prodDatabase && instance.stateReadable;
+  if (!showStart && !showRestart && !showCleanup) return null;
+  return (
+    <Stack gap="xs">
+      <Separator />
+      <Row gap="xs" align="center" wrap>
+        {showStart ? (
+          <Button
+            size="sm"
+            variant="outline"
+            tone="danger"
+            icon="warning"
+            disabled={disabled || secrets.blocked !== null || BLOCKS_PROD_START.has(workspace.dbPreflight.status)}
+            tooltip={tooltip}
+            onPress={() => armProd(workspaceKey, "start")}
+          >
+            운영 DB로 기동
+          </Button>
+        ) : null}
+        {showRestart ? (
+          <Button
+            size="sm"
+            variant="outline"
+            tone="danger"
+            icon="refresh"
+            disabled={disabled || secrets.blocked !== null}
+            tooltip={tooltip}
+            onPress={() => armProd(workspaceKey, "restart", instance!.instanceUuid)}
+          >
+            운영 DB로 재시작
+          </Button>
+        ) : null}
+        {showCleanup ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="stop"
+            disabled={disabled}
+            onPress={() => send(() => plugin.request("runner.stop", { ...targetOf(instance!), from: "card" }))}
+          >
+            운영 기록 정리
+          </Button>
+        ) : null}
+        {prodReady(list) ? (
+          <Text muted size="xs">
+            {prodSummary(project, list, secrets)}
+          </Text>
+        ) : null}
+      </Row>
+    </Stack>
+  );
+}
+
 /** 운영 기동 2단계. 브라우저 dialog 없이 패널 안에서 한 번 더 누르게 한다. */
 function ProdConfirm({ workspace }: { workspace: SelectedWorkspace }) {
   const armed = read(armedProd);
   if (armed === null || armed.workspaceKey !== workspace.workspaceKey) return null;
   const verb = armed.kind === "start" ? "기동" : "재시작";
   return (
-    <Callout tone="danger" title={`운영 DB로 ${verb}할까요?`}>
+    <Callout tone="danger" title={`${workspace.erpType} 운영 DB로 ${verb}할까요?`}>
       <Stack gap="xs">
         <Text size="sm">운영으로 붙을 수 있는 대상:</Text>
         {armed.targets.map((target) => (
@@ -670,12 +765,12 @@ function Details({ instance }: { instance: CardInstance }) {
       <KeyValue
         label="접속 정보"
         items={[
-        { label: "HTTP", value: ports.http },
-        { label: "Shutdown", value: ports.shutdown },
-        { label: "JDWP", value: ports.jdwp ?? "꺼짐" },
-        { label: "PID", value: instance.pid ?? "-" },
-        { label: "DB", value: fitFact(instance.db) || "-" },
-        { label: "로그", value: fitFact(instance.logPath), code: true },
+          { label: "HTTP", value: ports.http },
+          { label: "Shutdown", value: ports.shutdown },
+          { label: "JDWP", value: ports.jdwp ?? "꺼짐" },
+          { label: "PID", value: instance.pid ?? "-" },
+          { label: "DB", value: fitFact(instance.db) || "-" },
+          { label: "로그", value: fitFact(instance.logPath), code: true },
         ]}
       />
     </Collapsible>
@@ -703,96 +798,110 @@ function Notice({ notice }: { notice: ActionNotice }) {
   );
 }
 
-function Preflight({ workspace }: { workspace: SelectedWorkspace }) {
-  const { status, label, detail } = workspace.dbPreflight;
+/** 영문 오류 코드. 제목은 한국어로 두고 코드는 본문 끝에 작게 둔다(문의·디버깅용). */
+function CodeTag({ code }: { code: string | null }) {
+  return code === null ? null : (
+    <Text muted size="xs">
+      {`오류 코드 ${code}`}
+    </Text>
+  );
+}
+
+function SettingsButton({ project }: { project: Project }) {
   return (
-    <Stack gap="xs">
-      <Row gap="xs" align="center" wrap>
-        <Badge tone={PREFLIGHT_TONES[status]}>{label}</Badge>
-        {detail === "" ? null : (
-          <Text muted size="sm">
-            {detail}
-          </Text>
-        )}
-      </Row>
-      {BLOCKS_START.has(status) ? (
-        <Callout tone="warning" title={label}>
-          <Text size="sm">CLI가 기동을 거절할 설정입니다. 설정을 고친 뒤 새로고침하세요.</Text>
+    <Row>
+      <Button size="xs" variant="outline" icon="settings" onPress={() => openSettings(project)}>
+        {`${project} 설정 열기`}
+      </Button>
+    </Row>
+  );
+}
+
+/**
+ * 버튼 위에 두는 문제 안내. 사전 진단의 차단·경고, 그 프로젝트의 운영 기동을 막는 이유, CLI 문제, 마지막 오류를 한곳에 모은다.
+ * 설정에서 고칠 문제면 「설정 열기」 버튼을 함께 둔다. 문제가 없으면 사전 진단 배지 한 줄만 보인다.
+ */
+function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: RunnerSnapshot }) {
+  const { dbPreflight: preflight, instance, erpType: project } = workspace;
+  const secrets = state.prodSecrets[project];
+  const list = state.prodAllowlist[project];
+  const quiet = preflight.status === "dev_ready" || preflight.status === "checking";
+  return (
+    <>
+      {state.cliError === null ? null : (
+        <Callout tone="warning" title="Tomcat Runner CLI를 쓸 수 없습니다">
+          <Text size="sm">{state.cliError}</Text>
+        </Callout>
+      )}
+      {quiet ? (
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={preflight.status === "dev_ready" ? "success" : "neutral"}>{preflight.label}</Badge>
+          {preflight.detail === "" ? null : (
+            <Text muted size="sm">
+              {preflight.detail}
+            </Text>
+          )}
+        </Row>
+      ) : (
+        <Callout tone={BLOCKS_START.has(preflight.status) ? "danger" : "warning"} title={preflight.title}>
+          <Stack gap="xs">
+            <Text size="sm">{preflight.detail}</Text>
+            <CodeTag code={preflight.code} />
+            {preflight.fix === "settings" ? <SettingsButton project={project} /> : null}
+          </Stack>
+        </Callout>
+      )}
+      {preflight.warnings.length === 0 ? null : (
+        <Callout tone="warning" title="DB 설정 경고">
+          <Stack gap="xs">
+            {preflight.warnings.map((warning) => (
+              <Text key={warning} size="sm">
+                {warning}
+              </Text>
+            ))}
+          </Stack>
+        </Callout>
+      )}
+      {list !== null && list.error !== null ? (
+        <Callout tone="warning" title={`${project} 운영 DB 접속 형식이 틀렸습니다`}>
+          <Stack gap="xs">
+            <Text size="sm">{`${list.error} 고치기 전에는 ${project} 운영 DB로 기동할 수 없습니다.`}</Text>
+            <SettingsButton project={project} />
+          </Stack>
+        </Callout>
+      ) : prodReady(list) && secrets.blocked !== null ? (
+        <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
+          <Stack gap="xs">
+            <Text size="sm">{secrets.blocked}</Text>
+            <SettingsButton project={project} />
+          </Stack>
         </Callout>
       ) : null}
-    </Stack>
+      {instance === null || instance.lastError === null ? null : (
+        <Callout tone="danger" title={ERROR_TITLES[instance.lastError.code] ?? "마지막 실행이 실패했습니다"}>
+          <Stack gap="xs">
+            <Text size="sm">{instance.lastError.message}</Text>
+            {ERROR_HINTS[instance.lastError.code] === undefined ? null : <Text size="sm">{ERROR_HINTS[instance.lastError.code]}</Text>}
+            <CodeTag code={instance.lastError.code} />
+          </Stack>
+        </Callout>
+      )}
+    </>
   );
 }
 
-function prodItem(list: ProdAllowlistView | null, secrets: ProdSecretsView): { label: string; value: string; ok: boolean } {
-  const label = "운영 DB 접속";
-  if (list === null) return { label, value: "없음 · 운영 DB로 기동하지 않음", ok: true };
-  if (list.error !== null) return { label, value: `형식 오류 · ${list.error}`, ok: false };
-  const saved = secrets.saved.filter(Boolean).length;
-  return {
-    label,
-    value: `${list.count}건 · 비밀번호 보관함 ${saved}/${list.count} · 운영 기동을 확인할 때만 CLI에 넘김`,
-    ok: secrets.blocked === null,
-  };
-}
-
-/** doctor의 점검 결과. 고치는 곳은 아래 설정 칸(Orca 설정의 플러그인 설정과 같은 값)과 팀 허용 목록 파일이다. */
-function Environment({ environment, prodList, prodSecrets }: { environment: EnvironmentView; prodList: ProdAllowlistView | null; prodSecrets: ProdSecretsView }) {
-  const { paths, allowlist, ignored } = environment;
-  const prod = prodItem(prodList, prodSecrets);
-  const unresolved = paths.filter(({ ok }) => !ok);
-  return (
-    <Stack gap="xs">
-      <KeyValue
-        label="실행 환경 점검"
-        items={[...paths, allowlist, prod].map(({ label, value, ok }) => ({
-          label,
-          value: fitFact(value),
-          tone: ok ? undefined : "warning",
-          code: ok,
-        }))}
-      />
-      {unresolved.length === 0 ? null : (
-        <Callout tone="warning" title="경로를 지정하세요">
-          <Text size="sm">
-            {`${unresolved.map(({ label }) => label).join(", ")} 경로를 정하지 못해 기동할 수 없습니다. 아래 경로 칸에 절대 경로를 입력하고 저장하세요.`}
-          </Text>
-        </Callout>
-      )}
-      {ignored.length === 0 ? null : (
-        <Callout tone="warning" title="개발 DB 허용 목록이 여러 곳에 있음">
-          <Text size="sm">
-            {`${ignored.join("·")}의 개발 DB 허용 목록은 쓰지 않습니다(우선순위: 플러그인 설정 → allowed-dev-databases.json → config.json). 혼동하지 않도록 쓰지 않는 쪽을 지우세요.`}
-          </Text>
-        </Callout>
-      )}
-      {allowlist.ok ? null : (
-        <Callout tone="warning" title="개발 DB 허용 목록 확인">
-          <Text size="sm">
-            아래 개발 DB 허용 목록에 입력하고 저장하거나, 팀에서 받은 allowed-dev-databases.json을 .orca-tomcat-runner 폴더에 넣은 뒤 다시 점검하세요.
-          </Text>
-        </Callout>
-      )}
-      {prodList === null || prodList.error === null ? null : (
-        <Callout tone="warning" title="운영 DB 접속 확인">
-          <Text size="sm">{`아래 운영 DB 접속을 고치기 전에는 운영 DB로 기동할 수 없습니다. ${prod.value}`}</Text>
-        </Callout>
-      )}
-    </Stack>
-  );
-}
-
-/** 실행 탭의 카드. 상태·URL·명령만 두고 포트·PID·DB·로그는 "자세히"에 접는다. 운영·오류·CLI 경고는 접지 않는다. */
+/** 실행 탭의 카드. 상태 → 문제·결과 안내 → 일반 명령 → (구분선) 운영 명령 → 자세히 순서다. */
 function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: RunnerSnapshot }) {
   const { instance, workspaceKey } = workspace;
   const mine = (entry: { workspaceKey: string }) => entry.workspaceKey === workspaceKey;
   const action = state.pending.find(mine);
   const status = instance?.status ?? "stopped";
+  const busy = action !== undefined;
   return (
-    <Card title={workspace.displayName} description={[workspace.branch, workspace.erpType].filter(Boolean).join(" · ")}>
+    <Card title={workspace.displayName} description={[workspace.erpType, workspace.branch].filter(Boolean).join(" · ")}>
       <Stack gap="sm">
         <Row gap="xs" align="center" wrap>
-          <Badge tone={STATUS_TONES[status]}>{status}</Badge>
+          <Badge tone={STATUS_TONES[status]}>{STATUS_LABELS[status]}</Badge>
           {prodLive(instance) ? <Badge tone="danger">운영 DB</Badge> : null}
           {instance === null || instance.stateReadable ? null : <Badge tone="warning">조회 실패</Badge>}
           <Progress instance={instance} action={action} />
@@ -810,88 +919,91 @@ function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: Ru
             <Text size="sm">저장·삭제하거나 로그인하면 운영 데이터가 바뀝니다. 조회 확인이 끝나면 바로 중지하세요.</Text>
           </Callout>
         ) : null}
-        <Preflight workspace={workspace} />
-        <Controls workspace={workspace} busy={action !== undefined} prodList={state.prodAllowlist} prodSecrets={state.prodSecrets} />
-        {prodReady(state.prodAllowlist) && state.prodSecrets.blocked !== null ? (
-          <Text muted size="xs">
-            운영 DB 기동을 막았습니다. 이유는 설정 탭에서 확인하세요.
-          </Text>
-        ) : null}
-        <ProdConfirm workspace={workspace} />
-        {state.cliError === null ? null : (
-          <Callout tone="warning" title="CLI를 쓸 수 없음">
-            <Text size="sm">{state.cliError}</Text>
-          </Callout>
-        )}
+        <Problems workspace={workspace} state={state} />
         {state.notices.filter(mine).map((notice) => (
           <Notice key={notice.actionId} notice={notice} />
         ))}
-        {instance === null || instance.lastError === null ? null : (
-          <Callout tone="danger" title={`마지막 오류 ${instance.lastError.code}`}>
-            <Text size="sm">{instance.lastError.message}</Text>
-          </Callout>
-        )}
+        <Controls workspace={workspace} state={state} busy={busy} />
+        <ProdControls workspace={workspace} state={state} busy={busy} />
+        <ProdConfirm workspace={workspace} />
         {instance === null ? null : <Details instance={instance} />}
       </Stack>
     </Card>
   );
 }
 
-const OPEN_ONE = "Orca에서 erp-gg 작업트리를 열면 여기서 고를 수 있습니다.";
+const OPEN_ONE = "Orca에서 erp-gg 또는 erp-ggfac 작업트리를 열면 여기서 고를 수 있습니다.";
 
-function whyEmpty(active: ActiveWorkspace): string {
+function whyEmpty(state: RunnerSnapshot): string {
+  const { active } = state;
+  const later =
+    state.unsupportedWorkspaces.length === 0
+      ? ""
+      : ` 열린 ${state.unsupportedWorkspaces.map(({ project }) => project).filter((value, at, all) => all.indexOf(value) === at).join(", ")} 작업트리는 아직 지원하지 않습니다(다음 단계).`;
   switch (active.kind) {
     case "non-erp":
-      return `${active.displayName}: 지원하는 ERP 워크트리가 아닙니다. ${OPEN_ONE}`;
+      return `${active.displayName}: 지원하는 ERP 워크트리가 아닙니다. ${OPEN_ONE}${later}`;
+    case "later":
+      return `${active.displayName}: 이 프로젝트는 아직 지원하지 않습니다(다음 단계). ${OPEN_ONE}`;
     case "remote":
-      return `${active.displayName}: 원격·WSL 작업공간에서는 기동할 수 없습니다. ${OPEN_ONE}`;
+      return `${active.displayName}: 원격·WSL 작업공간에서는 기동할 수 없습니다. ${OPEN_ONE}${later}`;
     case "truncated":
-      return `작업공간 목록이 잘려 로컬 ERP 작업트리를 찾지 못했습니다. ${OPEN_ONE}`;
+      return `작업공간 목록이 잘려 로컬 ERP 작업트리를 찾지 못했습니다. ${OPEN_ONE}${later}`;
     case "erp":
     case "none":
-      return OPEN_ONE;
+      return `${OPEN_ONE}${later}`;
   }
 }
 
-/**
- * 프로젝트별 묶음. 지금 지원하는 ERP는 erp-gg 하나라 묶음도 하나다. erp-ggfac·erp-dcode를 지원하면
- * projectOf가 항목의 ERP 종류를 돌려주고, 작업트리 선택기와 인스턴스 목록이 같은 묶음 머리를 쓴다.
- */
-const SUPPORTED_PROJECT = "erp-gg";
-const projectOf = (_item: unknown): string => SUPPORTED_PROJECT;
-
-function byProject<T>(items: readonly T[]): { project: string; items: T[] }[] {
-  const groups = new Map<string, T[]>();
-  for (const item of items) {
-    const project = projectOf(item);
-    groups.set(project, [...(groups.get(project) ?? []), item]);
-  }
-  return [...groups].map(([project, grouped]) => ({ project, items: grouped }));
+/** 프로젝트별 묶음. 프로젝트 순서는 지원 목록 순서다. */
+function byProject<T extends { erpType: Project }>(items: readonly T[]): { project: Project; items: T[] }[] {
+  return PROJECTS.map((project) => ({ project, items: items.filter((item) => item.erpType === project) })).filter(
+    ({ items: grouped }) => grouped.length > 0,
+  );
 }
 
 /** 선택기는 들여쓰기를 그리지 못해 프로젝트 머리를 고를 수 없는 옵션으로 두고, 작업트리 이름 앞에 넓은 빈칸을 둔다. */
 const INDENT = "\u3000";
 
 function Picker({ state, selected }: { state: RunnerSnapshot; selected: SelectedWorkspace }) {
-  const omitted = state.workspacesTotal - state.workspaces.length;
-  const options = byProject(state.workspaces).flatMap(({ project, items }) => [
-    { value: `project:${project}`, label: project, disabled: true },
-    ...items.map(({ workspaceKey, label }) => ({ value: workspaceKey, label: `${INDENT}${label}` })),
-  ]);
+  const later = state.unsupportedWorkspaces;
+  const laterProjects = later.map(({ project }) => project).filter((value, at, all) => all.indexOf(value) === at);
+  const options = [
+    ...byProject(state.workspaces).flatMap(({ project, items }) => [
+      { value: `project:${project}`, label: project, disabled: true },
+      ...items.map(({ workspaceKey, label }) => ({ value: workspaceKey, label: `${INDENT}${label}` })),
+    ]),
+    // 아직 지원하지 않는 프로젝트는 보이되 고를 수 없게 둔다. 왜 못 띄우는지 머리에 적는다.
+    ...laterProjects.flatMap((project) => [
+      { value: `project:${project}`, label: `${project} (아직 지원하지 않음)`, disabled: true },
+      ...later
+        .filter((entry) => entry.project === project)
+        .map(({ label }, index) => ({ value: `later:${project}:${index}`, label: `${INDENT}${label}`, disabled: true })),
+    ]),
+  ];
   return (
-    <Stack gap="xs">
-      <Select
-        label="로컬 ERP 작업트리"
-        value={selected.workspaceKey}
-        options={options}
-        onChange={(workspaceKey) => void choose(workspaceKey)}
-      />
+    <Box grow>
+      <Select label="로컬 ERP 작업트리" labelHidden value={selected.workspaceKey} options={options} onChange={(workspaceKey) => void choose(workspaceKey)} />
+    </Box>
+  );
+}
+
+function PickerNotes({ state }: { state: RunnerSnapshot }) {
+  const omitted = state.workspacesTotal - state.workspaces.length;
+  const later = state.unsupportedWorkspaces;
+  return (
+    <>
       {omitted <= 0 ? null : (
         <Text muted size="xs">
           {`외 ${omitted}개는 선택기에 싣지 못했습니다.`}
         </Text>
       )}
-    </Stack>
+      {later.length === 0 ? null : (
+        <Text muted size="xs">
+          {`${later.map(({ project }) => project).filter((value, at, all) => all.indexOf(value) === at).join(", ")} 작업트리 ${later.length}개는 아직 지원하지 않아 고를 수 없습니다. ${UNSUPPORTED_PROJECTS[later[0]!.project] ?? ""}`}
+        </Text>
+      )}
+    </>
   );
 }
 
@@ -913,26 +1025,29 @@ function ListWarnings({ state }: { state: RunnerSnapshot }) {
 }
 
 function RefreshButton({ label = "새로고침" }: { label?: string }) {
-  return (
-    <Button size="xs" variant="ghost" icon="refresh" onPress={() => load("runner.refresh")}>
-      {label}
-    </Button>
-  );
+  return <IconButton icon="refresh" label={label} size="sm" variant="ghost" onPress={() => load("runner.refresh")} />;
 }
 
 function Current({ state }: { state: RunnerSnapshot }): OrcaNode {
   const { selected } = state;
   return (
     <Stack gap="sm">
-      <Row justify="end">
-        <RefreshButton />
-      </Row>
-      <ListWarnings state={state} />
       {selected === null ? (
-        <EmptyState icon="rocket" title="열려 있는 로컬 ERP 작업트리가 없습니다" description={whyEmpty(state.active)} />
+        <>
+          <Row justify="end">
+            <RefreshButton />
+          </Row>
+          <ListWarnings state={state} />
+          <EmptyState icon="rocket" title="열려 있는 로컬 ERP 작업트리가 없습니다" description={whyEmpty(state)} />
+        </>
       ) : (
         <>
-          <Picker state={state} selected={selected} />
+          <Row gap="xs" align="center">
+            <Picker state={state} selected={selected} />
+            <RefreshButton />
+          </Row>
+          <PickerNotes state={state} />
+          <ListWarnings state={state} />
           <ErpCard workspace={selected} state={state} />
         </>
       )}
@@ -968,23 +1083,25 @@ function cancelRemove(): void {
   set(armedRemove, null);
 }
 
+/** 인스턴스 한 줄. 배지는 상태와 한 가지 보조 표시(운영 DB, 정리 대상·용량 또는 작업트리 없음, 조회 실패)로 줄인다. */
 function InstanceRow({ instance, action }: { instance: InstanceSummary; action: PendingAction | undefined }) {
   const control = controlOf(instance, action !== undefined);
   const stoppable = control === "serve" || control === "stop-only";
   const cleanable = instance.cleanupCandidate && control === "start";
+  const extra: [string, Tone] | null = !instance.stateReadable
+    ? ["조회 실패", "warning"]
+    : prodLive(instance)
+      ? ["운영 DB", "danger"]
+      : instance.cleanupCandidate
+        ? [`정리 대상 · ${sizeText(instance)}`, "accent"]
+        : instance.workspaceMissing
+          ? ["작업트리 없음", "warning"]
+          : null;
   return (
     <ListItem title={instance.workspaceName} description={`:${instance.httpPort} · ${instance.displayPath}`}>
       <Row gap="xs" align="center" wrap>
-        <Badge tone={STATUS_TONES[instance.status]}>{instance.status}</Badge>
-        {prodLive(instance) ? <Badge tone="danger">운영 DB</Badge> : null}
-        {instance.stateReadable ? null : <Badge tone="warning">조회 실패</Badge>}
-        {instance.workspaceMissing ? <Badge tone="warning">워크트리 없음</Badge> : null}
-        {instance.cleanupCandidate ? <Badge tone="accent">정리 대상</Badge> : null}
-        {instance.cleanupCandidate ? (
-          <Text muted size="sm">
-            {sizeText(instance)}
-          </Text>
-        ) : null}
+        <Badge tone={STATUS_TONES[instance.status]}>{STATUS_LABELS[instance.status]}</Badge>
+        {extra === null ? null : <Badge tone={extra[1]}>{extra[0]}</Badge>}
         {action?.kind === "remove" ? <Spinner label="정리하는 중" /> : null}
         {control === "serve" ? <OpenButton instance={instance} from="list" /> : null}
         {stoppable ? <StopButton instance={instance} from="list" /> : null}
@@ -1013,7 +1130,7 @@ function RemoveConfirm({ instances }: { instances: InstanceSummary[] }) {
     if (!final) return arm(key);
     cancelRemove();
     const { workspaceKey, instanceId, instanceUuid, token } = armed;
-    return send(() => plugin.request("runner.remove", { workspaceKey, instanceId, instanceUuid, removeToken: token }));
+    return send(() => plugin.request("runner.remove", { workspaceKey, instanceId, instanceUuid, removeToken: token }), "list");
   };
   return (
     <Callout tone="danger" title="인스턴스 폴더를 지울까요?">
@@ -1027,9 +1144,7 @@ function RemoveConfirm({ instances }: { instances: InstanceSummary[] }) {
         <Text size="sm">
           이 인스턴스의 폴더(배포 사본, Tomcat 설정, 로그)만 지웁니다. 작업트리와 다른 인스턴스는 건드리지 않고, 지운 폴더는 되돌릴 수 없습니다.
         </Text>
-        {armed.prodDatabase ? (
-          <Text size="sm">운영 DB로 떴던 기록입니다. 폴더 안에 남은 운영 접속 설정도 함께 지워집니다.</Text>
-        ) : null}
+        {armed.prodDatabase ? <Text size="sm">운영 DB로 떴던 기록입니다. 폴더 안에 남은 운영 접속 설정도 함께 지워집니다.</Text> : null}
         <Row gap="xs" wrap>
           <Button size="sm" tone="danger" icon="delete" variant={final ? "solid" : "outline"} disabled={read(sending)} onPress={press}>
             {final ? "정말 지우기" : "폴더 지우기"}
@@ -1043,7 +1158,7 @@ function RemoveConfirm({ instances }: { instances: InstanceSummary[] }) {
   );
 }
 
-/** 패널 위쪽의 정리 대상 합계. 행을 자르기 전 전체에서 센 값이다. */
+/** 제목 아래의 정리 대상 합계. 행을 자르기 전 전체에서 센 값이다. */
 function CleanupSummary({ cleanup }: { cleanup: CleanupTotals }) {
   if (cleanup.count === 0) return null;
   const { count, bytes, measuring, unknown } = cleanup;
@@ -1056,57 +1171,75 @@ function CleanupSummary({ cleanup }: { cleanup: CleanupTotals }) {
       : `${formatBytes(bytes)}${excluded.length === 0 ? "" : ` (${excluded.join("·")} 제외)`}`;
   return (
     <Callout tone="neutral" title={`정리 대상 ${cleanup.count}개 · ${size}`}>
-      <Text size="sm">작업트리가 삭제되고 Tomcat이 중지된 인스턴스의 폴더입니다. 아래 인스턴스 목록의 정리 버튼으로 하나씩 지울 수 있습니다.</Text>
+      <Text size="sm">작업트리가 지워지고 중지된 인스턴스입니다. 아래 줄의 정리 버튼으로 하나씩 지웁니다.</Text>
     </Callout>
   );
 }
 
+/** 인스턴스 탭. 제목 → 정리 합계 → 이 탭에서 누른 명령의 결과 → 프로젝트별 묶음(실제 erpType 기준) 순서다. */
 function Instances({ state }: { state: RunnerSnapshot }) {
   const { instances, pending, notices, invalidStates, readError, totals } = state;
   const omitted = totals.instances - instances.length;
-  // 목록에서 누른 명령의 결과도 이 탭에서 보이게, 고른 작업트리의 안내까지 모두 보인다.
-  const elsewhere = notices;
+  const mine = new Set(read(listActions));
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
         <Heading level={3}>{`인스턴스 ${totals.instances} · 실행 중 ${totals.active}`}</Heading>
         <RefreshButton />
       </Row>
+      <CleanupSummary cleanup={state.cleanup} />
       {readError === null ? null : (
         <Callout tone="warning" title="상태를 확인하지 못함">
           <Text size="sm">{`${readError} 확인되지 않은 인스턴스는 마지막 상태로 보입니다.`}</Text>
         </Callout>
       )}
-      {elsewhere.map((notice) => (
-        <Notice key={notice.actionId} notice={notice} />
-      ))}
+      {notices
+        .filter((notice) => mine.has(notice.actionId))
+        .map((notice) => (
+          <Notice key={notice.actionId} notice={notice} />
+        ))}
       <RemoveConfirm instances={instances} />
       {instances.length === 0 ? (
         <Text muted size="sm">
           기동한 인스턴스가 없습니다.
         </Text>
       ) : (
-        byProject(instances).map(({ project, items }) => (
-          <Stack key={project} gap="xs">
-            <Text size="sm" weight="semibold">
-              {project}
-            </Text>
-            <Box direction="row" gap="sm">
-              <Box width={8} shrink={false} />
-              <Box grow>
-                <List label={`${project} Tomcat 인스턴스`}>
-                  {items.map((instance) => (
-                    <InstanceRow
-                      key={instance.id}
-                      instance={instance}
-                      action={pending.find(({ workspaceKey }) => workspaceKey === instance.workspaceKey)}
-                    />
-                  ))}
-                </List>
-              </Box>
-            </Box>
-          </Stack>
-        ))
+        PROJECTS.map((project) => {
+          const items = instances.filter((instance) => instance.erpType === project);
+          const running = items.filter(isActive).length;
+          return (
+            <Stack key={project} gap="xs">
+              <Row gap="xs" align="center">
+                <Text size="sm" weight="semibold">
+                  {project}
+                </Text>
+                {items.length === 0 ? (
+                  <Text muted size="xs">
+                    인스턴스 없음
+                  </Text>
+                ) : (
+                  <Badge tone={running > 0 ? "success" : "neutral"}>{`실행 중 ${running}`}</Badge>
+                )}
+              </Row>
+              {items.length === 0 ? null : (
+                <Box direction="row" gap="sm">
+                  <Box width={8} shrink={false} />
+                  <Box grow>
+                    <List label={`${project} Tomcat 인스턴스`}>
+                      {items.map((instance) => (
+                        <InstanceRow
+                          key={instance.id}
+                          instance={instance}
+                          action={pending.find(({ workspaceKey }) => workspaceKey === instance.workspaceKey)}
+                        />
+                      ))}
+                    </List>
+                  </Box>
+                </Box>
+              )}
+            </Stack>
+          );
+        })
       )}
       {omitted === 0 ? null : (
         <Text muted size="xs">
@@ -1123,25 +1256,14 @@ function Instances({ state }: { state: RunnerSnapshot }) {
 }
 
 const PATH_HINTS: Record<(typeof TOOL_KEYS)[number], string> = {
-  tomcatHome: "비우면 자동 탐지 (C:\\Program Files\\Apache Software Foundation\\Tomcat 7.*)",
-  jdk8Home: "비우면 자동 탐지 (C:\\Program Files\\Java\\jdk1.8*)",
-  gradleJdkHome: "비우면 자동 탐지 (사용자 폴더의 .jdks, Eclipse Adoptium jdk-17*)",
-  websquareHome: "비우면 config.json 값 (자동 탐지하지 않음)",
+  tomcatHome: "비우면 자동 탐지 (Tomcat 7.*)",
+  jdk8Home: "비우면 자동 탐지 (jdk1.8*)",
+  gradleJdkHome: "비우면 자동 탐지 (.jdks, jdk-17*)",
+  websquareHome: "자동 탐지하지 않음",
 };
 
-function FieldError({ field }: { field: SettingsField }) {
-  const message = read(fieldErrors)[field];
-  if (message === undefined) return null;
-  return (
-    <Text tone="danger" size="xs">
-      {message}
-    </Text>
-  );
-}
-
 /** 운영 JNDI 이름 하나의 비밀번호 칸. 저장된 비밀번호는 다시 보이지 않고 저장 여부만 보인다. */
-function PasswordRow({ name, saved, usable, busy }: { name: string; saved: boolean; usable: boolean; busy: boolean }) {
-  const edit = read(passwordEdits)[name];
+function PasswordRow({ project, name, saved, edit, usable, busy }: { project: Project; name: string; saved: boolean; edit: string | null | undefined; usable: boolean; busy: boolean }) {
   const [label, tone]: [string, Tone] =
     edit === null
       ? ["지울 예정", "warning"]
@@ -1161,22 +1283,22 @@ function PasswordRow({ name, saved, usable, busy }: { name: string; saved: boole
       <Row gap="xs" align="center" wrap>
         <Box grow>
           <Input
-            label={`${name} 비밀번호`}
+            label={`${project} ${name} 비밀번호`}
             labelHidden
             type="password"
             value={typeof edit === "string" ? edit : ""}
             placeholder={saved ? "바꾸려면 새 비밀번호 입력" : "비밀번호 입력"}
             disabled={!usable || busy}
-            onChange={(value) => editPassword(name, value)}
+            onChange={(value) => editPassword(project, name, value)}
           />
         </Box>
         {saved && edit !== null ? (
-          <Button size="xs" variant="ghost" tone="danger" icon="delete" disabled={!usable || busy} onPress={() => editPassword(name, null)}>
+          <Button size="xs" variant="ghost" tone="danger" icon="delete" disabled={!usable || busy} onPress={() => editPassword(project, name, null)}>
             지우기
           </Button>
         ) : null}
         {edit === null ? (
-          <Button size="xs" variant="ghost" disabled={busy} onPress={() => editPassword(name, "")}>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={() => editPassword(project, name, "")}>
             지우기 취소
           </Button>
         ) : null}
@@ -1191,10 +1313,122 @@ function savedNames(saved: string, secrets: ProdSecretsView): Set<string> {
   return new Set(entries.filter((_, index) => secrets.saved[index] === true).map(({ name }) => name));
 }
 
-function SettingsForm({ state }: { state: RunnerSnapshot }) {
-  const current = read(drafts);
-  const loaded = read(baseline);
-  if (current === null || loaded === null) {
+/** 설정 탭에서 볼 프로젝트. 고르지 않았으면 실행 탭에서 고른 작업트리의 프로젝트, 그것도 없으면 erp-gg다. */
+function projectShown(state: RunnerSnapshot): Project {
+  return read(chosenProject) ?? state.selected?.erpType ?? LEGACY_PROJECT;
+}
+
+/** 이 프로젝트의 점검 결과. 실행 탭에서 고른 작업트리가 이 프로젝트일 때만 있다. */
+function environmentFor(state: RunnerSnapshot, project: Project): EnvironmentView | null {
+  return state.selected?.erpType === project ? state.selected.environment : null;
+}
+
+type ProjectProblems = { paths: number; dev: boolean; prod: boolean; check: boolean };
+
+/** 프로젝트의 문제 요약. 점검 결과(그 프로젝트 작업트리를 골랐을 때)와 설정·운영 요약에서 센다. */
+function problemsOf(state: RunnerSnapshot, project: Project, form: ProjectForm | undefined): ProjectProblems {
+  const environment = environmentFor(state, project);
+  const list = state.prodAllowlist[project];
+  const secrets = state.prodSecrets[project];
+  const devMissing = project !== LEGACY_PROJECT && form !== undefined && form.baseline.devDatabases.trim() === "";
+  return {
+    paths: environment?.paths.filter(({ ok }) => !ok).length ?? 0,
+    dev: devMissing || (environment !== null && !environment.allowlist.ok),
+    prod: (list !== null && list.error !== null) || (prodReady(list) && secrets.blocked !== null),
+    check: environment !== null && (environment.ignored.length > 0 || state.selected?.dbPreflight.fix === "settings"),
+  };
+}
+
+/** 프로젝트 고르기에 붙이는 상태 요약(`erp-gg 문제 없음`, `erp-ggfac 운영 1/2`) */
+function projectLabel(state: RunnerSnapshot, project: Project, form: ProjectForm | undefined): string {
+  const found = problemsOf(state, project, form);
+  const list = state.prodAllowlist[project];
+  const parts = [
+    ...(found.paths > 0 ? [`경로 ${found.paths}곳`] : []),
+    ...(found.dev ? ["개발 DB 없음"] : []),
+    ...(list === null ? [] : list.error !== null ? ["운영 형식 오류"] : found.prod ? [`운영 ${state.prodSecrets[project].saved.filter(Boolean).length}/${list.count}`] : []),
+  ];
+  const edited = form === undefined ? 0 : editedCount(form);
+  return `${project} · ${parts.length === 0 ? "문제 없음" : parts.join(" · ")}${edited === 0 ? "" : ` · 고침 ${edited}`}`;
+}
+
+function isOpen(project: Project, section: string, problem: boolean): boolean {
+  return read(sectionOpen)[`${project}:${section}`] ?? problem;
+}
+
+function toggle(project: Project, section: string, open: boolean): void {
+  set(sectionOpen, { ...read(sectionOpen), [`${project}:${section}`]: open });
+}
+
+/** doctor의 점검 결과(읽기만). 고르기 한 프로젝트의 작업트리를 실행 탭에서 골랐을 때만 있다. */
+function CheckSection({ state, project, problem }: { state: RunnerSnapshot; project: Project; problem: boolean }) {
+  const environment = environmentFor(state, project);
+  const list = state.prodAllowlist[project];
+  const secrets = state.prodSecrets[project];
+  if (environment === null) {
+    return (
+      <Text muted size="sm">
+        {state.selected?.erpType === project
+          ? `${state.selected.displayName}의 점검 결과를 기다리는 중입니다.`
+          : `실행 탭에서 ${project} 작업트리를 고르면 그 작업트리 기준 점검 결과를 보입니다.`}
+      </Text>
+    );
+  }
+  const { paths, allowlist, ignored } = environment;
+  const prodValue =
+    list === null
+      ? "없음 · 운영 DB로 기동하지 않음"
+      : list.error !== null
+        ? `형식 오류 · ${list.error}`
+        : `${list.count}건 · 비밀번호 보관함 ${secrets.saved.filter(Boolean).length}/${list.count}`;
+  const resolved = paths.filter(({ ok }) => ok).length;
+  return (
+    <Collapsible
+      title="점검 결과"
+      description={`${state.selected?.displayName ?? ""} · 경로 ${resolved}/${paths.length} · 개발 DB ${allowlist.ok ? "확인됨" : "확인 필요"}`}
+      open={isOpen(project, "check", problem)}
+      onChange={(open) => toggle(project, "check", open)}
+    >
+      <Stack gap="xs">
+        <KeyValue
+          label={`${project} 실행 환경 점검`}
+          items={[...paths, allowlist, { label: "운영 DB 접속", value: prodValue, ok: secrets.blocked === null || list === null }].map(({ label, value, ok }) => ({
+            label,
+            value: fitFact(value),
+            tone: ok ? undefined : "warning",
+            code: ok,
+          }))}
+        />
+        {ignored.length === 0 ? null : (
+          <Callout tone="warning" title="개발 DB 허용 목록이 여러 곳에 있음">
+            <Text size="sm">{`${ignored.join("·")}의 목록은 쓰지 않습니다(우선순위: 플러그인 설정 → allowed-dev-databases.json → config.json). 쓰지 않는 쪽을 지우세요.`}</Text>
+          </Callout>
+        )}
+      </Stack>
+    </Collapsible>
+  );
+}
+
+function LegacyNotice({ state }: { state: RunnerSnapshot }) {
+  const { pending, conflicts, error } = state.legacy;
+  if (pending.length === 0 && conflicts.length === 0 && error === null) return null;
+  const labels = (keys: readonly EditableKey[]) => keys.map((key) => FIELD_LABELS[key]).join(", ");
+  return (
+    <Callout tone="warning" title="예전 설정을 erp-gg로 옮기는 중 문제가 있습니다">
+      <Stack gap="xs">
+        {error === null ? null : <Text size="sm">{error}</Text>}
+        {conflicts.length === 0 ? null : (
+          <Text size="sm">{`예전 칸(${labels(conflicts)})과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다. Orca 설정의 Tomcat Runner에서 '(예전 값)' 칸을 비우세요.`}</Text>
+        )}
+        {pending.length === 0 ? null : <Text size="sm">{`아직 옮기지 못한 칸: ${labels(pending)}`}</Text>}
+      </Stack>
+    </Callout>
+  );
+}
+
+function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Project }) {
+  const all = read(forms);
+  if (all === null) {
     const problem = read(saveError);
     return problem === null ? (
       <Skeleton lines={3} label="설정을 읽는 중" />
@@ -1204,84 +1438,122 @@ function SettingsForm({ state }: { state: RunnerSnapshot }) {
       </Callout>
     );
   }
-  const errors = read(fieldErrors);
-  const edits = read(passwordEdits);
+  const form = all[project];
+  const { draft, baseline } = form;
+  const errors = read(fieldErrors)[project] ?? {};
   const busy = read(saving);
-  const dirty = Object.keys(changedSettings().changes).length > 0 || Object.values(edits).some((value) => value !== "");
-  const usable = state.prodSecrets.protection === "os-keyring";
-  const stored = savedNames(loaded.prodDatabases, state.prodSecrets);
-  const names = prodNames(current.prodDatabases);
+  const edited = editedCount(form);
+  const secrets = state.prodSecrets[project];
+  const list = state.prodAllowlist[project];
+  const usable = secrets.protection === "os-keyring";
+  const stored = savedNames(baseline.prodDatabases, secrets);
+  const names = prodNames(draft.prodDatabases);
+  const found = problemsOf(state, project, form);
+  const pathErrors = TOOL_KEYS.filter((key) => errors[key] !== undefined).length;
+  const pathCount = TOOL_KEYS.filter((key) => draft[key].trim() !== "").length;
+  const devLines = draft.devDatabases.split(/\r?\n/).filter((line) => line.trim() !== "" && !line.trim().startsWith("#")).length;
   const problem = read(saveError);
   const notice = read(saveNotice);
   return (
     <Stack gap="sm">
-      <Heading level={3}>설정 고치기</Heading>
-      <Text muted size="xs">
-        Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 어느 쪽에서 고쳐도 같고, 운영 비밀번호만 암호화 보관함에 따로 둡니다.
-      </Text>
-      {TOOL_KEYS.map((key) => (
-        <Stack key={key} gap="xs">
-          <Input
-            label={TOOL_LABELS[key]}
-            value={current[key]}
-            placeholder={PATH_HINTS[key]}
-            invalid={errors[key] !== undefined}
-            disabled={busy}
-            onChange={(value) => editSetting(key, value)}
-          />
-          <FieldError field={key} />
-        </Stack>
-      ))}
-      <Text muted size="xs">
-        경로를 비우면 자동 탐지합니다(WebSquare는 config.json 값을 씁니다). 탐지 후보가 여럿이면 직접 지정해야 합니다.
-      </Text>
-      <Stack gap="xs">
-        <Textarea
-          label="개발 DB 허용 목록"
-          rows={4}
-          value={current.devDatabases}
-          placeholder={DEV_FORMAT}
-          invalid={errors.devDatabases !== undefined}
-          disabled={busy}
-          onChange={(value) => editSetting("devDatabases", value)}
-        />
-        <FieldError field="devDatabases" />
-        <Text muted size="xs">
-          {`한 줄에 하나씩 ${DEV_FORMAT}로 적고, #으로 시작하는 줄은 주석입니다. 비우면 팀 파일(allowed-dev-databases.json), 그다음 config.json의 목록을 씁니다.`}
-        </Text>
-      </Stack>
-      <Stack gap="xs">
-        <Textarea
-          label="운영 DB 접속 (조회 확인용)"
-          rows={3}
-          value={current.prodDatabases}
-          placeholder={PROD_FORMAT}
-          invalid={errors.prodDatabases !== undefined}
-          disabled={busy}
-          onChange={(value) => editSetting("prodDatabases", value)}
-        />
-        <FieldError field="prodDatabases" />
-        <Text muted size="xs">
-          {`한 줄에 하나씩 ${PROD_FORMAT}로 적습니다. 이름은 작업트리 context.xml의 Resource 이름입니다. 비밀번호는 줄에 적지 말고 아래 칸에 입력하면 Orca 암호화 보관함(OS 키링)에 저장되고 다시 보이지 않습니다.`}
-        </Text>
-      </Stack>
-      {usable || state.prodSecrets.blocked !== null ? null : (
-        <Callout tone="warning" title="암호화 보관함을 쓸 수 없음">
-          <Text size="sm">
-            {state.prodSecrets.protection === "unavailable"
-              ? "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다."
-              : "Orca 암호화 보관함의 상태를 확인하지 못해 운영 비밀번호를 저장하지 않습니다. Orca를 다시 시작한 뒤 확인하세요."}
-          </Text>
-        </Callout>
-      )}
-      {names.length === 0 ? null : (
+      <Collapsible
+        title="실행 경로"
+        description={`${pathCount}/4 지정 · 비우면 자동 탐지${found.paths > 0 ? ` · 점검 실패 ${found.paths}곳` : ""}`}
+        open={pathErrors > 0 || isOpen(project, "paths", found.paths > 0)}
+        onChange={(open) => toggle(project, "paths", open)}
+      >
         <Stack gap="sm">
-          {names.map((name) => (
-            <PasswordRow key={name} name={name} saved={stored.has(name)} usable={usable} busy={busy} />
+          {TOOL_KEYS.map((key) => (
+            <Field key={key} label={TOOL_LABELS[key]} description={PATH_HINTS[key]} error={errors[key]}>
+              <Input
+                label={`${project} ${TOOL_LABELS[key]}`}
+                labelHidden
+                value={draft[key]}
+                placeholder={"C:\\…"}
+                invalid={errors[key] !== undefined}
+                disabled={busy}
+                onChange={(value) => editSetting(project, key, value)}
+              />
+            </Field>
           ))}
         </Stack>
-      )}
-      <FieldError field="passwords" />
+      </Collapsible>
+      <Collapsible
+        title="개발 DB 허용 목록"
+        description={devLines === 0 ? (project === LEGACY_PROJECT ? "비어 있음 · 팀 파일·config.json 사용" : "비어 있음 · 기동 불가") : `${devLines}줄`}
+        open={errors.devDatabases !== undefined || isOpen(project, "dev", found.dev)}
+        onChange={(open) => toggle(project, "dev", open)}
+      >
+        <Field
+          label="개발 DB 허용 목록"
+          description={`한 줄에 ${DEV_FORMAT}. #은 주석.${project === LEGACY_PROJECT ? " 비우면 팀 파일 → config.json." : ""}`}
+          error={errors.devDatabases}
+        >
+          <Textarea
+            label={`${project} 개발 DB 허용 목록`}
+            labelHidden
+            rows={4}
+            value={draft.devDatabases}
+            placeholder={DEV_FORMAT}
+            invalid={errors.devDatabases !== undefined}
+            disabled={busy}
+            onChange={(value) => editSetting(project, "devDatabases", value)}
+          />
+        </Field>
+      </Collapsible>
+      <Collapsible
+        title="운영 DB 접속 (조회 확인용)"
+        description={list === null ? "없음" : list.error !== null ? "형식 오류" : `${list.count}건 · 비밀번호 ${secrets.saved.filter(Boolean).length}/${list.count}`}
+        open={errors.prodDatabases !== undefined || errors.passwords !== undefined || isOpen(project, "prod", found.prod)}
+        onChange={(open) => toggle(project, "prod", open)}
+      >
+        <Stack gap="sm">
+          {secrets.blocked === null || list === null ? null : (
+            <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
+              <Text size="sm">{secrets.blocked}</Text>
+            </Callout>
+          )}
+          <Field
+            label="운영 DB 접속"
+            description={`한 줄에 ${PROD_FORMAT}. 이름은 작업트리 context.xml의 Resource 이름. 비밀번호는 아래 칸에.`}
+            error={errors.prodDatabases}
+          >
+            <Textarea
+              label={`${project} 운영 DB 접속`}
+              labelHidden
+              rows={3}
+              value={draft.prodDatabases}
+              placeholder={PROD_FORMAT}
+              invalid={errors.prodDatabases !== undefined}
+              disabled={busy}
+              onChange={(value) => editSetting(project, "prodDatabases", value)}
+            />
+          </Field>
+          {usable || secrets.blocked !== null ? null : (
+            <Callout tone="warning" title="암호화 보관함을 쓸 수 없음">
+              <Text size="sm">
+                {secrets.protection === "unavailable"
+                  ? "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다."
+                  : "Orca 암호화 보관함의 상태를 확인하지 못해 운영 비밀번호를 저장하지 않습니다. Orca를 다시 시작한 뒤 확인하세요."}
+              </Text>
+            </Callout>
+          )}
+          {names.length === 0 ? null : (
+            <Field label={`${project} 운영 비밀번호`} description="Orca 암호화 보관함(OS 키링)에 저장되고 다시 보이지 않습니다." error={errors.passwords}>
+              <Stack gap="sm">
+                {names.map((name) => (
+                  <PasswordRow key={name} project={project} name={name} saved={stored.has(name)} edit={form.passwords[name]} usable={usable} busy={busy} />
+                ))}
+              </Stack>
+            </Field>
+          )}
+          {names.length > 0 || errors.passwords === undefined ? null : (
+            <Text tone="danger" size="xs">
+              {errors.passwords}
+            </Text>
+          )}
+        </Stack>
+      </Collapsible>
       {problem === null ? null : (
         <Callout tone="danger" title="저장하지 못했습니다">
           <Text size="sm">{problem}</Text>
@@ -1292,44 +1564,54 @@ function SettingsForm({ state }: { state: RunnerSnapshot }) {
           <Text size="sm">{notice}</Text>
         </Callout>
       )}
-      <Row gap="xs" wrap>
-        <Button size="sm" icon="check" disabled={busy || !dirty} onPress={saveSettings}>
-          {busy ? "저장하는 중" : "저장"}
-        </Button>
-        <Button size="sm" variant="ghost" disabled={busy || !dirty} onPress={revertSettings}>
-          되돌리기
-        </Button>
+      <Separator />
+      <Row gap="xs" align="center" justify="between" wrap>
+        <Text muted size="sm">
+          {edited === 0 ? `${project} 고친 칸 없음` : `${project} 고친 칸 ${edited}개`}
+        </Text>
+        <Row gap="xs">
+          <Button size="sm" variant="ghost" disabled={busy || edited === 0} onPress={() => revertSettings(project)}>
+            되돌리기
+          </Button>
+          <Button size="sm" icon="check" disabled={busy || edited === 0} onPress={() => saveSettings(project)}>
+            {busy ? "저장하는 중" : "저장"}
+          </Button>
+        </Row>
       </Row>
     </Stack>
   );
 }
 
-/** 설정 탭. 위에는 고른 작업트리의 doctor 점검 결과, 아래에는 편집 칸이 있다. */
+/**
+ * 설정 탭. 위에서 프로젝트를 고르고(기본: 실행 탭에서 고른 작업트리의 프로젝트) 그 프로젝트의 점검 결과·경로·개발 DB·운영 접속·비밀번호를
+ * 고친다. 저장은 고른 프로젝트 몫만 한다. Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값이다.
+ */
 function SettingsTab({ state }: { state: RunnerSnapshot }) {
-  const { selected } = state;
+  const project = projectShown(state);
+  const all = read(forms);
+  const found = problemsOf(state, project, all?.[project]);
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading level={3}>실행 환경</Heading>
-        <RefreshButton label="다시 점검" />
+        <Heading level={3}>설정</Heading>
+        <Button size="xs" variant="ghost" icon="refresh" onPress={() => load("runner.refresh")}>
+          다시 점검
+        </Button>
       </Row>
-      {state.prodSecrets.blocked === null ? null : (
-        <Callout tone="warning" title="운영 DB로 기동할 수 없음">
-          <Text size="sm">{state.prodSecrets.blocked}</Text>
-        </Callout>
-      )}
-      {selected === null ? (
-        <Text muted size="sm">
-          로컬 ERP 작업트리를 열면 그 작업트리 기준으로 경로와 DB 허용 목록을 점검합니다.
-        </Text>
-      ) : selected.environment === null ? (
-        <Text muted size="sm">
-          {`${selected.displayName}의 점검 결과를 기다리는 중입니다.`}
-        </Text>
-      ) : (
-        <Environment environment={selected.environment} prodList={state.prodAllowlist} prodSecrets={state.prodSecrets} />
-      )}
-      <SettingsForm state={state} />
+      <Select
+        label="프로젝트"
+        value={project}
+        options={PROJECTS.map((value) => ({ value, label: projectLabel(state, value, all?.[value]) }))}
+        onChange={(value) => {
+          if (isProject(value)) set(chosenProject, value);
+        }}
+      />
+      <Text muted size="xs">
+        Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다.
+      </Text>
+      <LegacyNotice state={state} />
+      <CheckSection state={state} project={project} problem={found.check || found.paths > 0} />
+      <SettingsForm state={state} project={project} />
     </Stack>
   );
 }
@@ -1358,10 +1640,7 @@ export default function Panel() {
             <Current state={state} />
           </Tab>
           <Tab value="instances" label="인스턴스" icon="layers">
-            <Stack gap="md">
-              <CleanupSummary cleanup={state.cleanup} />
-              <Instances state={state} />
-            </Stack>
+            <Instances state={state} />
           </Tab>
           <Tab value="settings" label="설정" icon="settings">
             <SettingsTab state={state} />

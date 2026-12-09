@@ -105,6 +105,7 @@ const FIXED_PATHS = new Set([
   "command",
   "error.code",
   "data.checks.name",
+  "data.dbNotices.code",
   ...["data.environment", "error.details.environment"].flatMap((prefix) =>
     FIXED_ENVIRONMENT_PATHS.map((field) => `${prefix}.${field}`),
   ),
@@ -145,7 +146,7 @@ export function redactTarget(target: string, dbHosts: readonly string[] = []): s
 }
 
 /** DB 요약의 이름 칸(dbSummary·허용 목록 항목). 알려진 값이 들어 있으면 칸째 가린다. */
-const STRUCTURED_NAME = /(?:^|\.)(?:dbSummary|entries)\.name$/;
+const STRUCTURED_NAME = /(?:^|\.)(?:dbSummary|entries|dbNotices|violations|missing)\.name$/;
 
 export function redactEnvelope<T>(envelope: T, dbHosts: readonly string[]): T {
   const visit = (value: unknown, path: string): unknown => {

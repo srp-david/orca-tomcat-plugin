@@ -338,3 +338,15 @@ test("package.json에 의존성이 없다", () => {
     assert.equal(manifest[key], undefined, key);
   }
 });
+
+test("운영체제 영문 오류(EBUSY 등)는 한국어 설명을 앞에 붙이고, 러너 오류와 모르는 코드는 그대로 둔다", async () => {
+  const { errorMessage, OtrError } = await import("../src/errors.ts");
+  const { explainSystemError } = await import("../plugin/src/contract.ts");
+  const busy = Object.assign(new Error("EBUSY: resource busy or locked, rename 'C:\\x'"), { code: "EBUSY" });
+  assert.match(errorMessage(busy), /^다른 프로그램\(탐색기·편집기·백신 등\)이 파일이나 폴더를 쓰고 있습니다\. 그 프로그램을 닫고 다시 하세요\(EBUSY\)\. 원문: EBUSY/);
+  assert.equal(errorMessage(new OtrError("STAGING_FAILED", "배포 파일을 만들지 못했습니다")), "배포 파일을 만들지 못했습니다");
+  assert.equal(explainSystemError("spawn C:\\x ENOENT").startsWith("필요한 파일이나 폴더가 없습니다"), true);
+  assert.equal(explainSystemError("EWEIRD something"), "EWEIRD something");
+  const once = explainSystemError("EPERM: operation not permitted");
+  assert.equal(explainSystemError(once), once, "두 번 붙이지 않는다");
+});

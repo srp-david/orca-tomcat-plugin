@@ -4,9 +4,11 @@ import {
   isEnvelope,
   PROD_DATABASES_ENV,
   PROD_FINGERPRINTS_ENV,
+  SETTINGS_PROJECT_ENV,
   TOOL_KEYS,
   TOOL_PATH_ENV,
   type Envelope,
+  type ErpType,
   type ToolKey,
 } from "../contract.ts";
 import { prodFingerprints } from "../db-lines.ts";
@@ -35,8 +37,11 @@ export interface Timers {
 export type LaunchResult = { ok: true; exit: Promise<RunnerExit> } | { ok: false; code: string; message: string };
 
 export interface RunnerClient {
-  /** prodDatabases는 사람이 패널에서 확인한 그 운영 목록이다. 운영 start·restart에만 주고, 지금 설정을 다시 읽지 않는다. */
-  launch(command: RunnerCommand, prodDatabases?: string | null): LaunchResult;
+  /**
+   * project는 대상 작업트리(또는 인스턴스)의 프로젝트다. 그 프로젝트의 경로·개발 DB 목록만 CLI에 넘긴다.
+   * prodDatabases는 사람이 패널에서 확인한 그 프로젝트의 운영 목록이다. 운영 start·restart에만 주고, 지금 설정을 다시 읽지 않는다.
+   */
+  launch(command: RunnerCommand, project: ErpType, prodDatabases?: string | null): LaunchResult;
 }
 
 export interface RunnerClientInput {
@@ -53,22 +58,28 @@ export interface RunnerClientInput {
   policyBlocked?(): string | null;
 }
 
-export interface RunnerSettings {
+export interface ProjectRunnerSettings {
   toolPaths: Readonly<Record<ToolKey, string>>;
   devDatabases: string;
   prodDatabases: string;
 }
 
+export interface RunnerSettings {
+  projects: Readonly<Record<ErpType, ProjectRunnerSettings>>;
+}
+
 /**
+ * 대상 프로젝트의 경로·개발 목록과 그 프로젝트 표시(SETTINGS_PROJECT_ENV)만 담는다. 다른 프로젝트의 값은 넘기지 않는다.
  * 운영 목록 원문은 확인된 운영 start·restart에만 담고, 그 밖의 호출에는 빈 값으로 가린다.
- * 지문은 모든 호출에 담아, 개발 목록에도 들어간 운영 대상을 일반 실행에서 막게 한다.
+ * 지문은 모든 프로젝트의 합집합을 모든 호출에 담아, 개발 목록에도 들어간 운영 대상을 일반 실행에서 막게 한다.
  */
-function settingsEnv(settings: RunnerSettings, fingerprints: string, prodDatabases: string): Record<string, string> {
+function settingsEnv(project: ErpType, settings: ProjectRunnerSettings, fingerprints: string, prodDatabases: string): Record<string, string> {
   return {
     ...Object.fromEntries(TOOL_KEYS.map((key) => [TOOL_PATH_ENV[key], settings.toolPaths[key]])),
     [DEV_DATABASES_ENV]: settings.devDatabases,
     [PROD_DATABASES_ENV]: prodDatabases,
     [PROD_FINGERPRINTS_ENV]: fingerprints,
+    [SETTINGS_PROJECT_ENV]: project,
   };
 }
 
@@ -111,10 +122,12 @@ export function createRunnerClient({
   policyBlocked = () => null,
 }: RunnerClientInput): RunnerClient {
   return {
-    launch(command, prodDatabases = null) {
+    launch(command, project, prodDatabases = null) {
       const checked = runnerArgs(command);
       if (!checked.ok) return { ok: false, code: "REJECTED", message: checked.reason };
-      const current = settings();
+      const all = settings().projects;
+      if (!Object.hasOwn(all, project)) return { ok: false, code: "REJECTED", message: "지원하지 않는 프로젝트입니다." };
+      const current = all[project];
       const prod = isProd(command);
       if (prod && (prodDatabases === null || prodDatabases.trim() === "")) {
         return { ok: false, code: "PROD_LIST_EMPTY", message: "확인한 운영 DB 허용 목록이 없어 운영 DB로 기동하지 않았습니다." };
@@ -127,12 +140,13 @@ export function createRunnerClient({
       // 중지와 정리는 DB 접속을 만들지 않으므로 운영 지문 게시 실패로 막지 않는다.
       const blocked = command.kind === "stop" || command.kind === "remove" ? null : policyBlocked();
       if (blocked !== null) return { ok: false, code: "PROD_FINGERPRINTS_UNPUBLISHED", message: blocked };
-      const fingerprints = prodFingerprints(current.prodDatabases);
+      const fingerprints = prodFingerprints(Object.values(all).map((entry) => entry.prodDatabases));
       if (fingerprints === null && needsFingerprints(command)) {
+        const broken = (Object.keys(all) as ErpType[]).filter((name) => prodFingerprints([all[name].prodDatabases]) === null);
         return {
           ok: false,
           code: "PROD_LIST_INVALID",
-          message: "플러그인 설정의 운영 DB 허용 목록 형식이 틀려 실행하지 않았습니다. 설정에서 고친 뒤 다시 누르세요.",
+          message: `${broken.join(", ")} 운영 DB 접속 형식이 틀려 실행하지 않았습니다(모든 프로젝트의 운영 DB를 막는 데 씁니다). 설정 탭에서 ${broken[0] ?? "그 프로젝트"}을(를) 골라 고친 뒤 다시 누르세요.`,
         };
       }
       const location = locate();
@@ -155,7 +169,7 @@ export function createRunnerClient({
         try {
           const child = spawn(location.node, [location.cli, ...checked.args], {
             cwd: home,
-            env: childEnv(env, home, { OTR_HOME: otrRoot, ...settingsEnv(current, fingerprints ?? "", prod ? prodDatabases! : "") }),
+            env: childEnv(env, home, { OTR_HOME: otrRoot, ...settingsEnv(project, current, fingerprints ?? "", prod ? prodDatabases! : "") }),
             detached: true,
             shell: false,
             windowsHide: true,

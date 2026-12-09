@@ -10,9 +10,10 @@ import { markProdFingerprintsUnpublished, prodAllowlistView, writeProdFingerprin
 import { createDbPreview, type DbPreview } from "./db-preview.ts";
 import { createMonitor, type Clock, type Monitor } from "./monitor.ts";
 import { createPanelOpener, type OrcaResult } from "./open-panel.ts";
-import { PROD_FINGERPRINTS_FILE, TOOL_KEYS, type ToolKey } from "./contract.ts";
+import { PROD_FINGERPRINTS_FILE, TOOL_KEYS, type ErpType, type ToolKey } from "./contract.ts";
 import { maskDeep, maskText, NO_MASK, outputMaskValues, setDisplayMask, type MaskValues } from "./output-mask.ts";
-import type { ActionReply, ProdSecretsView, RunnerSnapshot } from "./protocol.ts";
+import { PROJECTS, perProject, type Project } from "./projects.ts";
+import type { ActionReply, LegacyMigrationView, ProdSecretsView, RunnerSnapshot } from "./protocol.ts";
 import { createSettingsStore, type LoadedSettings, type RawSettings } from "./settings-store.ts";
 import { otrHome } from "./state-reader.ts";
 import { createStatusBar } from "./status-bar.ts";
@@ -60,21 +61,27 @@ export function resetWorkerDeps(): void {
   deps = REAL_DEPS;
 }
 
-interface Settings {
-  cliPath: string;
-  nodePath: string;
-  pollIntervalSeconds: number;
+/** 한 프로젝트의 설정. 대상 작업트리의 프로젝트 것만 CLI에 넘긴다. */
+interface ProjectState {
   /** CLI가 검증한다. 틀린 값을 여기서 버리면 CLI가 config.json이나 탐지 결과로 조용히 넘어간다. */
   toolPaths: Record<ToolKey, string>;
   devDatabases: string;
   /**
-   * 설정의 운영 접속에 암호화 보관함의 비밀번호를 붙인 목록(settings-store.ts). 운영 기동을 확인한 start·restart에만
-   * CLI에 넘기고, 다른 명령에는 지문만 넘긴다.
+   * 설정의 운영 접속에 그 프로젝트 보관함의 비밀번호를 붙인 목록(settings-store.ts). 운영 기동을 확인한 start·restart에만
+   * CLI에 넘기고, 다른 명령에는 모든 프로젝트 지문의 합집합만 넘긴다.
    */
   prodDatabases: string;
-  /** 형식 검사와 상관없이 모은 운영 계정·비밀번호. 출력 가림에만 쓴다. */
-  maskSecrets: string[];
   prodSecrets: ProdSecretsView;
+}
+
+interface Settings {
+  cliPath: string;
+  nodePath: string;
+  pollIntervalSeconds: number;
+  projects: Record<Project, ProjectState>;
+  /** 형식 검사와 상관없이 모은 운영 계정·비밀번호(모든 프로젝트). 출력 가림에만 쓴다. */
+  maskSecrets: string[];
+  legacy: LegacyMigrationView;
 }
 
 const NO_TOOL_PATHS = Object.fromEntries(TOOL_KEYS.map((key) => [key, ""])) as Record<ToolKey, string>;
@@ -83,28 +90,40 @@ const text = (value: unknown) => (typeof value === "string" ? value.trim() : "")
 
 const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked: null };
 
-function settingsOf(values: RawSettings, { prodDatabases, maskSecrets, prodSecrets }: Omit<LoadedSettings, "values">): Settings {
+const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, devDatabases: "", prodDatabases: "", prodSecrets: NO_SECRETS };
+
+function settingsOf(values: RawSettings, { projects, maskSecrets, legacy }: Omit<LoadedSettings, "values">): Settings {
   const seconds = typeof values.pollIntervalSeconds === "number" ? values.pollIntervalSeconds : 10;
   return {
     cliPath: text(values.cliPath),
     nodePath: text(values.nodePath),
     pollIntervalSeconds: Math.min(120, Math.max(5, seconds)),
-    toolPaths: Object.fromEntries(TOOL_KEYS.map((key) => [key, text(values[key])])) as Record<ToolKey, string>,
-    devDatabases: text(values.devDatabases),
-    prodDatabases,
+    projects: perProject((project) => {
+      const loaded = projects[project];
+      return {
+        toolPaths: Object.fromEntries(TOOL_KEYS.map((key) => [key, text(loaded.values[key])])) as Record<ToolKey, string>,
+        devDatabases: text(loaded.values.devDatabases),
+        prodDatabases: loaded.prodDatabases,
+        prodSecrets: loaded.prodSecrets,
+      };
+    }),
     maskSecrets,
-    prodSecrets,
+    legacy,
   };
 }
 
-/** doctor 결과를 바꾸는 설정. 운영 목록은 doctor에 넘기지 않으므로 넣지 않는다. */
-/** 운영 목록도 지문으로 doctor 판정에 들어가므로 바뀌면 다시 진단한다. */
 /** monitor가 만든 snapshot(가림·전송량 맞춤을 마친 것)인지. 요청 응답에서 다시 가리지 않는다. */
 function isFittedSnapshot(value: unknown): value is RunnerSnapshot {
   return typeof value === "object" && value !== null && "workspaces" in value && "updatedAt" in value && "totals" in value;
 }
 
-const diagnosisKey = ({ toolPaths, devDatabases, prodDatabases }: Settings) => JSON.stringify([toolPaths, devDatabases, prodDatabases]);
+/**
+ * 그 프로젝트의 doctor 결과를 바꾸는 설정. 운영 목록은 모든 프로젝트 지문의 합집합으로 doctor 판정에 들어가므로
+ * 어느 프로젝트의 운영 접속이 바뀌어도 다시 진단한다.
+ */
+const diagnosisKey = ({ projects }: Settings, project: ErpType) =>
+  JSON.stringify([projects[project].toolPaths, projects[project].devDatabases, PROJECTS.map((name) => projects[name].prodDatabases)]);
+const allDiagnosisKeys = (settings: Settings) => JSON.stringify(PROJECTS.map((project) => diagnosisKey(settings, project)));
 
 async function readRemembered(orca: OrcaWorkerApi, log: (message: string) => void): Promise<string | null> {
   try {
@@ -131,11 +150,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     cliPath: "",
     nodePath: "",
     pollIntervalSeconds: 10,
-    toolPaths: NO_TOOL_PATHS,
-    devDatabases: "",
-    prodDatabases: "",
+    projects: perProject(() => EMPTY_PROJECT),
     maskSecrets: [],
-    prodSecrets: NO_SECRETS,
+    legacy: { pending: [], conflicts: [], error: null },
   };
   const locate = (): CliLocation =>
     locateCli({ ...settings, workerUrl: import.meta.url, env, isRegularFile });
@@ -148,8 +165,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let currentMask: MaskValues = NO_MASK;
   const refreshMask = (): boolean => {
     const next = outputMaskValues({
-      devDatabases: settings.devDatabases,
-      prodDatabases: settings.prodDatabases,
+      devDatabases: PROJECTS.map((project) => settings.projects[project].devDatabases).join("\n"),
+      prodDatabases: PROJECTS.map((project) => settings.projects[project].prodDatabases).join("\n"),
       otrRoot,
       extraSecrets: settings.maskSecrets,
     });
@@ -188,7 +205,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     unpublished = null;
     for (let attempt = 1; ; attempt++) {
       try {
-        writeProdFingerprints(otrRoot, settings.prodDatabases);
+        writeProdFingerprints(otrRoot, PROJECTS.map((project) => settings.projects[project].prodDatabases));
         return;
       } catch (error) {
         if (attempt < 3) {
@@ -270,7 +287,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     client,
     otrRoot,
     // 가림 목록도 진단 키에 넣는다. 팀 파일에 호스트가 더해지면 이전 doctor의 표시 문자열을 버리고 다시 진단한다.
-    settingsKey: () => JSON.stringify([diagnosisKey(settings), unpublished !== null, currentMask]),
+    settingsKey: (project) => JSON.stringify([diagnosisKey(settings, project), unpublished !== null, currentMask]),
     preflightChanged: () => void monitor.refreshStates(),
   });
   const actions = createActions({
@@ -286,8 +303,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     selectWorkspace: (workspaceKey) => monitor.selectWorkspace(workspaceKey),
     now: () => clock.now(),
     timers: clock,
-    prodDatabases: () => settings.prodDatabases,
-    prodBlocked: () => settings.prodSecrets.blocked,
+    prodDatabases: (project) => settings.projects[project].prodDatabases,
+    prodBlocked: (project) => settings.projects[project].prodSecrets.blocked,
+    recheck: (workspace) => preview.recheck(workspace),
     knownHosts: () => currentMask.hosts,
     announceProd: (armed) => {
       try {
@@ -320,8 +338,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     log,
     remembered: await readRemembered(orca, log),
     remember: (workspaceKey) => orca.storage.set(SELECTED_KEY, workspaceKey),
-    prodAllowlist: () => prodAllowlistView(settings.prodDatabases, currentMask.hosts),
-    prodSecrets: () => settings.prodSecrets,
+    prodAllowlist: (project) => prodAllowlistView(settings.projects[project].prodDatabases, currentMask.hosts),
+    prodSecrets: (project) => settings.projects[project].prodSecrets,
+    legacy: () => settings.legacy,
     preflightOf: (workspaceKey) => preview.preflightOf(workspaceKey),
     environmentOf: (workspaceKey) => preview.environmentOf(workspaceKey),
     diagnose: (workspace, kind) => (kind === "force" ? preview.recheck(workspace) : preview.check(workspace)),
@@ -386,9 +405,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.events.on("workspace.created", relocate),
       orca.events.on("workspace.removed", relocate),
       orca.settings.onDidChange(async () => {
-        const before = diagnosisKey(settings);
+        const before = allDiagnosisKeys(settings);
         await loadSettings();
-        await (diagnosisKey(settings) === before ? monitor.refreshStates() : monitor.refreshAndRecheck());
+        await (allDiagnosisKeys(settings) === before ? monitor.refreshStates() : monitor.refreshAndRecheck());
       }),
     ],
   };

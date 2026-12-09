@@ -4,10 +4,13 @@ import {
   type DbPreflight,
   type EnvironmentView,
   type InstanceDetail,
+  type ProdAllowlistView,
+  type ProdSecretsView,
   type RunnerSnapshot,
   type SelectedWorkspace,
   type WorkspaceOption,
 } from "./protocol.ts";
+import type { ErpType } from "./contract.ts";
 
 const WORKSPACE = "C:\\work\\fake\\erp-gg";
 const BASE = "C:\\otr\\instances\\0123456789ab";
@@ -74,7 +77,31 @@ export function erp(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind
   };
 }
 
-export const DEV_READY: DbPreflight = { status: "dev_ready", label: "DEV 준비됨", detail: "HYPERTEXERP · DEV ***:1521/dev" };
+export const DEV_READY: DbPreflight = {
+  status: "dev_ready",
+  label: "DEV 준비됨",
+  title: "개발 DB로 기동할 수 있습니다",
+  detail: "HYPERTEXERP · DEV ***:1521/dev",
+  code: null,
+  fix: null,
+  warnings: [],
+};
+
+/** 판정 하나를 만든다. 나머지 칸은 문제 없는 판정의 값이다. */
+export function preflightOf(patch: Partial<DbPreflight>): DbPreflight {
+  return { ...DEV_READY, ...patch };
+}
+
+export const NO_SECRETS: ProdSecretsView = { protection: "os-keyring", saved: [], blocked: null };
+
+/** 프로젝트별 운영 요약. 적지 않은 프로젝트는 운영 접속이 없다. */
+export function prodLists(patch: Partial<Record<ErpType, ProdAllowlistView | null>> = {}): Record<ErpType, ProdAllowlistView | null> {
+  return { "erp-gg": null, "erp-ggfac": null, ...patch };
+}
+
+export function prodSecretsOf(patch: Partial<Record<ErpType, ProdSecretsView>> = {}): Record<ErpType, ProdSecretsView> {
+  return { "erp-gg": NO_SECRETS, "erp-ggfac": NO_SECRETS, ...patch };
+}
 
 export const ENV_READY: EnvironmentView = {
   paths: [
@@ -113,11 +140,12 @@ export function selectedOf(
   return { workspaceKey, displayName, branch, erpType, instance: card, dbPreflight, environment };
 }
 
-export function optionOf({ workspaceKey, displayName, branch, instance }: SelectedWorkspace): WorkspaceOption {
+export function optionOf({ workspaceKey, displayName, branch, instance, erpType }: SelectedWorkspace): WorkspaceOption {
   const running = instance !== null && ["running", "starting", "degraded"].includes(instance.status);
   const base = branch === null ? displayName : `${displayName} · ${branch}`;
   return {
     workspaceKey,
+    erpType,
     label: running ? `${base} [실행 중 :${instance.httpPort}]` : base,
     displayName,
     branch,
@@ -143,6 +171,7 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     active,
     workspaces,
     workspacesTotal: workspaces.length,
+    unsupportedWorkspaces: [],
     workspacesTruncated: false,
     workspacesError: null,
     selected,
@@ -159,8 +188,9 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     pending: [],
     notices: [],
     cliError: null,
-    prodAllowlist: null,
-    prodSecrets: { protection: "os-keyring", saved: [], blocked: null },
+    prodAllowlist: prodLists(),
+    prodSecrets: prodSecretsOf(),
+    legacy: { pending: [], conflicts: [], error: null },
     updatedAt: "2026-01-01T00:00:00.000Z",
     ...patch,
   };
@@ -187,6 +217,61 @@ export function botChatSelecting(dbPreflight: DbPreflight, chosen: "feat" | "mai
     instances: [running],
     workspaces: [optionOf(feat), optionOf(main)],
     selected: chosen === "feat" ? feat : main,
+  });
+}
+
+const GGFAC_WORKSPACE = "C:\\work\\fake\\erp-ggfac-fix";
+
+/** erp-ggfac 작업트리. 인스턴스가 있으면 그 기록도 erp-ggfac이다. */
+export function ggfac(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind: "erp" }> {
+  return {
+    kind: "erp",
+    workspacePath: GGFAC_WORKSPACE,
+    workspaceKey: "key-erp-ggfac",
+    displayName: "fix-sys0117-save",
+    branch: "fix/sys0117-save",
+    erpType: "erp-ggfac",
+    instance: own,
+  };
+}
+
+export function ggfacInstance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
+  return instance({
+    id: "bbbbbbbbbbbb",
+    instanceUuid: "00000000-0000-4000-8000-00000000000b",
+    erpType: "erp-ggfac",
+    workspaceKey: "key-erp-ggfac",
+    displayPath: GGFAC_WORKSPACE,
+    workspaceName: "fix-sys0117-save",
+    httpPort: 18081,
+    ports: { http: 18081, shutdown: 18501, jdwp: null },
+    url: "http://127.0.0.1:18081/hypertexERP/",
+    openableUrl: "http://127.0.0.1:18081/hypertexERP/",
+    ...patch,
+  });
+}
+
+const GGFAC_PROD_BLOCKED = "erp-ggfac 운영 접속 1건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 erp-ggfac을(를) 고르고 입력하세요.";
+
+/** erp-gg·erp-ggfac 작업트리가 함께 열려 있고 erp-dcode 작업트리는 아직 지원하지 않는 상태 */
+export function multiProject(dbPreflight: DbPreflight = DEV_READY): RunnerSnapshot {
+  const ggRunning = instance();
+  const chosen = selectedOf(ggfac(null), dbPreflight);
+  const gg = selectedOf(erp(ggRunning));
+  return snapshot({
+    active: ggfac(null),
+    selected: chosen,
+    workspaces: [optionOf(gg), optionOf(chosen)],
+    unsupportedWorkspaces: [{ project: "erp-dcode", label: "erp-dcode · main", reason: "아직 지원하지 않음(다음 단계) · S-Framework 1.0 설정 치환이 필요합니다" }],
+    instances: [ggRunning, ggfacInstance({ status: "stopped", phase: "idle", alive: false, pid: null, openableUrl: null }), cleanupInstance()],
+    prodAllowlist: prodLists({
+      "erp-gg": { count: 2, entries: ["HYPERTEXERP PROD ***:1521/prod1", "FACTORY PROD ***:1521/prod2"], error: null },
+      "erp-ggfac": { count: 2, entries: ["HYPERTEXERP PROD ***:1521/prod3", "CONTROL PROD ***:1521/prod1"], error: null },
+    }),
+    prodSecrets: prodSecretsOf({
+      "erp-gg": { protection: "os-keyring", saved: [true, true], blocked: null },
+      "erp-ggfac": { protection: "os-keyring", saved: [true, false], blocked: GGFAC_PROD_BLOCKED },
+    }),
   });
 }
 
@@ -225,30 +310,48 @@ export const scenarios = {
   }),
   "bot-chat-picker": botChatSelecting(DEV_READY),
   "bot-chat-prod-blocked": botChatSelecting(
-    { status: "prod_blocked", label: "운영 DB 차단 예정", detail: "DEV 화이트리스트 밖의 Oracle 접속 (PROD_DB_BLOCKED)" },
+    preflightOf({
+      status: "prod_blocked",
+      label: "운영 DB 차단 예정",
+      title: "개발 DB가 아닌 접속이 있어 기동을 막습니다",
+      detail:
+        "[erp-gg] context.xml의 HYPERTEXERP이(가) erp-gg 개발 DB 허용 목록에 없거나 운영 DB입니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.",
+      code: "PROD_DB_BLOCKED",
+      fix: "workspace",
+    }),
     "main",
   ),
   "env-needs-setting": snapshot({
     active: erp(null),
     selected: selectedOf(
       erp(null),
-      { status: "config_issue", label: "DB 설정 확인 필요", detail: "DEV DB 허용 목록(allowed-dev-databases.json)이 없습니다." },
+      preflightOf({
+        status: "config_issue",
+        label: "설정 확인 필요",
+        title: "개발 DB 허용 목록이 없습니다",
+        detail:
+          "[erp-gg] 개발 DB 허용 목록이 비어 있어 어떤 DB 접속도 허용하지 않습니다. 설정 탭에서 erp-gg의 개발 DB 허용 목록을 입력하고 저장하세요 또는 팀에서 받은 allowed-dev-databases.json을(를) .orca-tomcat-runner 폴더에 넣으세요.",
+        code: "CONFIG_MISSING",
+        fix: "settings",
+      }),
       ENV_NEEDS_SETTING,
     ),
   }),
   "prod-running": snapshot({
     active: erp(instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" })),
-    prodAllowlist: { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null },
-    prodSecrets: { protection: "os-keyring", saved: [true], blocked: null },
+    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null } }),
+    prodSecrets: prodSecretsOf({ "erp-gg": { protection: "os-keyring", saved: [true], blocked: null } }),
   }),
   "prod-keyring-unavailable": snapshot({
     active: erp(null),
-    prodAllowlist: { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null },
-    prodSecrets: {
-      protection: "unavailable",
-      saved: [false],
-      blocked: "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다.",
-    },
+    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null } }),
+    prodSecrets: prodSecretsOf({
+      "erp-gg": {
+        protection: "unavailable",
+        saved: [false],
+        blocked: "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다.",
+      },
+    }),
   }),
   cleanup: snapshot({
     active: erp(instance()),
@@ -258,6 +361,46 @@ export const scenarios = {
       cleanupInstance({ id: "dddddddddddd", workspaceKey: "key-gone-prod", workspaceName: "gone-prod", prodDatabase: true, status: "failed", sizeBytes: null }),
     ],
   }),
+  "multi-project": multiProject(),
+  "multi-project-prod-blocked": multiProject(
+    preflightOf({
+      status: "prod_blocked",
+      label: "운영 DB 차단 예정",
+      title: "개발 DB가 아닌 접속이 있어 기동을 막습니다",
+      detail:
+        "[erp-ggfac] context.xml의 HYPERTEXERP, context.xml의 CONTROL이(가) erp-ggfac 개발 DB 허용 목록에 없거나 운영 DB입니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.",
+      code: "PROD_DB_BLOCKED",
+      fix: "workspace",
+    }),
+  ),
+  "error-guide": {
+    ...multiProject(
+      preflightOf({
+        status: "config_issue",
+        label: "설정 확인 필요",
+        title: "실행 경로를 정하지 못했습니다",
+        detail:
+          "[erp-ggfac] WebSquare 홈 경로를 정하지 못해 기동하면 CLI가 막습니다. 설정 탭에서 erp-ggfac의 경로를 절대 경로로 입력하고 저장하세요. DB 접속: HYPERTEXERP · DEV ***:1521/dev",
+        code: "CONFIG_MISSING",
+        fix: "settings",
+        warnings: ["보조 JNDI CONTROL의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다."],
+      }),
+    ),
+    notices: [
+      {
+        actionId: "00000000-0000-4000-8000-0000000000f1",
+        kind: "start",
+        workspaceKey: "key-erp-ggfac",
+        tone: "danger",
+        message:
+          "기동하지 못했습니다(종료 코드 1, 기록 전에 멈춤). 기동 전 점검을 다시 돌려 원인을 카드 위쪽에 보입니다. 점검에 문제가 없으면 다른 명령이 이 작업트리를 쓰는 중일 수 있으니 잠시 뒤 다시 누르세요.",
+      },
+    ],
+  },
+  "legacy-conflict": {
+    ...multiProject(),
+    legacy: { pending: [], conflicts: ["prodDatabases"], error: null },
+  },
   "non-erp": snapshot({
     active: {
       kind: "non-erp",

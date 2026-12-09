@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { DbMode, DbSource, DbTarget } from "../plugin/src/contract.ts";
+import type { DbMode, DbNotice, DbSource, DbTarget } from "../plugin/src/contract.ts";
 import { databaseFingerprint, type AllowedDatabase } from "./config.ts";
 import { OtrError } from "./errors.ts";
 import { decodeXml, tokenizeXml, type XmlAttribute, type XmlToken } from "./xml.ts";
@@ -28,6 +28,8 @@ export interface GuardReport {
   dbMode: DbMode;
   connections: JndiConnections;
   warnings: string[];
+  /** warnings 가운데 패널에 구조로 보일 것(보조 JNDI Resource 없음). 이름은 가린 값이다. */
+  notices: DbNotice[];
 }
 
 export interface JndiConnections {
@@ -339,6 +341,7 @@ export function guardDatabases({ contextXml, sfwConfXml, lists }: GuardInput): G
     dbMode,
     connections: sfw.connections,
     warnings: missing.map((id) => `보조 JNDI ${displayName(id, lists)}의 Resource가 context.xml에 없습니다.`),
+    notices: missing.map((id) => ({ code: "SECONDARY_JNDI_MISSING", name: displayName(id, lists) })),
   };
 }
 

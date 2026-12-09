@@ -203,12 +203,13 @@ export function detailOf({ workspacePath: _path, updatedAt: _updatedAt, ...detai
 }
 
 export function summaryOf(view: InstanceDetail): InstanceSummary {
-  const { id, instanceUuid, workspaceKey, displayPath, workspaceName, workspaceMissing, status, phase } = view;
+  const { id, instanceUuid, workspaceKey, erpType, displayPath, workspaceName, workspaceMissing, status, phase } = view;
   const { alive, transitioning, stateReadable, httpPort, openableUrl, prodDatabase, cleanupCandidate, sizeBytes, sizeUnknown } = view;
   return {
     id,
     instanceUuid,
     workspaceKey,
+    erpType,
     displayPath,
     workspaceName,
     workspaceMissing,

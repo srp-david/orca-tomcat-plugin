@@ -1,11 +1,13 @@
 import type { ErpType, ErrorInfo, InstancePorts, InstanceStatus, Phase } from "./contract.ts";
-import type { SettingsField, SettingsValues } from "./settings-format.ts";
+import type { EditableKey, SettingsField, SettingsValues } from "./settings-format.ts";
 
 /** 목록 한 줄과 제어 판정에 필요한 요약. 브리지로 보내므로 순수 JSON만 담는다. */
 export type InstanceSummary = {
   id: string;
   instanceUuid: string;
   workspaceKey: string;
+  /** state.json의 프로젝트. 인스턴스 탭이 프로젝트별로 묶는다. */
+  erpType: ErpType;
   /** 목록에 보일 만큼만 남긴 경로. 명령 대상은 workspaceKey로 가린다. */
   displayPath: string;
   workspaceName: string;
@@ -33,7 +35,6 @@ export type InstanceSummary = {
 
 /** 현재 워크트리 카드에만 싣는 상세. 화면에만 쓰는 글은 worker가 바이트 한도에 맞춰 줄인 것이다. */
 export type InstanceDetail = InstanceSummary & {
-  erpType: ErpType;
   pid: number | null;
   ports: InstancePorts;
   url: string;
@@ -57,7 +58,8 @@ export type ActiveWorkspace =
       instance: InstanceDetail | null;
     }
   | {
-      kind: "non-erp" | "remote";
+      /** later: 알아보지만 아직 기동하지 않는 프로젝트(erp-dcode) */
+      kind: "non-erp" | "remote" | "later";
       workspacePath: string;
       workspaceKey: null;
       displayName: string;
@@ -90,11 +92,22 @@ export type DbPreflightStatus =
 export const CLI_MISMATCH =
   "설정의 CLI가 이 플러그인보다 이전 버전이라 명령을 거절했습니다(팀 DEV DB 허용 목록을 읽지 못하는 버전). 설정의 CLI 경로(cliPath)를 이 저장소의 최신 CLI로 바꾸세요.";
 
-/** 기동 전에 doctor --json으로 본 DB 설정 판정. detail은 가린 요약이다. */
+/** 판정을 고칠 곳. settings면 실행 탭이 「설정 탭 열기」 버튼을 함께 보인다. */
+export type PreflightFix = "settings" | "workspace" | "cli" | null;
+
+/**
+ * 기동 전에 doctor --json으로 본 DB 설정 판정. 모든 글은 worker가 고정 문구와 검증한 구조(가린 이름·파일 이름·줄 번호)로 만든다.
+ * label은 배지, title은 한국어 요약 제목, detail은 무엇이 어디서 틀렸고 어떻게 고치는지, code는 영문 오류 코드(작게 보인다)다.
+ */
 export type DbPreflight = {
   status: DbPreflightStatus;
   label: string;
+  title: string;
   detail: string;
+  code: string | null;
+  fix: PreflightFix;
+  /** 기동은 막지 않지만 알릴 DB 설정 경고(보조 JNDI Resource 없음 등) */
+  warnings: string[];
 };
 
 /** doctor가 본 경로·허용 목록 한 줄. value는 worker가 구조화된 값으로 만든 글이다. */
@@ -124,6 +137,12 @@ export type SecretProtection = "os-keyring" | "unavailable" | "unknown";
 export type ProdSecretsView = { protection: SecretProtection; saved: boolean[]; blocked: string | null };
 
 /**
+ * 예전 전역 설정·보관함 키를 erp-gg로 옮기는 일의 상태. pending은 옮기지 못한 칸(다음에 다시 옮김), conflicts는 예전 칸과
+ * erp-gg 칸 값이 달라 옮기지 않은 칸(erp-gg 칸 값을 씀), error는 사람이 알아야 하는 이유다.
+ */
+export type LegacyMigrationView = { pending: EditableKey[]; conflicts: EditableKey[]; error: string | null };
+
+/**
  * 설정 탭 저장의 1단계(runner.armSettings)가 받는 답. 저장 토큰은 요청한 패널에만 보낸다(runner.settingsArmed).
  * 패널 편집은 사람만 하도록, 패널 이벤트를 받지 못하는 호출(orca plugin dev request 등)은 저장하지 못한다.
  */
@@ -138,6 +157,8 @@ export type SettingsArmed = { requestId: string; token: string };
  */
 export type SettingsSave = {
   token: string;
+  /** 저장할 프로젝트. 이 프로젝트의 칸과 보관함 키만 바꾼다. */
+  project: ErpType;
   changes: Partial<SettingsValues>;
   base: Partial<SettingsValues>;
   passwords: Record<string, string | null>;
@@ -173,6 +194,7 @@ export type ProdArmed = {
 
 export type WorkspaceOption = {
   workspaceKey: string;
+  erpType: ErpType;
   label: string;
   displayName: string;
   branch: string | null;
@@ -181,6 +203,9 @@ export type WorkspaceOption = {
 };
 
 /** 패널 카드와 카드 명령의 대상. 활성 워크트리가 ERP가 아니어도 고를 수 있다. */
+/** 알아보지만 아직 기동하지 않는 프로젝트(erp-dcode)의 작업트리. 선택기에 고를 수 없게 보인다. */
+export type UnsupportedWorkspace = { project: string; label: string; reason: string };
+
 export type SelectedWorkspace = {
   workspaceKey: string;
   displayName: string;
@@ -210,6 +235,8 @@ export type RunnerSnapshot = {
   /** 이 컴퓨터에 열린 erp-gg 작업트리. 표시 한도 안의 것만 싣고 전체 수는 workspacesTotal에 있다. */
   workspaces: WorkspaceOption[];
   workspacesTotal: number;
+  /** 아직 지원하지 않는 프로젝트의 작업트리(표시 한도 안의 것) */
+  unsupportedWorkspaces: UnsupportedWorkspace[];
   /** workspace.list가 잘려 빠진 작업트리가 있을 수 있다. */
   workspacesTruncated: boolean;
   /** workspace.list를 읽지 못해 작업트리가 하나도 없는 것처럼 보인다. */
@@ -226,8 +253,10 @@ export type RunnerSnapshot = {
   pending: PendingAction[];
   notices: ActionNotice[];
   cliError: string | null;
-  prodAllowlist: ProdAllowlistView | null;
-  prodSecrets: ProdSecretsView;
+  /** 프로젝트별 운영 DB 접속 요약. 운영 기동은 고른 작업트리의 프로젝트 것만 쓴다. */
+  prodAllowlist: Record<ErpType, ProdAllowlistView | null>;
+  prodSecrets: Record<ErpType, ProdSecretsView>;
+  legacy: LegacyMigrationView;
   /** 행을 자르기 전 전체에서 센 정리 대상. bytes는 잰 것만 더한 값이고, measuring은 아직 재는 수, unknown은 재지 못한 수다. */
   cleanup: CleanupTotals;
   updatedAt: string;

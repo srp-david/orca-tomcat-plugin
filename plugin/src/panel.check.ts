@@ -2,14 +2,20 @@ import { defineCheck } from "orca/testing";
 import { scenarios } from "./panel.fixtures.ts";
 import type { RunnerSnapshot } from "./protocol.ts";
 
-/** 설정 탭이 읽는 플러그인 설정. 가짜 호스트만 쓰고, 운영 비밀번호는 설정에 두지 않는다. */
+/** 설정 탭이 읽는 프로젝트별 플러그인 설정. 가짜 호스트만 쓰고, 운영 비밀번호는 설정에 두지 않는다. */
 const SETTINGS = {
-  tomcatHome: "",
-  jdk8Home: "C:\\fake\\jdk1.8",
-  gradleJdkHome: "",
-  websquareHome: "",
-  devDatabases: "dev=dev-db.fake.example:1521:dev",
-  prodDatabases: "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u",
+  "erp-gg.tomcatHome": "",
+  "erp-gg.jdk8Home": "C:\\fake\\jdk1.8",
+  "erp-gg.gradleJdkHome": "",
+  "erp-gg.websquareHome": "",
+  "erp-gg.devDatabases": "dev=dev-db.fake.example:1521:dev",
+  "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u\nFACTORY=prod2-db.fake.example:1521:PROD2|fake-v",
+  "erp-ggfac.tomcatHome": "",
+  "erp-ggfac.jdk8Home": "",
+  "erp-ggfac.gradleJdkHome": "",
+  "erp-ggfac.websquareHome": "",
+  "erp-ggfac.devDatabases": "",
+  "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
 };
 
 const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" = "run") => ({
@@ -41,4 +47,10 @@ export default defineCheck({
   "settings-tab": scene(scenarios["prod-running"], "settings"),
   "settings-tab-needs-setting": scene(scenarios["env-needs-setting"], "settings"),
   "settings-tab-keyring-unavailable": scene(scenarios["prod-keyring-unavailable"], "settings"),
+  "multi-project-picker": scene(scenarios["multi-project"]),
+  "multi-project-prod-blocked": scene(scenarios["multi-project-prod-blocked"]),
+  "error-guide": scene(scenarios["error-guide"]),
+  "instances-tab-multi-project": scene(scenarios["multi-project"], "instances"),
+  "settings-tab-erp-ggfac": scene(scenarios["error-guide"], "settings"),
+  "settings-tab-legacy-conflict": scene(scenarios["legacy-conflict"], "settings"),
 });

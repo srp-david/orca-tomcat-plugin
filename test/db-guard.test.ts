@@ -281,14 +281,35 @@ test("지문으로만 막은 운영 대상의 오류에도 이름에 든 접속 
 test("플러그인과 CLI의 운영 지문 규칙이 같다(호스트·SID 대소문자 무시)", () => {
   const lines = `A=Prod-DB.fake.example:1521:PROD1|fake-u|fake-p\n# 주석\nB=${PROD_HOST}:1522:prod2|fake-u|fake-p`;
   assert.equal(
-    prodFingerprints(lines),
+    prodFingerprints([lines]),
     [
       databaseFingerprint({ host: "prod-db.fake.example", port: 1521, sid: "prod1" }),
       databaseFingerprint({ host: PROD_HOST, port: 1522, sid: "PROD2" }),
     ].join(","),
   );
-  assert.equal(prodFingerprints(""), "");
-  assert.equal(prodFingerprints("broken"), null);
+  assert.equal(prodFingerprints([""]), "");
+  assert.equal(prodFingerprints(["broken"]), null);
+});
+
+test("지문은 모든 프로젝트 운영 접속의 합집합이라, 한 프로젝트의 운영 DB가 다른 프로젝트 개발 목록에 섞여도 통과하지 못한다", () => {
+  // erp-gg 운영(가짜 PROD1)과 erp-ggfac 운영(가짜 PROD3). erp-gg 개발 목록에 실수로 erp-ggfac 운영 대상이 들어갔다.
+  const ggProd = `HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-gg-user`;
+  const facProd = "HYPERTEXERP=198.51.100.30:1521:PROD3|fake-fac-user";
+  const union = new Set(prodFingerprints([ggProd, facProd])!.split(","));
+  assert.equal(union.size, 2);
+  const mixedDev: AllowedDatabase[] = [...devList, { name: "섞인-fac-운영", type: "oracle", host: "198.51.100.30", port: 1521, sid: "PROD3" }];
+  const facTarget = context(resource("HYPERTEXERP", "jdbc:oracle:thin:@198.51.100.30:1521:PROD3"));
+  blockedWith("PROD_DB_BLOCKED", () => guardWith(DEV_ONLY(mixedDev, union), facTarget));
+  const onlyOwn = new Set(prodFingerprints([ggProd])!.split(","));
+  assert.equal(guardWith(DEV_ONLY(mixedDev, onlyOwn), facTarget).dbMode, "dev", "자기 프로젝트 지문만 쓰면 통과해 버린다(합집합이 필요한 까닭)");
+  assert.equal(prodFingerprints([ggProd, "broken"]), null, "한 프로젝트라도 형식이 틀리면 지문을 만들지 않는다");
+  assert.equal(prodFingerprints([ggProd, ggProd])!.split(",").length, 1, "같은 대상은 한 번만 싣는다");
+});
+
+test("보조 JNDI Resource가 없으면 기동은 막지 않고 가린 이름으로 구조 경고를 남긴다", () => {
+  const report = guard(context(resource("HYPERTEXERP", DEV_URL)));
+  assert.deepEqual(report.notices, [{ code: "SECONDARY_JNDI_MISSING", name: "FACTORY" }]);
+  assert.match(report.warnings[0] ?? "", /보조 JNDI FACTORY의 Resource가 context\.xml에 없습니다/);
 });
 
 test("저장·출력되는 JNDI 이름에서 목록의 호스트와 겹치는 부분은 가린다", () => {

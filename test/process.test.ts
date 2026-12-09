@@ -269,7 +269,7 @@ test("실제 CIM·TCP 조회로 프로세스와 리스너 소유자를 읽는다
 
 test("JVM 인자는 격리 경로·프로필·인스턴스 표시를 담고 디버그는 루프백에만 연다", () => {
   const paths = instancePaths("C:\\home", "0123456789ab");
-  const base = { tomcatHome: "C:\\tomcat", paths, instanceUuid: UUID };
+  const base = { erpType: "erp-gg" as const, tomcatHome: "C:\\tomcat", paths, instanceUuid: UUID };
   const args = jvmArguments({ ...base, jdwpPort: null });
   for (const flag of [
     "-Xms256m",
@@ -297,6 +297,16 @@ test("JVM 인자는 격리 경로·프로필·인스턴스 표시를 담고 디�
       "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:15005",
     ),
   );
+});
+
+test("erp-ggfac도 IntelliJ 실행 설정과 같은 프로필·역할 속성으로 띄운다", () => {
+  const paths = instancePaths("C:\\home", "0123456789ab");
+  const args = jvmArguments({ erpType: "erp-ggfac", tomcatHome: "C:\\tomcat", paths, instanceUuid: UUID, jdwpPort: null });
+  assert.deepEqual(
+    args.filter((arg) => /^-D(?:sfw\.profile|gg\.role|dcode\.role)=/.test(arg)),
+    ["-Dsfw.profile=local", "-Dgg.role=web"],
+  );
+  assert.ok(args.includes(`-DWEBSQUARE_HOME=${paths.websquareHome}`), "인스턴스별 WebSquare 홈을 쓴다");
 });
 
 test("자식 환경에서 JVM·Node 주입 변수를 지운다", () => {

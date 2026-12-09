@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import type { OrcaWorkerApi } from "orca/worker";
 import { clampText, fitSnapshot, MAX_LABEL_BYTES } from "./budget.ts";
+import type { ErpType } from "./contract.ts";
+import { perProject, UNSUPPORTED_PROJECTS } from "./projects.ts";
 import {
   isActive,
   type ActionNotice,
@@ -9,11 +11,13 @@ import {
   type InstanceDetail,
   type DbPreflight,
   type EnvironmentView,
+  type LegacyMigrationView,
   type PendingAction,
   type ProdAllowlistView,
   type ProdSecretsView,
   type RunnerSnapshot,
   type SelectedWorkspace,
+  type UnsupportedWorkspace,
   type WorkspaceOption,
 } from "./protocol.ts";
 import {
@@ -28,7 +32,7 @@ import {
   type StateRead,
   type TrackedInstance,
 } from "./state-reader.ts";
-import { locateWorkspaces, NO_WORKSPACE, readFocusedId, type LocalErp } from "./workspace-tracker.ts";
+import { locateWorkspaces, NO_WORKSPACE, readFocusedId, type LaterErp, type LocalErp } from "./workspace-tracker.ts";
 
 export interface Clock {
   now(): number;
@@ -51,8 +55,9 @@ export interface MonitorInput {
   log(message: string): void;
   remembered: string | null;
   remember(workspaceKey: string): Promise<void>;
-  prodAllowlist(): ProdAllowlistView | null;
-  prodSecrets?(): ProdSecretsView;
+  prodAllowlist(project: ErpType): ProdAllowlistView | null;
+  prodSecrets?(project: ErpType): ProdSecretsView;
+  legacy?(): LegacyMigrationView;
   preflightOf(workspaceKey: string): DbPreflight;
   environmentOf(workspaceKey: string): EnvironmentView | null;
   diagnose(workspace: Workspace, kind: Recheck): void;
@@ -66,7 +71,7 @@ export type Inspection =
 /** 카드 명령은 패널이 고른 작업트리, 팔레트 명령은 활성 워크트리를 대상으로 삼는다. */
 export type Scope = "selected" | "active";
 
-export type Workspace = { workspaceKey: string; workspacePath: string };
+export type Workspace = { workspaceKey: string; workspacePath: string; erpType: ErpType };
 
 export type Recheck = "check" | "force";
 
@@ -103,6 +108,9 @@ const IN_PROGRESS_MS = 1_000;
 const HIDDEN_FACTOR = 3;
 const HIDDEN_FLOOR_MS = 30_000;
 const LIST_FAILED = "작업공간 목록을 읽지 못했습니다. 새로고침해 다시 시도하세요.";
+/** 선택기에 고를 수 없게 싣는 아직 지원하지 않는 작업트리의 최대 수 */
+const MAX_LATER = 20;
+const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked: null };
 const runningSuffix = (httpPort: number) => ` [실행 중 :${httpPort}]`;
 const BASE_LABEL_BYTES = MAX_LABEL_BYTES - Buffer.byteLength(runningSuffix(65_535), "utf8");
 
@@ -122,6 +130,7 @@ export function createMonitor(input: MonitorInput): Monitor {
   let timer: unknown = null;
   let location: ActiveWorkspace = NO_WORKSPACE;
   let erps: LocalErp[] = [];
+  let later: LaterErp[] = [];
   let workspacesTruncated = false;
   let workspacesError: string | null = null;
   let relocate = true;
@@ -157,6 +166,7 @@ export function createMonitor(input: MonitorInput): Monitor {
       active: activeWorkspace(),
       workspaces: sortedErps().map(optionOf),
       workspacesTotal: erps.length,
+      unsupportedWorkspaces: later.slice(0, MAX_LATER).map(laterOf),
       workspacesTruncated,
       workspacesError,
       selected: chosen === null ? null : selectedOf(chosen, own),
@@ -166,8 +176,9 @@ export function createMonitor(input: MonitorInput): Monitor {
       readError,
       ...input.activity(),
       cliError: input.cliError(),
-      prodAllowlist: input.prodAllowlist(),
-      prodSecrets: input.prodSecrets?.() ?? { protection: "unknown", saved: [], blocked: null },
+      prodAllowlist: perProject((project) => input.prodAllowlist(project)),
+      prodSecrets: perProject((project) => input.prodSecrets?.(project) ?? NO_SECRETS),
+      legacy: input.legacy?.() ?? { pending: [], conflicts: [], error: null },
       cleanup: cleanupTotals(),
       updatedAt: new Date(clock.now()).toISOString(),
     };
@@ -232,13 +243,13 @@ export function createMonitor(input: MonitorInput): Monitor {
   }
 
   function selectedOf(erp: LocalErp, own: TrackedInstance | null): SelectedWorkspace {
-    const { workspaceKey, displayName, branch } = erp;
+    const { workspaceKey, displayName, branch, erpType } = erp;
     const instance = own === null ? null : cardOf(detailOf(own));
     return {
       workspaceKey,
       displayName,
       branch,
-      erpType: "erp-gg",
+      erpType,
       instance,
       dbPreflight: input.preflightOf(workspaceKey),
       environment: input.environmentOf(workspaceKey),
@@ -246,7 +257,7 @@ export function createMonitor(input: MonitorInput): Monitor {
   }
 
   /** main과 기능 브랜치가 갈리도록 브랜치 자리를 먼저 잡고 이름만 줄인다. */
-  function baseLabel({ displayName, branch }: LocalErp): string {
+  function baseLabel({ displayName, branch }: Pick<LocalErp, "displayName" | "branch">): string {
     const tail = branch === null ? "" : ` · ${clampText(branch, BASE_LABEL_BYTES / 2)}`;
     return `${clampText(displayName, BASE_LABEL_BYTES - Buffer.byteLength(tail, "utf8"))}${tail}`;
   }
@@ -272,7 +283,11 @@ export function createMonitor(input: MonitorInput): Monitor {
     const running = serving(own);
     const httpPort = running ? own.httpPort : null;
     const label = running ? `${baseLabel(erp)}${runningSuffix(own.httpPort)}` : baseLabel(erp);
-    return { workspaceKey: erp.workspaceKey, label, displayName: erp.displayName, branch: erp.branch, running, httpPort };
+    return { workspaceKey: erp.workspaceKey, erpType: erp.erpType, label, displayName: erp.displayName, branch: erp.branch, running, httpPort };
+  }
+
+  function laterOf({ project, displayName, branch }: LaterErp): UnsupportedWorkspace {
+    return { project, label: baseLabel({ displayName, branch }), reason: UNSUPPORTED_PROJECTS[project] ?? "아직 지원하지 않음" };
   }
 
   function wantCheck(kind: Recheck, asked: boolean): void {
@@ -371,7 +386,7 @@ export function createMonitor(input: MonitorInput): Monitor {
     });
     if (located.contextError !== null) log(`활성 워크트리를 읽지 못했습니다: ${String(located.contextError)}`);
     if (located.listError !== null) log(`작업공간 목록을 읽지 못했습니다: ${String(located.listError)}`);
-    ({ active: location, erps, truncated: workspacesTruncated } = located);
+    ({ active: location, erps, later, truncated: workspacesTruncated } = located);
     workspacesError = located.listError === null ? null : LIST_FAILED;
     if (contextGeneration === null || located.listError !== null) return;
     if (appliedFocusGeneration !== contextGeneration) focusMoved = true;

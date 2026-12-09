@@ -47,23 +47,28 @@ export function prodAllowlistView(text: string, knownHosts: readonly string[] = 
 }
 
 /**
- * 운영 목록 각 항목의 지문을 쉼표로 이은 값. CLI(src/config.ts의 databaseFingerprint)와 같은 규칙이다.
- * 형식이 틀린 목록은 지문을 만들 수 없어 null이다.
+ * 모든 프로젝트 운영 목록의 지문을 합쳐(중복 없이) 쉼표로 이은 값. CLI(src/config.ts의 databaseFingerprint)와 같은 규칙이다.
+ * 어느 프로젝트의 운영 DB든 다른 프로젝트의 개발 목록에 섞여 통과하지 못하게, 대상 프로젝트와 상관없이 합집합을 넘긴다.
+ * 한 프로젝트라도 형식이 틀리면 지문을 다 만들 수 없어 null이다.
  */
-export function prodFingerprints(text: string): string | null {
-  const parsed = parseProdSetting(text);
-  if (parsed.error !== null) return null;
-  return parsed.entries
-    .map(({ host, port, sid }) => createHash("sha256").update(`${host.toLowerCase()}:${port}:${sid.toLowerCase()}`).digest("hex"))
-    .join(",");
+export function prodFingerprints(texts: readonly string[]): string | null {
+  const found = new Set<string>();
+  for (const text of texts) {
+    const parsed = parseProdSetting(text);
+    if (parsed.error !== null) return null;
+    for (const { host, port, sid } of parsed.entries) {
+      found.add(createHash("sha256").update(`${host.toLowerCase()}:${port}:${sid.toLowerCase()}`).digest("hex"));
+    }
+  }
+  return [...found].join(",");
 }
 
 /**
- * CLI를 직접 불러도 개발 목록에 섞인 운영 대상을 막도록 지문을 OTR_HOME에 남긴다. 원문과 호스트는 쓰지 않는다.
- * 운영 목록 형식이 틀리면 invalid로 남겨 CLI가 DB 접속을 판정하지 않게 한다.
+ * CLI를 직접 불러도 개발 목록에 섞인 운영 대상을 막도록 모든 프로젝트의 지문을 OTR_HOME에 남긴다. 원문과 호스트는 쓰지 않는다.
+ * 어느 프로젝트든 운영 목록 형식이 틀리면 invalid로 남겨 CLI가 DB 접속을 판정하지 않게 한다.
  */
-export function writeProdFingerprints(otrRoot: string, text: string): void {
-  const fingerprints = prodFingerprints(text);
+export function writeProdFingerprints(otrRoot: string, texts: readonly string[]): void {
+  const fingerprints = prodFingerprints(texts);
   const body = {
     schemaVersion: 1,
     prodFingerprints: fingerprints === null || fingerprints === "" ? [] : fingerprints.split(","),

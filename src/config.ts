@@ -9,9 +9,14 @@ import {
   PROD_FINGERPRINTS_ENV,
   PROD_FINGERPRINTS_FILE,
   PROD_FINGERPRINTS_PENDING_FILE,
+  SETTINGS_PROJECT_ENV,
+  TOOL_KEYS,
+  TOOL_PATH_ENV,
   type AllowlistSource,
   type AllowlistSummary,
+  type ConfigProblemKind,
   type DoctorEnvironment,
+  type ErpType,
   type LowerAllowlistSource,
   type ToolKey,
   type ToolPathCheck,
@@ -51,6 +56,7 @@ type RawConfig = Readonly<Record<string, unknown>>;
 const CONFIG_FILE = "config.json";
 const DEV_SETTING = "플러그인 설정(개발 DB 허용 목록)";
 const PROD_SETTING = "플러그인 설정(운영 DB 허용 목록)";
+const FINGERPRINTS = { kind: "fingerprints" } as const;
 const HOST = /^[A-Za-z0-9._-]+$/;
 const SID = /^[A-Za-z0-9_$#]+$/;
 
@@ -63,7 +69,8 @@ export function javaExe(jdkHome: string): string {
 }
 
 function invalid(file: string, key: string, reason: string): never {
-  throw new OtrError("CONFIG_INVALID", `${file}의 ${key}: ${reason}`, { file, key });
+  const kind: ConfigProblemKind = file === CONFIG_FILE ? "config" : "dev";
+  throw new OtrError("CONFIG_INVALID", `${file}의 ${key}: ${reason}`, { file, key, kind });
 }
 
 /**
@@ -138,7 +145,7 @@ export function parseDatabaseLines(text: string, label: string): AllowedDatabase
       sid !== undefined &&
       SID.test(sid);
     if (!valid) {
-      throw new OtrError("CONFIG_INVALID", `${label} ${number}번째 줄: 형식은 이름=host:port:SID입니다.`, { line: number });
+      throw new OtrError("CONFIG_INVALID", `${label} ${number}번째 줄: 형식은 이름=host:port:SID입니다.`, { line: number, kind: "dev" });
     }
     return { name: name!, type: "oracle", host: host!, port: Number(port), sid: sid! };
   });
@@ -173,13 +180,14 @@ export function parseProdLines(text: string, label: string): ProdDatabase[] {
     if (!valid) {
       throw new OtrError("CONFIG_INVALID", `${label} ${number}번째 줄: 형식은 JNDI이름=host:port:SID|계정|비밀번호입니다.`, {
         line: number,
+        kind: "prod",
       });
     }
     return { name, type: "oracle" as const, host: host!, port: Number(port), sid: sid!, username: username!, password: password! };
   });
   const names = entries.map(({ name }) => name);
   const duplicated = names.find((name, index) => names.indexOf(name) !== index);
-  if (duplicated !== undefined) throw new OtrError("CONFIG_INVALID", `${label}: 같은 JNDI 이름이 두 번 있습니다.`);
+  if (duplicated !== undefined) throw new OtrError("CONFIG_INVALID", `${label}: 같은 JNDI 이름이 두 번 있습니다.`, { kind: "prod" });
   return entries;
 }
 
@@ -203,8 +211,19 @@ function ignoredWarning(source: Allowlist["source"], ignored: LowerAllowlistSour
  * config.json을 읽지 못했으면(configError) 그 파일을 봐야 할 때 그 오류로 막는다.
  * 운영 성격의 항목이 파일에 있어도 여기서는 개발 목록으로만 읽는다(운영 허용 근거가 되지 않는다).
  */
-function loadAllowlist(home: string, env: Env, config: RawConfig | null, configError: OtrError | null): Allowlist {
+function loadAllowlist(home: string, env: Env, config: RawConfig | null, configError: OtrError | null, erpType: ErpType): Allowlist {
   const setting = envValue(env, DEV_DATABASES_ENV) ?? "";
+  if (erpType !== LEGACY_PROJECT) {
+    // 팀 파일·config.json은 erp-gg의 목록이다. 다른 프로젝트는 그 프로젝트의 플러그인 설정만 쓴다.
+    if (settingLines(setting).length === 0) {
+      throw new OtrError(
+        "CONFIG_MISSING",
+        `${erpType}의 개발 DB 허용 목록이 없습니다. Tomcat 패널 설정 탭에서 ${erpType}을(를) 고르고 개발 DB 허용 목록을 입력하세요.`,
+        { kind: "dev" },
+      );
+    }
+    return { source: "setting", entries: parseDatabaseLines(setting, `${erpType} ${DEV_SETTING}`), ignored: [], warnings: [] };
+  }
   const teamExists = fs.lstatSync(path.join(home, ALLOWLIST_FILE), { throwIfNoEntry: false }) !== undefined;
   const legacy = config?.allowedDevDatabases;
   if (settingLines(setting).length > 0) {
@@ -223,7 +242,7 @@ function loadAllowlist(home: string, env: Env, config: RawConfig | null, configE
     throw new OtrError(
       "CONFIG_MISSING",
       `DEV DB 허용 목록이 없습니다. 플러그인 설정에 입력하거나 팀에서 받은 ${ALLOWLIST_FILE}을(를) ${home}에 넣으세요.`,
-      { path: path.join(home, ALLOWLIST_FILE) },
+      { path: path.join(home, ALLOWLIST_FILE), kind: "dev" },
     );
   }
   if (!Array.isArray(list) || list.length === 0) return invalid(source, "allowedDevDatabases", "하나 이상 필요합니다.");
@@ -254,6 +273,7 @@ function fingerprintsFromFile(home: string): string[] {
     throw new OtrError(
       "CONFIG_INVALID",
       "플러그인이 운영 DB 지문을 갱신하지 못해 DB 접속을 판정하지 않습니다. 지문 파일을 연 프로그램을 닫고 플러그인 설정을 다시 저장하세요.",
+      FINGERPRINTS,
     );
   }
   const file = path.join(home, PROD_FINGERPRINTS_FILE);
@@ -262,14 +282,14 @@ function fingerprintsFromFile(home: string): string[] {
   try {
     raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^﻿/, ""));
   } catch {
-    throw new OtrError("CONFIG_INVALID", `${PROD_FINGERPRINTS_FILE}을(를) 읽지 못해 DB 접속을 판정하지 않습니다.`);
+    throw new OtrError("CONFIG_INVALID", `${PROD_FINGERPRINTS_FILE}을(를) 읽지 못해 DB 접속을 판정하지 않습니다.`, FINGERPRINTS);
   }
   const { schemaVersion, prodFingerprints, invalid } = (raw ?? {}) as Record<string, unknown>;
   if (schemaVersion !== 1 || !Array.isArray(prodFingerprints) || !prodFingerprints.every(isFingerprint) || typeof invalid !== "boolean") {
-    throw new OtrError("CONFIG_INVALID", `${PROD_FINGERPRINTS_FILE}의 형식이 틀려 DB 접속을 판정하지 않습니다.`);
+    throw new OtrError("CONFIG_INVALID", `${PROD_FINGERPRINTS_FILE}의 형식이 틀려 DB 접속을 판정하지 않습니다.`, FINGERPRINTS);
   }
   if (invalid) {
-    throw new OtrError("CONFIG_INVALID", "플러그인 설정의 운영 DB 허용 목록 형식이 틀려 DB 접속을 판정하지 않습니다. 설정에서 고치세요.");
+    throw new OtrError("CONFIG_INVALID", "플러그인 설정의 운영 DB 허용 목록 형식이 틀려 DB 접속을 판정하지 않습니다. 설정에서 고치세요.", FINGERPRINTS);
   }
   return prodFingerprints as string[];
 }
@@ -279,7 +299,7 @@ function loadProdFingerprints(home: string, env: Env): ReadonlySet<string> {
   const text = (envValue(env, PROD_FINGERPRINTS_ENV) ?? "").trim();
   const fromEnv = text === "" ? [] : text.split(",");
   if (!fromEnv.every(isFingerprint)) {
-    throw new OtrError("CONFIG_INVALID", "플러그인이 넘긴 운영 DB 지문의 형식이 틀려 DB 접속을 판정하지 않습니다.");
+    throw new OtrError("CONFIG_INVALID", "플러그인이 넘긴 운영 DB 지문의 형식이 틀려 DB 접속을 판정하지 않습니다.", FINGERPRINTS);
   }
   return new Set([...fromEnv, ...fingerprintsFromFile(home)]);
 }
@@ -305,23 +325,50 @@ function caught<T>(run: () => T): T | OtrError {
   }
 }
 
-function failedSource(home: string, env: Env, raw: RawConfig | null, configError: OtrError | null): AllowlistSource {
+function failedSource(home: string, env: Env, raw: RawConfig | null, configError: OtrError | null, erpType: ErpType): AllowlistSource {
   if (settingLines(envValue(env, DEV_DATABASES_ENV) ?? "").length > 0) return "setting";
+  if (erpType !== LEGACY_PROJECT) return "none";
   if (fs.lstatSync(path.join(home, ALLOWLIST_FILE), { throwIfNoEntry: false }) !== undefined) return ALLOWLIST_FILE;
   return configError !== null || raw?.allowedDevDatabases !== undefined ? CONFIG_FILE : "none";
 }
 
-/** 경로·허용 목록·config.json이 틀려도 던지지 않는다. 판정은 쓰는 쪽이 한다. */
-export function readSetup(home: string, env: Env = process.env): Setup {
-  const config = caught(() => readConfigFile(home));
+/** 팀 파일·config.json·프로젝트 표시 없는 설정 환경 변수가 속하는 프로젝트(여러 프로젝트를 지원하기 전의 값). */
+export const LEGACY_PROJECT: ErpType = "erp-gg";
+
+/** 프로젝트마다 따로 두는 설정 환경 변수. 운영 지문은 모든 프로젝트의 합집합이라 넣지 않는다. */
+const PROJECT_ENV = [...TOOL_KEYS.map((key) => TOOL_PATH_ENV[key]), DEV_DATABASES_ENV, PROD_DATABASES_ENV];
+
+/**
+ * 이 작업트리의 프로젝트에 쓸 설정 환경 변수. 플러그인은 대상 작업트리의 프로젝트 값만 넘기고 SETTINGS_PROJECT_ENV에 그 프로젝트를 적는다.
+ * 적힌 프로젝트가 작업트리와 다르면 막는다. 적지 않았으면(CLI를 직접 부름) erp-gg의 값으로 보고, 다른 프로젝트에는 쓰지 않는다.
+ */
+export function projectEnv(env: Env, erpType: ErpType): Env {
+  const marker = (envValue(env, SETTINGS_PROJECT_ENV) ?? "").trim();
+  if (marker !== "" && marker !== erpType) {
+    throw new OtrError(
+      "CONFIG_INVALID",
+      `플러그인이 넘긴 설정은 다른 프로젝트(${/^[a-z][a-z0-9-]{0,31}$/.test(marker) ? marker : "알 수 없음"})의 것인데 이 작업트리는 ${erpType}입니다. 패널에서 새로고침한 뒤 다시 실행하세요.`,
+      { kind: "project" },
+    );
+  }
+  if (marker === erpType || erpType === LEGACY_PROJECT) return env;
+  const scoped = new Set(PROJECT_ENV);
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !scoped.has(name.toUpperCase())));
+}
+
+/** 경로·허용 목록·config.json이 틀려도 던지지 않는다. 판정은 쓰는 쪽이 한다. 프로젝트 표시가 작업트리와 다를 때만 던진다. */
+export function readSetup(home: string, erpType: ErpType, source: Env = process.env): Setup {
+  const env = projectEnv(source, erpType);
+  // config.json은 erp-gg의 경로·목록이다. 다른 프로젝트는 읽지 않는다(경로는 자동 탐지로 시작한다).
+  const config = erpType === LEGACY_PROJECT ? caught(() => readConfigFile(home)) : null;
   const configError = config instanceof OtrError ? config : null;
   const raw = config instanceof OtrError ? null : config;
-  const allowlist = caught(() => loadAllowlist(home, env, raw, configError));
+  const allowlist = caught(() => loadAllowlist(home, env, raw, configError, erpType));
   return {
     configError,
     paths: resolveToolPaths(env, raw, configError === null ? null : configError.message),
     allowlist,
-    allowlistSource: allowlist instanceof OtrError ? failedSource(home, env, raw, configError) : allowlist.source,
+    allowlistSource: allowlist instanceof OtrError ? failedSource(home, env, raw, configError, erpType) : allowlist.source,
     prod: caught(() => loadProdAllowlist(env)),
     prodFingerprints: caught(() => loadProdFingerprints(home, env)),
   };
@@ -353,6 +400,7 @@ export function requireToolPaths({ configError, paths }: Setup): ToolPaths {
   if (failed !== undefined) {
     throw new OtrError(failed.source === "none" ? "CONFIG_MISSING" : "CONFIG_INVALID", failed.detail, {
       key: failed.key,
+      kind: "paths",
       ...(failed.candidates.length === 0 ? {} : { candidates: failed.candidates }),
     });
   }
@@ -376,12 +424,12 @@ export function requireProdFingerprints({ prodFingerprints }: Setup): ReadonlySe
   return prodFingerprints;
 }
 
-export function loadToolPaths(home: string, env: Env = process.env): ToolPaths {
-  return requireToolPaths(readSetup(home, env));
+export function loadToolPaths(home: string, erpType: ErpType, env: Env = process.env): ToolPaths {
+  return requireToolPaths(readSetup(home, erpType, env));
 }
 
-export function loadConfig(home: string, env: Env = process.env): Config {
-  const setup = readSetup(home, env);
+export function loadConfig(home: string, erpType: ErpType, env: Env = process.env): Config {
+  const setup = readSetup(home, erpType, env);
   const allowlist = requireAllowlist(setup);
   return {
     ...requireToolPaths(setup),
