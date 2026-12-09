@@ -5458,6 +5458,24 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
     });
 
+    test("쓰기는 모두 성공하고 그 뒤 설정 읽기가 실패하면 성공으로 답하지 않고, 저장한 프로젝트와 운영 지문이 바뀌지 않았을 수 있다고 알린다", async () => {
+      const h = importSetup();
+      await h.start();
+      const failAfterLastWrite = async (key: string) => {
+        if (key === "erp-ggfac.prodDatabases") h.failingSettingsGets = Number.POSITIVE_INFINITY;
+        else h.afterSettingSet = failAfterLastWrite;
+      };
+      h.afterSettingSet = failAfterLastWrite;
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "moved-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
+      h.failingSettingsGets = 0;
+      assert.equal(reply.ok, false);
+      assert.equal(codeOfReply(reply), "SETTINGS_RELOAD_FAILED");
+      assert.match(reply.ok ? "" : reply.message, /^erp-gg, erp-ggfac 운영 DB 접속은 저장했지만 설정을 다시 읽지 못해 운영 DB 차단 기준\(운영 지문\)이 아직 바뀌지 않았을 수 있습니다\..*Orca를 다시 시작/);
+      assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
+      assert.notEqual(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
+    });
+
     test("왕복: 내보낸 내용을 그대로 가져오면 운영 접속 항목과 보관함 비밀번호가 그대로다", async () => {
       const h = importSetup();
       await h.start();

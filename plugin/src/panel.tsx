@@ -666,6 +666,11 @@ async function submitImport(token: string, pending: OpenedImport, shown: Project
   try {
     const reply = await plugin.request("runner.importSettings", { token, text: pending.text, base: pending.base });
     closeImport();
+    if (!reply.ok && reply.code === "SETTINGS_RELOAD_FAILED") {
+      await loadSettings();
+      notifyTransfer({ tone: "danger", title: "저장했지만 운영 DB 차단 기준을 맞추지 못했을 수 있습니다", lines: [reply.message] });
+      return;
+    }
     if (!reply.ok) {
       set(importText, pending.text);
       notifyTransfer(importFailed(reply.message));

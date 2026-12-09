@@ -828,7 +828,11 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
         return reply;
       } catch (error) {
         log(`가져오기를 저장한 뒤 설정을 다시 읽지 못했습니다(${codeOf(error)}).`);
-        return reply.ok ? reply : refuse("SETTINGS_WRITE_FAILED", `${reply.message} 설정을 다시 읽지 못했으니 설정 탭에서 확인하세요.`);
+        // worker는 설정이 바뀔 때와 시작할 때만 설정을 읽어 운영 지문을 다시 쓴다.
+        const stale =
+          "설정을 다시 읽지 못해 운영 DB 차단 기준(운영 지문)이 아직 바뀌지 않았을 수 있습니다. 그동안 새로 가져온 운영 DB는 개발 기동에서 막히지 않을 수 있으니, Orca를 다시 시작해 플러그인이 설정을 다시 읽게 하세요.";
+        if (!reply.ok) return refuse("SETTINGS_WRITE_FAILED", `${reply.message} 설정을 다시 읽지 못했으니 설정 탭에서 확인하세요.`);
+        return refuse("SETTINGS_RELOAD_FAILED", `${parsed.projects.map(({ project }) => project).join(", ")} 운영 DB 접속은 저장했지만 ${stale}`);
       }
     },
   };

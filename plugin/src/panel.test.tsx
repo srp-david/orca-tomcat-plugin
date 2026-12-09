@@ -1849,6 +1849,24 @@ describe("설정 가져오기 (붙여넣기)", () => {
     assert.equal(view.persisted.plugin.settingsImport ?? null, null);
   });
 
+  test("저장은 했지만 worker가 설정을 다시 읽지 못했다고 답하면 미리보기를 닫고 닫을 때까지 보이는 실패 안내로 알린다", async () => {
+    const message = "erp-gg 운영 DB 접속은 저장했지만 설정을 다시 읽지 못해 운영 DB 차단 기준(운영 지문)이 아직 바뀌지 않았을 수 있습니다. Orca를 다시 시작해 플러그인이 설정을 다시 읽게 하세요.";
+    const { view, host } = await openImport({ ...ARMED, "runner.importSettings": { ok: false, code: "SETTINGS_RELOAD_FAILED", message } });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    await paste(view, FILE);
+    await view.press({ role: "button", text: "확인하고 저장" });
+    await announce(view, host);
+    mock.timers.tick(60_000);
+    await view.settled();
+    const callout = view.find({ type: "Callout", label: "저장했지만 운영 DB 차단 기준을 맞추지 못했을 수 있습니다" });
+    assert.ok(callout);
+    assert.ok(callout.text.includes(message));
+    assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.equal(view.find({ type: "Callout", label: "설정을 가져왔습니다" }), null);
+    assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), "", "이미 저장한 내용은 붙여넣기 칸에 돌려 두지 않는다");
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+  });
+
   test("288-1 미리보기 뒤 패널 기억·저장소·worker 요청 어디에도 입력에만 있던 표식(설정 주석 메모, 중복 멤버의 앞쪽 값)이 없다", async () => {
     const memo = `# 메모 fake-memo-marker | 담당\n${GG}`;
     const host = mockHost({
