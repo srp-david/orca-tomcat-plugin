@@ -4753,6 +4753,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined, "옮긴 뒤 예전 보관함 키를 지운다");
       assert.deepEqual(stored(h), { HYPERTEXERP: "fake-old-pass" });
       assert.equal(h.secrets[passwordsKey("erp-gg")]!.includes("copied"), false, "이전을 마치면 복사본 표시를 걷어 낸다");
+      assert.equal(h.storage.legacyVaultMigrated, "done", "이전을 마쳤다는 기록을 남긴다");
       const snapshot = await settle(h);
       assert.deepEqual(snapshot.prodSecrets["erp-gg"], { protection: "os-keyring", saved: [true], blocked: null });
       assert.deepEqual(snapshot.legacy, { pending: [], conflicts: [], error: null });
@@ -4972,6 +4973,52 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
       assert.deepEqual(stored(h), { FACTORY: "fake-typed-pass" });
       assert.deepEqual((await settle(h)).prodSecrets["erp-gg"].saved, [false, true]);
+    });
+
+    test("이전하는 사이 예전 키 자체가 지워지면 복사본을 지우고 이전을 마친다", async () => {
+      const { h } = setup(STRIPPED);
+      const target = prodTargets(STRIPPED).get("HYPERTEXERP")!;
+      h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target, password: "fake-old-pass" } });
+      h.afterSecretSet = (key) => {
+        assert.equal(key, passwordsKey("erp-gg"));
+        delete h.secrets[LEGACY_PASSWORDS_KEY];
+      };
+      await h.start();
+      assert.deepEqual(stored(h) ?? {}, {}, "지운 비밀번호를 되살리지 않는다");
+      assert.equal(h.storage.legacyVaultMigrated, "done");
+      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked ?? "", /비밀번호가 보관함에 없어/);
+    });
+
+    test("이전 기록 없이 예전 키가 사라지고 복사본만 남았으면 다시 읽을 때 복사본을 지우고, 사람이 저장한 값은 둔다", async () => {
+      const LINES = `${STRIPPED}\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u2`;
+      const { h } = setup(LINES);
+      const targets = prodTargets(LINES);
+      h.secrets[passwordsKey("erp-gg")] = JSON.stringify({
+        HYPERTEXERP: { target: targets.get("HYPERTEXERP"), password: "fake-orphan-copy", copied: true },
+        FACTORY: { target: targets.get("FACTORY"), password: "fake-typed-pass" },
+      });
+      await h.start();
+      assert.deepEqual(stored(h), { FACTORY: "fake-typed-pass" });
+      assert.equal(h.storage.legacyVaultMigrated, "done");
+    });
+
+    test("이전 기록이 있으면 예전 키가 다시 생겨도 옮기지 않아, 표시가 남은 완료 항목을 지우거나 덮지 않는다", async () => {
+      const LINES = `${STRIPPED}\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u2`;
+      const { h } = setup(LINES);
+      const targets = prodTargets(LINES);
+      h.storage.legacyVaultMigrated = "done";
+      h.secrets[passwordsKey("erp-gg")] = JSON.stringify({ HYPERTEXERP: { target: targets.get("HYPERTEXERP"), password: "fake-migrated-pass", copied: true } });
+      const reappeared = JSON.stringify({
+        HYPERTEXERP: { target: targets.get("HYPERTEXERP"), password: "fake-stale-old-plugin" },
+        FACTORY: { target: targets.get("FACTORY"), password: "fake-other-old-plugin" },
+      });
+      h.secrets[LEGACY_PASSWORDS_KEY] = reappeared;
+      await h.start();
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-migrated-pass" }, "완료 항목을 그대로 둔다");
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], reappeared, "다시 생긴 예전 키는 건드리지 않는다");
+      const snapshot = await settle(h);
+      assert.deepEqual(snapshot.prodSecrets["erp-gg"].saved, [true, false]);
+      assert.deepEqual(snapshot.legacy, { pending: [], conflicts: [], error: null });
     });
 
     test("지난 이전이 남긴 복사본은 예전 키의 최신 값으로 바꾸고, 사람이 저장한 값은 그대로 둔다", async () => {

@@ -69,6 +69,11 @@ const PENDING =
   "설정에 아직 옮기지 못한 운영 비밀번호가 있어 운영 DB 접속과 비밀번호를 저장하지 않았습니다. 설정 탭 위쪽의 이유를 해결하거나 Orca 설정에서 고치세요.";
 const VAULT_PENDING =
   "예전 보관함의 erp-gg 운영 비밀번호를 아직 옮기지 못해 비밀번호를 저장하지 않았습니다. 설정 탭 위쪽의 이유를 확인하세요.";
+/**
+ * 예전 보관함 키를 erp-gg 키로 다 옮겼다는 기록(플러그인 저장소). 기록이 있으면 예전 키를 다시 보지 않는다.
+ * 그 뒤 예전 키가 다시 생겼다면 업데이트 전 플러그인이 쓴 값이라 옮기지 않는다.
+ */
+const VAULT_DONE_KEY = "legacyVaultMigrated";
 /** 이전 중 다른 화면이 운영 접속을 계속 바꾸면 이만큼만 다시 계산하고 다음 변경 알림에 맡긴다. */
 const MIGRATE_TRIES = 3;
 
@@ -103,7 +108,7 @@ export interface LoadedSettings {
 }
 
 export interface SettingsStoreInput {
-  orca: Pick<OrcaWorkerApi, "settings" | "secrets" | "host">;
+  orca: Pick<OrcaWorkerApi, "settings" | "secrets" | "host" | "storage">;
   now(): number;
   log(message: string): void;
   /** 저장 토큰을 1단계를 요청한 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
@@ -134,7 +139,7 @@ const isStoredPassword = (value: unknown): value is StoredPassword =>
 /**
  * 예전 키의 항목을 새 키에 합친다. 새 키에 사람이 저장한 값(copied 없음)이 있으면 그 값을 두고, 없거나 복사본이면 예전 값으로 둔다.
  * 지난 시도가 남긴 복사본 중 예전 키에서 빠진 이름은 지운다(예전 키에서 지운 비밀번호를 되살리지 않는다).
- * 이전을 마치면 표시를 걷어 내므로(withoutCopied), 표시가 남은 항목은 끝나지 않은 이전의 복사본뿐이다.
+ * 이전을 마치면 표시를 걷어 내고(withoutCopied) 완료 기록을 남겨 그 뒤로는 합치지 않으므로, 합칠 때 표시가 남은 항목은 끝나지 않은 이전의 복사본뿐이다.
  */
 function mergeLegacy(current: Stored, legacy: Stored): Stored {
   const merged: Stored = Object.fromEntries(Object.entries(current).filter(([name, entry]) => entry.copied !== true || Object.hasOwn(legacy, name)));
@@ -282,6 +287,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   async function migrateLegacyVault(hold: boolean): Promise<{ block: string | null; notice: string | null }> {
     vaultPending = false;
     if (protection !== "os-keyring") return { block: null, notice: null };
+    const done = await readVaultDone();
+    if (done === "yes") return { block: null, notice: null };
     let legacyRaw: string | null;
     try {
       legacyRaw = await orca.secrets.get(LEGACY_PASSWORDS_KEY);
@@ -291,8 +298,18 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       const block = "예전 보관함의 erp-gg 운영 비밀번호를 읽지 못해 erp-gg 운영 DB로 기동하지 않습니다. Orca를 다시 시작한 뒤 확인하세요(다시 입력하지 않아도 됩니다).";
       return { block, notice: block };
     }
-    if (legacyRaw === null) return { block: null, notice: null };
-    if (parsePasswords(legacyRaw) === null) {
+    if (done === "unknown") {
+      // 이미 옮겼는지 모르면 옮기지 않는다(업데이트 전 플러그인이 다시 만든 예전 키로 옮긴 값을 덮지 않게).
+      if (legacyRaw === null) return { block: null, notice: null };
+      vaultPending = true;
+      const block = "플러그인 저장소를 읽지 못해 예전 보관함의 erp-gg 운영 비밀번호를 옮기지 않았습니다. erp-gg 운영 DB로 기동하지 않으며, 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
+      return { block, notice: block };
+    }
+    const key = passwordsKey(LEGACY_PROJECT);
+    if (legacyRaw === null) {
+      // 예전 키가 없는데 끝나지 않은 이전의 복사본이 남았으면 예전 키가 지워진 것이다. 아래에서 빈 예전 키로 합쳐 복사본을 지운다.
+      if (!(await hasCopies(key))) return { block: null, notice: null };
+    } else if (parsePasswords(legacyRaw) === null) {
       // 읽을 수 없는 값은 옮길 것이 없다. 지우지 않고 두며, erp-gg 비밀번호는 새로 입력할 수 있게 막지 않는다.
       log("예전 보관함 키의 형식이 올바르지 않아 옮기지 않았습니다.");
       return { block: null, notice: "예전 보관함의 운영 비밀번호 형식이 올바르지 않아 옮기지 않았습니다. 설정 탭에서 erp-gg 운영 비밀번호를 다시 입력하세요." };
@@ -301,9 +318,9 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     // 운영 접속 칸이 막힌 이유를 erp-gg 운영 기동 차단으로 이미 보인다. 보관함은 그 칸을 옮긴 뒤 옮긴다.
     if (hold) return { block: null, notice: null };
     const failed = "예전 보관함의 erp-gg 운영 비밀번호를 새 자리로 옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다. 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
-    const key = passwordsKey(LEGACY_PROJECT);
     try {
       for (let attempt = 0; attempt < MIGRATE_TRIES; attempt++) {
+        // 예전 키가 없으면(지워졌으면) 빈 목록으로 합쳐, 지운 비밀번호의 복사본을 되살리지 않는다.
         const legacy = parsePasswords(legacyRaw);
         if (legacy === null) throw new Error("source_invalid");
         remember(legacy);
@@ -319,14 +336,11 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
         }
         const again = await orca.secrets.get(LEGACY_PASSWORDS_KEY);
         if (again === legacyRaw) {
-          await orca.secrets.delete(LEGACY_PASSWORDS_KEY);
+          if (legacyRaw !== null) await orca.secrets.delete(LEGACY_PASSWORDS_KEY);
           vaultPending = false;
           log("예전 보관함 키의 운영 비밀번호를 erp-gg 키로 옮기고 예전 키를 지웠습니다.");
           await clearCopiedMarks(key);
-          return { block: null, notice: null };
-        }
-        if (again === null) {
-          vaultPending = false;
+          await markVaultDone();
           return { block: null, notice: null };
         }
         legacyRaw = again;
@@ -338,7 +352,38 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     }
   }
 
-  /** 이전을 마친 뒤 복사본 표시를 걷어 낸다. 실패해도 예전 키가 없으면 표시는 쓰이지 않는다(다음 이전 때만 읽는다). */
+  async function readVaultDone(): Promise<"yes" | "no" | "unknown"> {
+    try {
+      return (await orca.storage.get(VAULT_DONE_KEY)) === "done" ? "yes" : "no";
+    } catch (cause) {
+      log(`예전 보관함 이전 기록을 읽지 못했습니다(${codeOf(cause)}).`);
+      return "unknown";
+    }
+  }
+
+  /** 다 옮긴 뒤 기록한다. 실패하면 다음에 읽을 때 남은 복사본 정리와 기록을 다시 한다. */
+  async function markVaultDone(): Promise<void> {
+    try {
+      await orca.storage.set(VAULT_DONE_KEY, "done");
+    } catch (cause) {
+      log(`예전 보관함 이전 기록을 남기지 못했습니다(${codeOf(cause)}).`);
+    }
+  }
+
+  async function hasCopies(key: string): Promise<boolean> {
+    try {
+      const current = parsePasswords(await orca.secrets.get(key));
+      return current !== null && Object.values(current).some(({ copied }) => copied === true);
+    } catch {
+      // 읽지 못하면 아래 이전 단계가 다시 읽다 실패해 막는다.
+      return true;
+    }
+  }
+
+  /**
+   * 이전을 마친 뒤 복사본 표시를 걷어 낸다. 실패해도 완료 기록이 남으면 표시는 다시 읽지 않는다.
+   * 둘 다 실패하면 다음에 읽을 때 남은 복사본을 지워진 원본의 것으로 보고 지운다(운영 기동이 막히는 쪽으로만 실패한다. README 남은 위험).
+   */
   async function clearCopiedMarks(key: string): Promise<void> {
     try {
       const current = parsePasswords(await orca.secrets.get(key));
