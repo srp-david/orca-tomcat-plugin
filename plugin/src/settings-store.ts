@@ -51,7 +51,11 @@ import type {
 export const PASSWORDS_KEY = LEGACY_PASSWORDS_KEY;
 
 /** 보관함 한 항목 */
-export type StoredPassword = { target: string; password: string };
+/**
+ * 보관함의 운영 비밀번호 한 건. copied는 예전 보관함 키에서 옮겨 온 복사본 표시다. 사람이 설정 탭에서 저장한 값에는 없다.
+ * 예전 키를 다 옮기기 전에는 표시가 있는 복사본만 예전 키의 최신 값으로 바꾸고, 표시가 없는 값은 새 값으로 둔다.
+ */
+export type StoredPassword = { target: string; password: string; copied?: true };
 type Stored = Record<string, StoredPassword>;
 
 /** 설정 저장 토큰은 1단계 뒤 이 시간 안에, 그 패널에서 한 번만 쓸 수 있다. */
@@ -125,7 +129,17 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const textOf = (value: JsonValue | undefined): string => (typeof value === "string" ? value : "");
 
 const isStoredPassword = (value: unknown): value is StoredPassword =>
-  isRecord(value) && typeof value.target === "string" && typeof value.password === "string";
+  isRecord(value) && typeof value.target === "string" && typeof value.password === "string" && (value.copied === undefined || value.copied === true);
+
+/** 예전 키의 항목을 새 키에 합친다. 새 키에 사람이 저장한 값(copied 없음)이 있으면 그 값을 두고, 없거나 복사본이면 예전 값으로 둔다. */
+function mergeLegacy(current: Stored, legacy: Stored): Stored {
+  const merged: Stored = { ...current };
+  for (const [name, { target, password }] of Object.entries(legacy)) {
+    const existing = current[name];
+    if (existing === undefined || existing.copied === true) merged[name] = { target, password, copied: true };
+  }
+  return merged;
+}
 
 function parsePasswords(raw: string | null): Stored | null {
   if (raw === null) return {};
@@ -252,8 +266,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   }
 
   /**
-   * 예전 보관함 키(prodPasswords)를 erp-gg 키로 옮긴다. 새 키에 이미 있던 이름은 새 값을 둔다. 새 키에 쓰고 다시 읽어 같은지 보고,
-   * 예전 키도 다시 읽어 옮긴 값 그대로일 때만 지운다. 그사이 예전 키가 바뀌었으면 처음 새 키 내용에 바뀐 값을 다시 합친다.
+   * 예전 보관함 키(prodPasswords)를 erp-gg 키로 옮긴다(mergeLegacy). 새 키에 쓰고 다시 읽어 같은지 보고,
+   * 예전 키도 다시 읽어 옮긴 값 그대로일 때만 지운다. 그사이 예전 키가 바뀌었으면 바뀐 값으로 다시 합친다.
    * 옮기지 못하면 예전 키를 그대로 두고 erp-gg 운영 기동을 막는 이유를 준다(다음에 읽을 때 다시 옮긴다).
    * 예전 운영 접속 칸을 아직 옮기지 못했으면(hold) 보관함은 옮기지 않고 erp-gg 비밀번호를 잠근다. 비어 있는 erp-gg 운영 접속을
    * 기준으로 옮긴 비밀번호를 정리해 원본까지 잃지 않게 하려는 것이다.
@@ -281,21 +295,19 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     if (hold) return { block: null, notice: null };
     const failed = "예전 보관함의 erp-gg 운영 비밀번호를 새 자리로 옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다. 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
     const key = passwordsKey(LEGACY_PROJECT);
-    let base: Stored | null = null;
-    let wrote: string | null = null;
     try {
-      base = parsePasswords(await orca.secrets.get(key));
-      if (base === null) throw new Error("target_unreadable");
-      remember(base);
       for (let attempt = 0; attempt < MIGRATE_TRIES; attempt++) {
         const legacy = parsePasswords(legacyRaw);
         if (legacy === null) throw new Error("source_invalid");
         remember(legacy);
-        const merged = JSON.stringify({ ...legacy, ...base });
-        const current = await orca.secrets.get(key);
-        if (current !== merged && JSON.stringify(parsePasswords(current)) !== merged) {
+        // 쓰기 직전에 새 키를 다시 읽어 합친다. 그사이 사람이 저장한 값은 덮어쓰지 않는다.
+        const current = parsePasswords(await orca.secrets.get(key));
+        if (current === null) throw new Error("target_unreadable");
+        remember(current);
+        const merged = JSON.stringify(mergeLegacy(current, legacy));
+        if (merged !== JSON.stringify(current)) {
           await orca.secrets.set(key, merged);
-          wrote = merged;
+          // 확인이 어긋나면 되돌리지 않는다. 예전 키를 두고 다음에 읽을 때 지금 새 키 내용에 다시 합친다(복사본 표시로 구분한다).
           if (JSON.stringify(parsePasswords(await orca.secrets.get(key))) !== merged) throw new Error("copy_mismatch");
         }
         const again = await orca.secrets.get(LEGACY_PASSWORDS_KEY);
@@ -314,15 +326,6 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       throw new Error("source_changing");
     } catch (cause) {
       log(`예전 보관함 키를 erp-gg 키로 옮기지 못했습니다(${codeOf(cause)}).`);
-      // 다음에 처음부터 다시 합치도록 새 키를 이번에 쓰기 전 내용으로 되돌린다. 되돌리지 못해도 예전 키는 남아 있다.
-      if (wrote !== null && base !== null) {
-        try {
-          if (Object.keys(base).length === 0) await orca.secrets.delete(key);
-          else await orca.secrets.set(key, JSON.stringify(base));
-        } catch (undo) {
-          log(`erp-gg 보관함 키를 되돌리지 못했습니다(${codeOf(undo)}).`);
-        }
-      }
       return { block: failed, notice: failed };
     }
   }

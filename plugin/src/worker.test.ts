@@ -383,6 +383,8 @@ class Harness {
   secretWrites = 0;
   /** secrets.set이 끝나기 전에 부르는 갈고리(다른 화면이 그사이 설정을 바꾸는 경우 등) */
   beforeSecretSet: (() => Promise<void>) | null = null;
+  /** secrets.set이 끝난 직후 한 번 부르는 갈고리(쓴 뒤 확인하기 전에 다른 쪽이 같은 키를 바꾸는 경우) */
+  afterSecretSet: ((key: string) => void) | null = null;
   failingSettingSets = 0;
   /** 이 키의 settings.set은 실패시킨다(그 칸만 못 쓰는 경우) */
   failSettingKey: string | null = null;
@@ -572,6 +574,9 @@ class Harness {
           this.beforeSecretSet = null;
           await hook?.();
           this.secrets[key] = value;
+          const after = this.afterSecretSet;
+          this.afterSecretSet = null;
+          after?.(key);
           return { ok: true };
         },
         "secrets.delete": ({ key }: { key: string }) => {
@@ -4917,6 +4922,44 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
       assert.deepEqual(stored(h), { HYPERTEXERP: "fake-newer-pass" }, "바뀐 비밀번호를 쓴다");
       assert.equal((await settle(h)).prodSecrets["erp-gg"].blocked, null);
+    });
+
+    test("예전 보관함 키를 쓴 직후 다른 쪽이 erp-gg 키에 저장하면 되돌리지 않고 그 값을 두며, 다음에 읽을 때 예전 키만 지운다", async () => {
+      const { h } = setup(STRIPPED);
+      const target = prodTargets(STRIPPED).get("HYPERTEXERP")!;
+      h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target, password: "fake-old-pass" } });
+      h.afterSecretSet = (key) => {
+        assert.equal(key, passwordsKey("erp-gg"));
+        h.secrets[key] = JSON.stringify({ HYPERTEXERP: { target, password: "fake-newer-pass" } });
+      };
+      await h.start();
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-newer-pass" }, "확인이 어긋나도 새 키를 되돌리지 않는다");
+      assert.notEqual(h.secrets[LEGACY_PASSWORDS_KEY], undefined, "확인하지 못했으면 예전 키를 둔다");
+      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked ?? "", /옮기지 못해/);
+
+      await h.orca.settings.set("pollIntervalSeconds", 15);
+      const recovered = await settle(h);
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-newer-pass" }, "사람이 저장한 새 값을 예전 값으로 덮지 않는다");
+      assert.equal(recovered.prodSecrets["erp-gg"].blocked, null);
+    });
+
+    test("지난 이전이 남긴 복사본은 예전 키의 최신 값으로 바꾸고, 사람이 저장한 값은 그대로 둔다", async () => {
+      const LINES = `${STRIPPED}\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u2`;
+      const { h } = setup(LINES);
+      const targets = prodTargets(LINES);
+      h.secrets[passwordsKey("erp-gg")] = JSON.stringify({
+        HYPERTEXERP: { target: targets.get("HYPERTEXERP"), password: "fake-stale-copy", copied: true },
+        FACTORY: { target: targets.get("FACTORY"), password: "fake-typed-pass" },
+      });
+      h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({
+        HYPERTEXERP: { target: targets.get("HYPERTEXERP"), password: "fake-latest-pass" },
+        FACTORY: { target: targets.get("FACTORY"), password: "fake-old-factory" },
+      });
+      await h.start();
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-latest-pass", FACTORY: "fake-typed-pass" });
+      assert.deepEqual((await settle(h)).prodSecrets["erp-gg"], { protection: "os-keyring", saved: [true, true], blocked: null });
     });
 
     test("예전 칸과 erp-gg 칸의 값이 다르면 옮기지 않고 erp-gg 칸을 쓰며, 운영 접속이 다르면 erp-gg 운영 기동을 막는다", async () => {
