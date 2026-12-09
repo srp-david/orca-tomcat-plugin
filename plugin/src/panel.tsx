@@ -512,7 +512,6 @@ function tipKey(id: TipId): string {
   return `${id}:${hash.toString(16).padStart(8, "0")}`;
 }
 
-/** 설정 탭을 볼 때 안내마다 처음 보인 때를 남긴다. 지금 안내가 아닌 열쇠(글이 바뀐 예전 안내)는 버린다. */
 function noteTipsSeen(): void {
   const before = read(tipMemory);
   const now = Date.now();
