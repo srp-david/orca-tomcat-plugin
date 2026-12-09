@@ -306,6 +306,7 @@ export function setup(ctx: PanelContext): () => void {
   ctx.subscriptions.push(
     plugin.on("runner.changed", (next) => {
       set(snapshot, next);
+      keepCurrentTipsSeen();
       visibility.forgetAcknowledgement();
       visibility.want(read(visible));
     }),
@@ -332,7 +333,6 @@ export function setup(ctx: PanelContext): () => void {
     settings.onDidChange(() => void loadSettings()),
   );
   restoreImport();
-  if (read(tab) === "settings") keepCurrentTipsSeen();
   // 패널을 (다시) 열면 지난 명령의 안내는 지운 상태로 받는다.
   void load("runner.snapshot", { opened: true });
   void loadSettings();
@@ -506,27 +506,31 @@ async function submitSettings(token: string, payload: Omit<SettingsSave, "token"
   }
 }
 
-function tipKey(id: TipId): string {
+export function tipKey(id: string, text: string): string {
   let hash = 0x811c9dc5;
-  for (const char of TIPS[id].text) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193) >>> 0;
+  for (const char of text) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193) >>> 0;
   return `${id}:${hash.toString(16).padStart(8, "0")}`;
 }
 
+const keyOfTip = (id: TipId) => tipKey(id, TIPS[id].text);
+
 function keepCurrentTipsSeen(): void {
+  // 안내를 실제로 그릴 수 있을 때(worker 상태를 받아 설정 탭을 그릴 때)부터 7일을 센다.
+  if (read(tab) !== "settings" || read(snapshot) === null) return;
   const before = read(tipMemory);
   const now = Date.now();
-  const next = Object.fromEntries((Object.keys(TIPS) as TipId[]).map((id) => [tipKey(id), before[tipKey(id)] ?? { firstSeen: now }]));
+  const next = Object.fromEntries((Object.keys(TIPS) as TipId[]).map((id) => [keyOfTip(id), before[keyOfTip(id)] ?? { firstSeen: now }]));
   if (JSON.stringify(next) !== JSON.stringify(before)) set(tipMemory, next);
 }
 
 function dismissTip(id: TipId): void {
-  const key = tipKey(id);
+  const key = keyOfTip(id);
   const before = read(tipMemory);
   set(tipMemory, { ...before, [key]: { firstSeen: before[key]?.firstSeen ?? Date.now(), dismissed: true } });
 }
 
 function Tip({ id }: { id: TipId }) {
-  const seen = read(tipMemory)[tipKey(id)];
+  const seen = read(tipMemory)[keyOfTip(id)];
   if (seen !== undefined && (seen.dismissed === true || Date.now() - seen.firstSeen >= TIP_DAYS_MS)) return null;
   return (
     <Row gap="xs" align="start" justify="between">
@@ -540,7 +544,7 @@ function Tip({ id }: { id: TipId }) {
 
 function showTab(value: TabKey): void {
   set(tab, value);
-  if (value === "settings") keepCurrentTipsSeen();
+  keepCurrentTipsSeen();
 }
 
 function notifyTransfer(notice: TransferNotice | null): void {
@@ -673,6 +677,7 @@ async function submitImport(token: string, pending: PendingImport, shown: Projec
 async function load(name: "runner.snapshot" | "runner.refresh", input?: { opened: boolean }): Promise<void> {
   try {
     set(snapshot, name === "runner.snapshot" ? await plugin.request(name, input) : await plugin.request(name));
+    keepCurrentTipsSeen();
     set(failure, null);
   } catch (error) {
     set(failure, messageOf(error));
@@ -1606,7 +1611,7 @@ function LegacyNotice({ state }: { state: RunnerSnapshot }) {
       <Stack gap="xs">
         {error === null ? null : <Text size="sm">{error}</Text>}
         {conflicts.length === 0 ? null : (
-          <Text size="sm">{`예전 칸(${labels(conflicts)})과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다. 예전 칸은 Orca 설정 화면에 보이지 않으므로, 설정 탭에서 erp-gg의 그 칸을 비우고 저장하세요. 플러그인이 예전 값을 erp-gg 칸으로 옮기고 예전 칸을 비웁니다. 지금 값을 쓰려면 그 뒤 다시 적어 저장하세요.`}</Text>
+          <Text size="sm">{`예전 칸(${labels(conflicts)})과 erp-gg 칸의 값이 달라 옮기지 않고, 지금은 erp-gg 칸 값을 씁니다. 예전 칸은 Orca 설정 화면에 보이지 않습니다. 예전 값을 erp-gg로 가져오려면 설정 탭에서 erp-gg의 그 칸을 비우고 저장하세요. 운영 DB 접속 칸을 비우면 erp-gg의 저장된 운영 비밀번호가 지워지므로 다시 입력해야 합니다.`}</Text>
         )}
         {pending.length === 0 ? null : <Text size="sm">{`아직 옮기지 못한 칸: ${labels(pending)}`}</Text>}
       </Stack>

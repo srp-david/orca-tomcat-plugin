@@ -1531,8 +1531,9 @@ describe("여러 프로젝트", () => {
   test("예전 설정을 erp-gg로 옮기지 못했거나 충돌하면 설정 탭에 이유와 할 일을 보인다", async () => {
     const { view } = await show(scenarios["legacy-conflict"], {}, { tab: "settings", settings: SETTINGS });
     const notice = view.find({ type: "Callout", label: "예전 설정을 erp-gg로 옮기는 중 문제가 있습니다" });
-    assert.match(notice?.text ?? "", /예전 칸\(운영 DB 접속\)과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다/);
-    assert.match(notice?.text ?? "", /예전 칸은 Orca 설정 화면에 보이지 않으므로, 설정 탭에서 erp-gg의 그 칸을 비우고 저장하세요/);
+    assert.match(notice?.text ?? "", /예전 칸\(운영 DB 접속\)과 erp-gg 칸의 값이 달라 옮기지 않고, 지금은 erp-gg 칸 값을 씁니다/);
+    assert.match(notice?.text ?? "", /지금은 erp-gg 칸 값을 씁니다\. 예전 칸은 Orca 설정 화면에 보이지 않습니다\. 예전 값을 erp-gg로 가져오려면 설정 탭에서 erp-gg의 그 칸을 비우고 저장하세요/);
+    assert.match(notice?.text ?? "", /운영 DB 접속 칸을 비우면 erp-gg의 저장된 운영 비밀번호가 지워지므로 다시 입력해야 합니다/, "비밀번호 삭제를 미리 알린다");
     assert.doesNotMatch(notice?.text ?? "", /\(예전 값\)/, "없어진 칸을 가리키지 않는다");
   });
 
@@ -1940,14 +1941,33 @@ describe("설정 탭 정보성 안내 닫기", () => {
     assert.deepEqual(visibleTips(again.view), [], "다시 열어도 닫힌 채다");
   });
 
-  test("글이 바뀐 안내는 닫았어도 다시 뜬다", async () => {
+  test("글이 바뀐 안내는 닫았어도 다시 뜬다: 기억 열쇠는 화면에 보인 글로 정해진다", async () => {
     const first = await open();
+    const text = first.view.find({ type: "Text", text: TIPS[0]!.text })!.text;
     await first.view.press({ label: TIPS[0]!.label });
-    const memory = remembered(first.host);
+    assert.equal(remembered(first.host)[panel.tipKey("sameValues", text)]?.dismissed, true, "보인 글로 만든 열쇠에 닫음을 기억한다");
+    assert.notEqual(panel.tipKey("sameValues", text), panel.tipKey("sameValues", `${text} `), "글이 다르면 열쇠도 다르다");
     await first.view.unmount();
-    const changed = Object.fromEntries(Object.entries(memory).map(([key, value]) => [key.replace(/:[^:]+$/, ":00000000"), value]));
-    const again = await open({ settingsTips: changed });
-    assert.ok(visibleTips(again.view).includes(TIPS[0]!.label));
+    const olderText = { [panel.tipKey("sameValues", "예전 안내 글")]: { firstSeen: Date.now(), dismissed: true } };
+    const again = await open({ settingsTips: olderText });
+    assert.ok(visibleTips(again.view).includes(TIPS[0]!.label), "다른 글에 대한 닫음은 지금 안내를 숨기지 않는다");
+  });
+
+  test("294-2 worker 상태를 받지 못해 설정 탭을 그리지 못한 패널은 처음 보인 때를 남기지 않고, 그린 뒤에 남긴다", async () => {
+    const host = mockHost({
+      settings: SETTINGS,
+      requests: {
+        "runner.snapshot": () => {
+          throw hostError("timeout", "worker did not answer");
+        },
+        "runner.visibility": null,
+      },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings" } } });
+    await view.settled();
+    assert.equal(host.data().storage.settingsTips, undefined, "안내를 그리지 못했으면 7일을 세지 않는다");
+    await view.post("runner.changed", scenarios["prod-running"]);
+    assert.equal(Object.keys(remembered(host)).length, 3, "그린 뒤에 처음 보인 때를 남긴다");
   });
 
   test("닫지 않아도 처음 보인 뒤 7일이 지나면 뜨지 않는다", async () => {

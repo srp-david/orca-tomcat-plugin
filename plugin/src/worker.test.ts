@@ -4964,6 +4964,19 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(JSON.stringify([snapshot, h.worker.logs]).includes("prod-legacy.fake.example"), false, "호스트는 화면·로그에서 가린다");
     });
 
+    test("294-1 경로 칸 충돌은 erp-gg 칸을 비우고 저장해 풀어도 저장된 운영 비밀번호가 그대로다", async () => {
+      const { h } = setup(STRIPPED);
+      seedVault(h, { HYPERTEXERP: "fake-gg-pass" });
+      Object.assign(h.settings, { tomcatHome: "C:\\old\\tomcat", "erp-gg.tomcatHome": "C:\\new\\tomcat" });
+      await h.start();
+      assert.deepEqual((await settle(h)).legacy.conflicts, ["tomcatHome"]);
+      assert.deepEqual(await save(h, { values: { tomcatHome: "" } }), { ok: true });
+      await settle(h);
+      assert.equal(await h.orca.settings.get("erp-gg.tomcatHome"), "C:\\old\\tomcat", "예전 값을 erp-gg 칸으로 옮긴다");
+      assert.equal(await h.orca.settings.get("tomcatHome"), "");
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-gg-pass" }, "운영 비밀번호는 그대로다");
+    });
+
     test("예전 칸이 erp-gg 칸과 충돌하면 설정 탭에서 erp-gg 칸을 비우고 저장해 예전 값을 옮기고 예전 칸을 비울 수 있다(선언하지 않은 칸)", async () => {
       const h = harness();
       const dir = h.erpWorktree("gg");
@@ -4999,7 +5012,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(publishedOf(h).invalid, true);
       const reply = await h.worker.request("runner.start", startOf(dir));
       assert.equal(reply.ok ? null : reply.code, "PROD_LIST_INVALID");
-      assert.match(reply.ok ? "" : reply.message, /예전 운영 DB 접속 칸\(prodDatabases\)의 운영 DB 접속 형식이 틀려.*설정 탭에서 erp-gg 운영 DB 접속을 비우고 저장하면 예전 값이 erp-gg 칸으로 옮겨지니/);
+      assert.match(reply.ok ? "" : reply.message, /예전 운영 DB 접속 칸\(prodDatabases\)의 운영 DB 접속 형식이 틀려.*예전 값을 erp-gg로 가져오려면 설정 탭에서 erp-gg 운영 DB 접속을 비우고 저장한 뒤 고치세요\. 운영 DB 접속 칸을 비우면 erp-gg의 저장된 운영 비밀번호가 지워지므로 다시 입력해야 합니다/);
     });
 
     test("예전 운영 접속 칸을 옮기지 못하면 예전 보관함 키도 옮기지 않고 정리하지 않아, 다음에 읽을 때 다시 입력 없이 이어진다", async () => {
@@ -5437,6 +5450,24 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
       assert.equal(JSON.stringify(h.secrets), vaultBefore);
     });
+  });
+});
+
+describe("예전 개발 DB 허용 목록 비우기와 다른 이전 실패가 함께 일어날 때", () => {
+  test("예전 개발 목록 값은 비우고, 예전 보관함 키 이전 실패 안내와 erp-gg 운영 기동 차단은 그대로다", async () => {
+    const h = harness();
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    const prod = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
+    Object.assign(h.settings, { "erp-gg.prodDatabases": prod, "erp-gg.devDatabases": "dev=legacy-dev.fake.example:1521:dev" });
+    h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target: prodTargets(prod).get("HYPERTEXERP"), password: "fake-old-pass" } });
+    h.failingSecretSets = 100;
+    await h.start();
+    const snapshot = await settle(h);
+    assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), "", "개발 목록 값은 비운다");
+    assert.match(snapshot.legacy.error ?? "", /옮기지 못해/, "예전 보관함 이전 실패를 알린다");
+    assert.match(snapshot.prodSecrets["erp-gg"].blocked ?? "", /옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다/);
+    assert.equal(h.secrets[LEGACY_PASSWORDS_KEY] !== undefined, true, "예전 키는 그대로 둔다");
   });
 });
 
