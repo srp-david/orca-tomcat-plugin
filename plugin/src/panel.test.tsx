@@ -1533,7 +1533,8 @@ describe("여러 프로젝트", () => {
     const { view } = await show(scenarios["legacy-conflict"], {}, { tab: "settings", settings: SETTINGS });
     const notice = view.find({ type: "Callout", label: "예전 설정을 erp-gg로 옮기는 중 문제가 있습니다" });
     assert.match(notice?.text ?? "", /예전 칸\(운영 DB 접속\)과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다/);
-    assert.match(notice?.text ?? "", /'\(예전 값\)' 칸을 비우세요/);
+    assert.match(notice?.text ?? "", /예전 칸은 Orca 설정 화면에 보이지 않으므로, 설정 탭에서 erp-gg의 그 칸을 비우고 저장하세요/);
+    assert.doesNotMatch(notice?.text ?? "", /\(예전 값\)/, "없어진 칸을 가리키지 않는다");
   });
 
   test("erp-ggfac 작업트리의 인스턴스 카드도 같은 명령을 쓴다", async () => {

@@ -1598,7 +1598,7 @@ function LegacyNotice({ state }: { state: RunnerSnapshot }) {
       <Stack gap="xs">
         {error === null ? null : <Text size="sm">{error}</Text>}
         {conflicts.length === 0 ? null : (
-          <Text size="sm">{`예전 칸(${labels(conflicts)})과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다. Orca 설정의 Tomcat Runner에서 '(예전 값)' 칸을 비우세요.`}</Text>
+          <Text size="sm">{`예전 칸(${labels(conflicts)})과 erp-gg 칸의 값이 달라 옮기지 않고 erp-gg 칸 값을 씁니다. 예전 칸은 Orca 설정 화면에 보이지 않으므로, 설정 탭에서 erp-gg의 그 칸을 비우고 저장하세요. 플러그인이 예전 값을 erp-gg 칸으로 옮기고 예전 칸을 비웁니다. 지금 값을 쓰려면 그 뒤 다시 적어 저장하세요.`}</Text>
         )}
         {pending.length === 0 ? null : <Text size="sm">{`아직 옮기지 못한 칸: ${labels(pending)}`}</Text>}
       </Stack>

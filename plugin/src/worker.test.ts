@@ -4870,6 +4870,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
         assert.equal(await h.orca.settings.get(key), "", `예전 칸 ${key}는 비운다`);
       }
       assert.equal(await h.orca.settings.get("devDatabases"), "", "예전 개발 DB 칸은 erp-gg로 옮기지 않고 비운다");
+      assert.deepEqual(h.worker.refusals, [], "매니페스트에 선언하지 않은 예전 칸도 거절 없이 읽고 비운다");
       assert.equal((await settingOf(h, "erp-gg.devDatabases")) ?? "", "");
       assert.equal(await settingOf(h, "tomcatHome"), "C:\\old\\tomcat");
       assert.equal(await settingOf(h, "prodDatabases"), STRIPPED);
@@ -4955,6 +4956,22 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(JSON.stringify([snapshot, h.worker.logs]).includes("prod-legacy.fake.example"), false, "호스트는 화면·로그에서 가린다");
     });
 
+    test("예전 칸이 erp-gg 칸과 충돌하면 설정 탭에서 erp-gg 칸을 비우고 저장해 예전 값을 옮기고 예전 칸을 비울 수 있다(선언하지 않은 칸)", async () => {
+      const h = harness();
+      const dir = h.erpWorktree("gg");
+      h.focused = h.addWorkspace(dir);
+      Object.assign(h.settings, { prodDatabases: LEGACY_PROD, "erp-gg.prodDatabases": STRIPPED });
+      await h.start();
+      assert.deepEqual((await settle(h)).legacy.conflicts, ["prodDatabases"]);
+      assert.ok(publishedOf(h).prodFingerprints.includes(fingerprint("prod-legacy.fake.example", 1521, "DEMO")), "충돌한 동안에도 예전 운영 접속을 지문에 넣는다");
+      assert.deepEqual(await save(h, { values: { prodDatabases: "" } }), { ok: true });
+      await settle(h);
+      assert.equal(await h.orca.settings.get("erp-gg.prodDatabases"), stripProdPasswords(LEGACY_PROD), "예전 값을 erp-gg 칸으로 옮긴다");
+      assert.equal(await h.orca.settings.get("prodDatabases"), "", "예전 칸은 비운다");
+      assert.deepEqual((await settle(h)).legacy, { pending: [], conflicts: [], error: null });
+      assert.deepEqual(h.worker.refusals, []);
+    });
+
     test("예전 운영 접속 칸을 옮기지 못한 동안에도 지문에 넣고, 형식이 틀리면 모든 DB 정책 명령을 막고 예전 칸을 고칠 곳으로 알린다", async () => {
       const h = harness();
       const dir = h.erpWorktree("gg");
@@ -4974,7 +4991,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(publishedOf(h).invalid, true);
       const reply = await h.worker.request("runner.start", startOf(dir));
       assert.equal(reply.ok ? null : reply.code, "PROD_LIST_INVALID");
-      assert.match(reply.ok ? "" : reply.message, /예전 운영 DB 접속 칸\(prodDatabases\)의 운영 DB 접속 형식이 틀려.*\(예전 값\) 운영 DB 접속을 고치거나/);
+      assert.match(reply.ok ? "" : reply.message, /예전 운영 DB 접속 칸\(prodDatabases\)의 운영 DB 접속 형식이 틀려.*설정 탭에서 erp-gg 운영 DB 접속을 비우고 저장하면 예전 값이 erp-gg 칸으로 옮겨지니/);
     });
 
     test("예전 운영 접속 칸을 옮기지 못하면 예전 보관함 키도 옮기지 않고 정리하지 않아, 다음에 읽을 때 다시 입력 없이 이어진다", async () => {

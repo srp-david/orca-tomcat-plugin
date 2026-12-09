@@ -122,17 +122,15 @@ test("권한은 최소 4개만 선언한다(운영 비밀번호 보관함 secret
 test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
   const settings = manifest.contributes.settings as Record<string, unknown>[];
   assert.doesNotMatch(JSON.stringify(settings), /"(?:oneOf|anyOf|exclusiveMinimum)"/);
-  const fields = ["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "prodDatabases"];
+  const fields = ["prodDatabases", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome"];
   const text = (key: string) => ({ key, type: "string", initial: "", minimum: undefined, maximum: undefined });
   assert.deepEqual(
     settings.map(({ key, type, default: initial, minimum, maximum }) => ({ key, type, initial, minimum, maximum })),
     [
-      text("cliPath"),
-      text("nodePath"),
       ...["erp-gg", "erp-ggfac"].flatMap((project) => fields.map((field) => text(`${project}.${field}`))),
       { key: "pollIntervalSeconds", type: "integer", initial: 10, minimum: 5, maximum: 120 },
-      // 여러 프로젝트를 지원하기 전의 전역 칸. Orca 설정에는 지우기가 없어, 옮긴 뒤 비울 수 있게 선언을 남긴다.
-      ...fields.map(text),
+      text("cliPath"),
+      text("nodePath"),
     ],
   );
 });
@@ -148,8 +146,26 @@ test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 비�
       assert.match(description, key.endsWith("websquareHome") ? /비우면 .*자동 탐지.*\.run\\WEB\.run\.xml의 -DWEBSQUARE_HOME/ : /비우면 자동 탐지/, key);
     }
   }
-  const legacy = settings.filter(({ key }) => (TOOL_KEYS as readonly string[]).includes(key));
-  assert.ok(legacy.every(({ title, description }) => title.startsWith("(예전 값)") && /erp-gg 칸으로 옮긴 뒤 비웁니다/.test(description)));
+  const legacy = settings.filter(({ key }) => [...TOOL_KEYS, "prodDatabases"].includes(key));
+  assert.deepEqual(legacy, [], "예전 전역 칸은 선언하지 않는다(플러그인이 선언 없이 읽어 erp-gg 칸으로 옮긴다)");
+});
+
+test("Orca 설정 화면의 칸은 프로젝트마다 운영 접속 → 경로 4개, 그다음 공통이고, 제목 앞머리로 묶이며 패널 설정 탭 안내는 한 번만 있다", () => {
+  const settings = manifest.contributes.settings as { key: string; title: string; description: string }[];
+  assert.equal(settings.length, 13);
+  for (const { key, title } of settings) {
+    const group = key.includes(".") ? key.slice(0, key.indexOf(".")) : "공통";
+    assert.ok(title.startsWith(`${group} · `), key);
+  }
+  assert.equal(settings.filter(({ description }) => /패널 설정 탭/.test(description)).length, 1);
+  assert.match(settings[0]!.description, /Tomcat 패널 설정 탭에서 고치는 것이 편합니다/);
+  for (const project of ["erp-gg", "erp-ggfac"]) {
+    const prod = settings.find(({ key }) => key === `${project}.prodDatabases`)!;
+    assert.match(prod.description, /한 줄에 하나씩 JNDI이름=host:port:SID\|계정/);
+    assert.match(prod.description, /비밀번호는 여기에 적지 말고/);
+    assert.match(prod.description, /모든 프로젝트의 개발 기동에서 막는 기준/);
+  }
+  for (const key of ["cliPath", "nodePath"]) assert.match(settings.find((setting) => setting.key === key)!.description, /비우면 .*자동으로 찾습니다/);
 });
 
 test("DB 설정은 프로젝트마다 운영 접속 하나(여러 줄)이고 개발 DB 허용 목록 칸은 없으며, 운영 목록은 데이터가 바뀔 수 있다고 알린다", () => {

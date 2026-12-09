@@ -551,7 +551,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     }
     if (legacyProdOpen) {
       errors[LEGACY_PROJECT] ??=
-        "예전 운영 DB 접속 칸(prodDatabases)에 erp-gg 운영 접속과 다른 값이 남아 erp-gg 운영 DB로 기동하지 않습니다. Orca 설정의 예전 칸을 확인해 비우세요.";
+        "예전 운영 DB 접속 칸(prodDatabases)에 erp-gg 운영 접속과 다른 값이 남아 erp-gg 운영 DB로 기동하지 않습니다. 설정 탭 위쪽 안내대로 정리하세요.";
     }
     if (vault.block !== null) errors[LEGACY_PROJECT] ??= vault.block;
     const projects = perProject((project): ProjectSettings => {

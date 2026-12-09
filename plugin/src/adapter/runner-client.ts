@@ -194,7 +194,7 @@ export function createRunnerClient({
         const fix =
           project !== undefined
             ? `설정 탭에서 ${project}을(를) 골라 고친 뒤 다시 누르세요.`
-            : "Orca 설정의 (예전 값) 운영 DB 접속을 고치거나, erp-gg 칸에 옮겨 적은 뒤 비우세요.";
+            : "예전 칸은 Orca 설정 화면에 보이지 않습니다. 설정 탭에서 erp-gg 운영 DB 접속을 비우고 저장하면 예전 값이 erp-gg 칸으로 옮겨지니, 그 뒤 고치세요.";
         return {
           ok: false,
           code: "PROD_LIST_INVALID",

@@ -22,51 +22,45 @@
     "events": [{ "on": "workspace.changed" }, { "on": "workspace.created" }, { "on": "workspace.removed" }],
     "settings": [
       {
-        "key": "cliPath",
-        "title": "CLI 경로 (orca-tomcat-runner.mjs)",
-        "description": "orca-tomcat-runner.mjs의 절대 경로입니다. 비우면 이 플러그인이 있는 저장소의 bin 폴더에서 찾습니다.",
+        "key": "erp-gg.prodDatabases",
+        "title": "erp-gg · 운영 DB 접속",
+        "description": "한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널에서 입력합니다(암호화 보관함). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요. 이 화면의 칸은 Tomcat 패널 설정 탭에서 고치는 것이 편합니다.",
         "type": "string",
-        "default": ""
-      },
-      {
-        "key": "nodePath",
-        "title": "Node.js 경로 (node.exe)",
-        "description": "Node.js 24 이상 node.exe의 절대 경로입니다. 비우면 PATH와 기본 설치 폴더에서 찾습니다.",
-        "type": "string",
+        "multiline": true,
         "default": ""
       },
       {
         "key": "erp-gg.tomcatHome",
         "title": "erp-gg · Tomcat 7 홈",
-        "description": "bin\\bootstrap.jar가 있는 Tomcat 7 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(C:\\Program Files\\Apache Software Foundation\\Tomcat 7.*). 탐지 후보가 여럿이면 지정해야 합니다. 비우면 config.json 값, 그다음 자동 탐지입니다.",
+        "description": "bin\\bootstrap.jar가 있는 Tomcat 7 폴더. 비우면 자동 탐지(CLI만 쓸 때의 config.json 값이 있으면 그 값)(C:\\Program Files\\Apache Software Foundation\\Tomcat 7.*).",
         "type": "string",
         "default": ""
       },
       {
         "key": "erp-gg.jdk8Home",
-        "title": "erp-gg · JDK 8 홈 (Tomcat 실행용)",
-        "description": "bin\\java.exe가 있는 JDK 8 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(C:\\Program Files\\Java\\jdk1.8*). 탐지 후보가 여럿이면 지정해야 합니다. 비우면 config.json 값, 그다음 자동 탐지입니다.",
+        "title": "erp-gg · JDK 8 홈",
+        "description": "Tomcat을 띄울 JDK 8 폴더(bin\\java.exe). 비우면 자동 탐지(CLI만 쓸 때의 config.json 값이 있으면 그 값)(C:\\Program Files\\Java\\jdk1.8*).",
         "type": "string",
         "default": ""
       },
       {
         "key": "erp-gg.gradleJdkHome",
-        "title": "erp-gg · JDK 17 홈 (Gradle 빌드용)",
-        "description": "bin\\java.exe가 있는 JDK 17 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(사용자 폴더의 .jdks, C:\\Program Files\\Eclipse Adoptium\\jdk-17*). 탐지 후보가 여럿이면 지정해야 합니다. 비우면 config.json 값, 그다음 자동 탐지입니다.",
+        "title": "erp-gg · JDK 17 홈 (Gradle)",
+        "description": "Gradle 빌드용 JDK 17 폴더(bin\\java.exe). 비우면 자동 탐지(CLI만 쓸 때의 config.json 값이 있으면 그 값)(사용자 폴더의 .jdks, Eclipse Adoptium·Java의 jdk-17*).",
         "type": "string",
         "default": ""
       },
       {
         "key": "erp-gg.websquareHome",
         "title": "erp-gg · WebSquare 홈",
-        "description": "config\\websquare.xml이 있는 WebSquare 폴더의 절대 경로입니다. 비우면 config.json 값, 그다음 자동 탐지입니다(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
+        "description": "config\\websquare.xml이 있는 폴더. 비우면 자동 탐지(CLI만 쓸 때의 config.json 값이 있으면 그 값)(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
         "type": "string",
         "default": ""
       },
       {
-        "key": "erp-gg.prodDatabases",
-        "title": "erp-gg · 운영 DB 접속",
-        "description": "운영 데이터 조회 확인용 운영 Oracle 접속입니다. 한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널 설정 탭에서 입력하세요(Orca 암호화 보관함에 프로젝트별로 저장). 모든 프로젝트의 운영 접속은 개발 기동에서 막는 기준이 되고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 앱은 읽기 전용이 아니라 저장·삭제·로그인으로 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요.",
+        "key": "erp-ggfac.prodDatabases",
+        "title": "erp-ggfac · 운영 DB 접속",
+        "description": "한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널에서 입력합니다(암호화 보관함). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요.",
         "type": "string",
         "multiline": true,
         "default": ""
@@ -74,82 +68,52 @@
       {
         "key": "erp-ggfac.tomcatHome",
         "title": "erp-ggfac · Tomcat 7 홈",
-        "description": "bin\\bootstrap.jar가 있는 Tomcat 7 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(C:\\Program Files\\Apache Software Foundation\\Tomcat 7.*). 탐지 후보가 여럿이면 지정해야 합니다.",
+        "description": "bin\\bootstrap.jar가 있는 Tomcat 7 폴더. 비우면 자동 탐지(C:\\Program Files\\Apache Software Foundation\\Tomcat 7.*).",
         "type": "string",
         "default": ""
       },
       {
         "key": "erp-ggfac.jdk8Home",
-        "title": "erp-ggfac · JDK 8 홈 (Tomcat 실행용)",
-        "description": "bin\\java.exe가 있는 JDK 8 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(C:\\Program Files\\Java\\jdk1.8*). 탐지 후보가 여럿이면 지정해야 합니다.",
+        "title": "erp-ggfac · JDK 8 홈",
+        "description": "Tomcat을 띄울 JDK 8 폴더(bin\\java.exe). 비우면 자동 탐지(C:\\Program Files\\Java\\jdk1.8*).",
         "type": "string",
         "default": ""
       },
       {
         "key": "erp-ggfac.gradleJdkHome",
-        "title": "erp-ggfac · JDK 17 홈 (Gradle 빌드용)",
-        "description": "bin\\java.exe가 있는 JDK 17 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(사용자 폴더의 .jdks, C:\\Program Files\\Eclipse Adoptium\\jdk-17*). 탐지 후보가 여럿이면 지정해야 합니다.",
+        "title": "erp-ggfac · JDK 17 홈 (Gradle)",
+        "description": "Gradle 빌드용 JDK 17 폴더(bin\\java.exe). 비우면 자동 탐지(사용자 폴더의 .jdks, Eclipse Adoptium·Java의 jdk-17*).",
         "type": "string",
         "default": ""
       },
       {
         "key": "erp-ggfac.websquareHome",
         "title": "erp-ggfac · WebSquare 홈",
-        "description": "config\\websquare.xml이 있는 WebSquare 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
+        "description": "config\\websquare.xml이 있는 폴더. 비우면 자동 탐지(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
         "type": "string",
-        "default": ""
-      },
-      {
-        "key": "erp-ggfac.prodDatabases",
-        "title": "erp-ggfac · 운영 DB 접속",
-        "description": "운영 데이터 조회 확인용 운영 Oracle 접속입니다. 한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널 설정 탭에서 입력하세요(Orca 암호화 보관함에 프로젝트별로 저장). 모든 프로젝트의 운영 접속은 개발 기동에서 막는 기준이 되고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 앱은 읽기 전용이 아니라 저장·삭제·로그인으로 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요.",
-        "type": "string",
-        "multiline": true,
         "default": ""
       },
       {
         "key": "pollIntervalSeconds",
-        "title": "상태 확인 간격(초)",
-        "description": "패널이 보일 때 상태를 다시 읽는 간격입니다. 패널이 보이지 않으면 더 길게 쉽니다.",
+        "title": "공통 · 상태 확인 간격(초)",
+        "description": "패널이 보일 때 상태를 다시 읽는 간격입니다. 보이지 않으면 더 길게 쉽니다.",
         "type": "integer",
         "default": 10,
         "minimum": 5,
         "maximum": 120
       },
       {
-        "key": "tomcatHome",
-        "title": "(예전 값) Tomcat 7 홈",
-        "description": "여러 프로젝트를 지원하기 전의 전역 값입니다. 플러그인이 erp-gg 칸으로 옮긴 뒤 비웁니다. 여기에 적지 말고 erp-gg 칸에 적으세요.",
+        "key": "cliPath",
+        "title": "공통 · CLI 경로 (orca-tomcat-runner.mjs)",
+        "description": "orca-tomcat-runner.mjs의 절대 경로. 비우면 이 플러그인이 있는 저장소의 bin 폴더에서 자동으로 찾습니다.",
         "type": "string",
         "default": ""
       },
       {
-        "key": "jdk8Home",
-        "title": "(예전 값) JDK 8 홈 (Tomcat 실행용)",
-        "description": "여러 프로젝트를 지원하기 전의 전역 값입니다. 플러그인이 erp-gg 칸으로 옮긴 뒤 비웁니다. 여기에 적지 말고 erp-gg 칸에 적으세요.",
+        "key": "nodePath",
+        "title": "공통 · Node.js 경로 (node.exe)",
+        "description": "Node.js 24 이상 node.exe의 절대 경로. 비우면 PATH와 기본 설치 폴더에서 자동으로 찾습니다.",
         "type": "string",
-        "default": ""
-      },
-      {
-        "key": "gradleJdkHome",
-        "title": "(예전 값) JDK 17 홈 (Gradle 빌드용)",
-        "description": "여러 프로젝트를 지원하기 전의 전역 값입니다. 플러그인이 erp-gg 칸으로 옮긴 뒤 비웁니다. 여기에 적지 말고 erp-gg 칸에 적으세요.",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "websquareHome",
-        "title": "(예전 값) WebSquare 홈",
-        "description": "여러 프로젝트를 지원하기 전의 전역 값입니다. 플러그인이 erp-gg 칸으로 옮긴 뒤 비웁니다. 여기에 적지 말고 erp-gg 칸에 적으세요.",
-        "type": "string",
-        "default": ""
-      },
-      {
-        "key": "prodDatabases",
-        "title": "(예전 값) 운영 DB 접속 (조회 확인용)",
-        "description": "여러 프로젝트를 지원하기 전의 전역 값입니다. 플러그인이 erp-gg 칸으로 옮긴 뒤 비웁니다. 여기에 적지 말고 erp-gg 칸에 적으세요.",
-        "type": "string",
-        "multiline": true,
         "default": ""
       }
     ]
