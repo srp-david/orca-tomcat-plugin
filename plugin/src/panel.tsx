@@ -73,7 +73,7 @@ import {
   type SettingsField,
   type SettingsValues,
 } from "./settings-format.ts";
-import { buildExport } from "./settings-transfer.ts";
+import { buildExport, diffImport, parseImport, type ImportChange } from "./settings-transfer.ts";
 import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
 import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
@@ -124,10 +124,19 @@ const saveNotice = atom<string | null>(null);
 const saving = atom(false);
 /** 설정 탭 구역을 사람이 펼치거나 접은 기록(`프로젝트:구역`). 없으면 문제가 있을 때만 펼친다. */
 const sectionOpen = atom<Record<string, boolean>>({});
-/** 저장 1단계를 보내고 worker가 이 패널에 저장 토큰을 보내기를 기다리는 요청 */
-let pendingSave: { requestId: string; payload: Omit<SettingsSave, "token"> } | null = null;
+/** 저장(설정 탭 저장·가져오기) 1단계를 보내고 worker가 이 패널에 저장 토큰을 보내기를 기다리는 요청. 한 번에 하나다(saving). */
+let awaitingToken: { requestId: string; submit: (token: string) => Promise<void>; fail: (message: string) => void } | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const SAVE_WAIT_MS = 10_000;
+
+/**
+ * 미리보기 중인 가져오기. 붙여넣은 원문(검사를 통과한 것만)과 미리보기에서 본 프로젝트별 운영 접속 글이다. 패널을 다시 열어도
+ * 미리보기가 남도록 기억하고, 저장·취소하거나 다시 읽어 거절되면 비운다. 거절한 원문은 여기에 두지 않는다.
+ */
+type PendingImport = { text: string; base: Partial<Record<Project, string>> };
+const importPending = atom<PendingImport | null>("settingsImport", null, { persist: "plugin" });
+const importText = atom("");
+const importOpen = atom(false);
 
 type ExportScope = Project | "all";
 const exportScope = atom<ExportScope>("all");
@@ -295,14 +304,15 @@ export function setup(ctx: PanelContext): () => void {
     }),
     // 저장 토큰도 요청 응답이 아니라 저장을 누른 패널로만 온다.
     plugin.on("runner.settingsArmed", ({ requestId, token }) => {
-      if (pendingSave === null || pendingSave.requestId !== requestId) return;
-      const { payload } = pendingSave;
-      pendingSave = null;
+      const waiting = awaitingToken;
+      if (waiting === null || waiting.requestId !== requestId) return;
+      awaitingToken = null;
       clearTimeout(saveTimer);
-      void submitSettings(token, payload);
+      void waiting.submit(token);
     }),
     settings.onDidChange(() => void loadSettings()),
   );
+  restoreImport();
   // 패널을 (다시) 열면 지난 명령의 안내는 지운 상태로 받는다.
   void load("runner.snapshot", { opened: true });
   void loadSettings();
@@ -310,7 +320,7 @@ export function setup(ctx: PanelContext): () => void {
     cancelDisarm();
     clearTimeout(saveTimer);
     clearTimeout(transferTimer);
-    pendingSave = null;
+    awaitingToken = null;
     visibility.close();
   };
 }
@@ -417,7 +427,33 @@ function revertSettings(project: Project): void {
   set(saveError, null);
 }
 
-/** 저장 1단계. worker가 이 패널에만 보낸 토큰(runner.settingsArmed)을 받으면 2단계(submitSettings)를 보낸다. 고른 프로젝트 몫만 저장한다. */
+/**
+ * 저장 1단계(runner.armSettings). worker가 이 패널에만 보낸 토큰(runner.settingsArmed)이 오면 submit으로 2단계를 보낸다.
+ * 토큰이 오지 않거나 1단계가 거절되면 fail을 부른다.
+ */
+async function armSettings(kind: string, submit: (token: string) => Promise<void>, fail: (message: string) => void): Promise<void> {
+  const requestId = `${kind}-${Date.now().toString(36)}-${(armCounter += 1)}`;
+  const waiting = { requestId, submit, fail };
+  awaitingToken = waiting;
+  const giveUp = (message: string) => {
+    if (awaitingToken !== waiting) return;
+    awaitingToken = null;
+    clearTimeout(saveTimer);
+    fail(message);
+  };
+  const unconfirmed = "설정 저장 확인을 받지 못해 저장하지 않았습니다. 다시 누르세요.";
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => giveUp(unconfirmed), SAVE_WAIT_MS);
+  try {
+    const reply = await plugin.request("runner.armSettings", { requestId });
+    if (reply.ok && "expiresInSeconds" in reply) return;
+    giveUp(reply.ok ? unconfirmed : reply.message);
+  } catch (error) {
+    giveUp(messageOf(error));
+  }
+}
+
+/** 설정 탭 저장. 고른 프로젝트 몫만 저장한다. */
 async function saveSettings(project: Project): Promise<void> {
   const form = read(forms)?.[project];
   if (form === undefined || read(saving)) return;
@@ -425,31 +461,15 @@ async function saveSettings(project: Project): Promise<void> {
   set(saveError, null);
   set(saveNotice, null);
   set(saving, true);
-  const requestId = `settings-${Date.now().toString(36)}-${(armCounter += 1)}`;
-  pendingSave = {
-    requestId,
-    payload: { project, ...changedSettings(form), passwords: passwordChanges(form), prodView: form.draft.prodDatabases },
-  };
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    if (pendingSave?.requestId !== requestId) return;
-    pendingSave = null;
-    set(saving, false);
-    set(saveError, "설정 저장 확인을 받지 못해 저장하지 않았습니다. 다시 누르세요.");
-  }, SAVE_WAIT_MS);
-  try {
-    const reply = await plugin.request("runner.armSettings", { requestId });
-    if (reply.ok && "expiresInSeconds" in reply) return;
-    if (pendingSave?.requestId === requestId) pendingSave = null;
-    clearTimeout(saveTimer);
-    set(saving, false);
-    if (!reply.ok) set(saveError, reply.message);
-  } catch (error) {
-    if (pendingSave?.requestId === requestId) pendingSave = null;
-    clearTimeout(saveTimer);
-    set(saving, false);
-    set(saveError, messageOf(error));
-  }
+  const payload = { project, ...changedSettings(form), passwords: passwordChanges(form), prodView: form.draft.prodDatabases };
+  await armSettings(
+    "settings",
+    (token) => submitSettings(token, payload),
+    (message) => {
+      set(saving, false);
+      set(saveError, message);
+    },
+  );
 }
 
 async function submitSettings(token: string, payload: Omit<SettingsSave, "token">): Promise<void> {
@@ -498,6 +518,81 @@ async function exportSettings(scope: ExportScope): Promise<void> {
     );
   } catch (error) {
     notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [messageOf(error)] });
+  }
+}
+
+const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
+
+/** 다시 연 패널에 기억된 가져오기를 같은 검사로 다시 본다. 모양이 틀리거나 거절 대상이면 비우고 이유를 보인다. */
+function restoreImport(): void {
+  const pending: unknown = read(importPending);
+  if (pending === null) return;
+  const shaped =
+    typeof pending === "object" &&
+    typeof (pending as PendingImport).text === "string" &&
+    typeof (pending as PendingImport).base === "object" &&
+    (pending as PendingImport).base !== null;
+  const parsed = shaped ? parseImport((pending as PendingImport).text) : null;
+  if (parsed?.ok === true && parsed.projects.every(({ project }) => typeof (pending as PendingImport).base[project] === "string")) return;
+  set(importPending, null);
+  if (parsed !== null && !parsed.ok) notifyTransfer(importFailed(parsed.error));
+}
+
+/** 가져오기 1단계: 붙여넣은 내용을 검사해 미리보기를 연다. 아무것도 저장하지 않는다. 거절한 내용은 기억하지 않는다. */
+function previewImport(): void {
+  const all = read(forms);
+  if (all === null) return;
+  const text = read(importText);
+  const parsed = parseImport(text);
+  if (!parsed.ok) return notifyTransfer(importFailed(parsed.error));
+  notifyTransfer(null);
+  set(importPending, { text, base: Object.fromEntries(parsed.projects.map(({ project }) => [project, all[project].baseline.prodDatabases])) });
+  set(importText, "");
+}
+
+function cancelImport(): void {
+  set(importPending, null);
+  set(importText, "");
+}
+
+/** 가져오기 2단계(미리보기 안의 「확인하고 저장」). 설정 탭 저장과 같은 저장 토큰으로 보낸다. */
+async function confirmImport(shown: Project): Promise<void> {
+  const pending = read(importPending);
+  if (pending === null || read(saving)) return;
+  set(saving, true);
+  await armSettings(
+    "import",
+    (token) => submitImport(token, pending, shown),
+    (message) => {
+      set(saving, false);
+      notifyTransfer(importFailed(message));
+    },
+  );
+}
+
+async function submitImport(token: string, pending: PendingImport, shown: Project): Promise<void> {
+  const projects = PROJECTS.filter((project) => pending.base[project] !== undefined);
+  try {
+    const reply = await plugin.request("runner.importSettings", { token, text: pending.text, base: pending.base });
+    set(importPending, null);
+    if (!reply.ok) {
+      set(importText, pending.text);
+      notifyTransfer(importFailed(reply.message));
+      return;
+    }
+    await loadSettings();
+    if (!projects.includes(shown)) set(chosenProject, projects[0] ?? shown);
+    notifyTransfer({
+      tone: "success",
+      title: "설정을 가져왔습니다",
+      lines: [`${projects.join(", ")} 운영 DB 접속을 파일의 목록으로 바꿨습니다.`, "운영 비밀번호는 각자 설정 탭에서 입력하세요. 비밀번호가 없는 운영 접속은 위 비밀번호 칸에 없음으로 보입니다."],
+    });
+  } catch (error) {
+    set(importPending, null);
+    set(importText, pending.text);
+    notifyTransfer(importFailed(messageOf(error)));
+  } finally {
+    set(saving, false);
   }
 }
 
@@ -1626,9 +1721,73 @@ function TransferNoticeView() {
   );
 }
 
-/** 팀원에게 운영 DB 접속을 나눠 주는 구역. 비밀번호와 경로 4개는 주고받지 않는다. */
-function SettingsTransfer() {
+const CHANGE_LABELS: Record<ImportChange, [string, Tone]> = {
+  added: ["새로 생김", "accent"],
+  changed: ["바뀜", "warning"],
+  same: ["그대로", "neutral"],
+  removed: ["지워짐", "danger"],
+};
+
+/** 가져오기 미리보기(1단계). 파일에 있는 프로젝트마다 운영 접속을 이름별로 비교하고, 「확인하고 저장」(2단계)을 눌러야 저장한다. */
+function ImportPreview({ state, pending, shown }: { state: RunnerSnapshot; pending: PendingImport; shown: Project }) {
+  const parsed = parseImport(pending.text);
+  const all = read(forms);
+  if (!parsed.ok || all === null) return null;
+  const busy = read(saving);
+  const untouched = PROJECTS.filter((project) => pending.base[project] === undefined);
+  return (
+    <Callout tone="warning" title="가져오기 미리보기 · 아직 저장하지 않았습니다">
+      <Stack gap="sm">
+        {parsed.projects.map(({ project, entries }) => {
+          const rows = diffImport(pending.base[project] ?? "", entries, savedNames(all[project].baseline.prodDatabases, state.prodSecrets[project]));
+          const count = (change: ImportChange) => rows.filter((row) => row.change === change).length;
+          const drops = rows.filter(({ dropsPassword }) => dropsPassword).length;
+          return (
+            <Stack key={project} gap="xs">
+              <Text size="sm" weight="medium">
+                {`${project} 운영 DB 접속을 파일의 목록으로 바꿉니다 · 새로 생김 ${count("added")} · 바뀜 ${count("changed")} · 그대로 ${count("same")} · 지워짐 ${count("removed")}`}
+              </Text>
+              {rows.map(({ name, change, dropsPassword }) => (
+                <Row key={`import:${project}:${name}`} gap="xs" align="center" wrap>
+                  <Text size="sm">{name}</Text>
+                  <Badge tone={CHANGE_LABELS[change][1]}>{CHANGE_LABELS[change][0]}</Badge>
+                  {dropsPassword ? <Badge tone="danger">저장된 비밀번호 지워짐</Badge> : null}
+                </Row>
+              ))}
+              {drops === 0 ? null : (
+                <Text size="sm">{`저장하면 ${project} 보관함에 저장된 비밀번호 ${drops}건이 지워집니다(접속 대상이 바뀌거나 목록에서 빠진 이름).`}</Text>
+              )}
+            </Stack>
+          );
+        })}
+        {untouched.length === 0 ? null : (
+          <Text muted size="sm">
+            {`파일에 없는 ${untouched.join(", ")}은(는) 그대로 둡니다.`}
+          </Text>
+        )}
+        <Text size="sm">경로와 다른 설정은 바꾸지 않습니다. 운영 비밀번호는 파일에 없으니 저장한 뒤 각자 설정 탭에서 입력하세요.</Text>
+        <Row gap="xs" wrap>
+          <Button size="sm" disabled={busy} onPress={() => confirmImport(shown)}>
+            {busy ? "저장하는 중" : "확인하고 저장"}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy} onPress={cancelImport}>
+            취소
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  );
+}
+
+/**
+ * 팀원에게 운영 DB 접속을 나눠 주는 구역. 비밀번호와 경로 4개는 주고받지 않는다.
+ * Orca 패널 API에는 파일 열기 창이 없어(files.saveAs만 있음) 가져오기는 파일 내용을 붙여넣는다.
+ */
+function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Project }) {
   const scope = read(exportScope);
+  const pending = read(importPending);
+  const busy = read(saving);
+  const draft = read(importText);
   return (
     <Stack gap="sm">
       <Text weight="medium">설정 내보내기·가져오기</Text>
@@ -1650,6 +1809,38 @@ function SettingsTransfer() {
           내보내기
         </Button>
       </Row>
+      <Collapsible
+        title="가져오기"
+        description="내보낸 파일의 내용을 붙여넣어 그 프로젝트의 운영 DB 접속 목록을 바꿉니다."
+        open={pending !== null || read(importOpen)}
+        onChange={(open) => set(importOpen, open)}
+      >
+        {pending !== null ? (
+          <ImportPreview state={state} pending={pending} shown={shown} />
+        ) : (
+          <Stack gap="sm">
+            <Field
+              label="가져올 설정 파일 내용"
+              description="내보낸 .json 파일을 열어 내용을 모두 복사해 붙여넣고 미리보기를 누르세요. Orca 패널에는 파일 열기 창이 없어 붙여넣기로 가져옵니다."
+            >
+              <Textarea
+                label="가져올 설정 파일 내용"
+                labelHidden
+                rows={6}
+                value={draft}
+                placeholder={'{ "format": "orca-tomcat-runner.settings", … }'}
+                disabled={busy}
+                onChange={(value) => set(importText, value)}
+              />
+            </Field>
+            <Row gap="xs">
+              <Button size="sm" variant="outline" disabled={busy || draft.trim() === "" || read(forms) === null} onPress={previewImport}>
+                미리보기
+              </Button>
+            </Row>
+          </Stack>
+        )}
+      </Collapsible>
       <TransferNoticeView />
     </Stack>
   );
@@ -1685,7 +1876,7 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
       <DbGuardNotice state={state} project={project} />
       <SettingsForm state={state} project={project} />
       <Separator />
-      <SettingsTransfer />
+      <SettingsTransfer state={state} shown={project} />
     </Stack>
   );
 }

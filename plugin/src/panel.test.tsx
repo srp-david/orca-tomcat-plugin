@@ -1677,3 +1677,143 @@ describe("설정 내보내기·가져오기", () => {
     });
   });
 });
+
+describe("설정 가져오기 (붙여넣기)", () => {
+  const GG = [
+    "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u",
+    "FACTORY=prod2-db.fake.example:1522:PROD2|fake-v",
+    "OLD=old-db.fake.example:1521:OLD|fake-o",
+  ].join("\n");
+  const FAC = "CONTROL=prod-fac.fake.example:1521:PROD3|fake-f";
+  const SETTINGS = { "erp-gg.tomcatHome": "C:\\fake\\tomcat", "erp-gg.prodDatabases": GG, "erp-ggfac.prodDatabases": FAC };
+  const item = (name: string, host: string, port: number, sid: string, username: string) => ({ name, host, port, sid, username });
+  const fileOf = (projects: Record<string, unknown>) => JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects });
+  /** HYPERTEXERP 그대로, FACTORY 호스트 바뀜, NEW 새로 생김, OLD 지워짐 */
+  const FILE = fileOf({
+    "erp-gg": {
+      prodDatabases: [
+        item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-u"),
+        item("FACTORY", "moved-db.fake.example", 1522, "PROD2", "fake-v"),
+        item("NEW", "new-db.fake.example", 1521, "NEW1", "fake-n"),
+      ],
+    },
+  });
+  const IMPORTED = ["HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u", "FACTORY=moved-db.fake.example:1522:PROD2|fake-v", "NEW=new-db.fake.example:1521:NEW1|fake-n"].join("\n");
+  const SAVED = { protection: "os-keyring" as const, saved: [true, true, false], blocked: null };
+  const STATE = snapshot({ active: erp(stoppedInstance()), prodSecrets: prodSecretsOf({ "erp-gg": SAVED }) });
+  const ARMED = { "runner.armSettings": { ok: true, expiresInSeconds: 60 } };
+
+  const openImport = async (requests: Record<string, unknown> = ARMED) => {
+    const shown = await show(STATE, requests, { tab: "settings", settings: SETTINGS });
+    await expand(shown.view, "가져오기");
+    return shown;
+  };
+  const paste = async (view: TestPanel, text: string) => {
+    await view.type({ label: "가져올 설정 파일 내용" }, text, { replace: true });
+    await view.press({ role: "button", text: "미리보기" });
+  };
+  /** 미리보기의 이름 한 줄. 줄의 key(`import:프로젝트:이름`)는 경로 끝에 붙는다. */
+  const rowText = (view: TestPanel, project: string, name: string) =>
+    only(view.findAll({ type: "Row" }).filter(({ path }) => path.endsWith(`.import:${project}:${name}`))).text;
+  const announce = (view: TestPanel, host: MockHost, token = "import-token") =>
+    view.post("runner.settingsArmed", { requestId: (requestsOf(host, "runner.armSettings").at(-1) as { requestId: string }).requestId, token });
+
+  test("붙여넣고 미리보기를 누르면 이름마다 새로 생김·바뀜·그대로·지워짐과 지워질 비밀번호를 보이고, 아무것도 저장하지 않는다", async () => {
+    const { view, host } = await openImport();
+    const before = JSON.stringify(host.data());
+    await paste(view, FILE);
+    assert.ok(view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }));
+    assert.match(rowText(view, "erp-gg", "HYPERTEXERP"), /그대로/);
+    assert.match(rowText(view, "erp-gg", "FACTORY"), /바뀜.*저장된 비밀번호 지워짐/);
+    assert.match(rowText(view, "erp-gg", "NEW"), /새로 생김/);
+    assert.match(rowText(view, "erp-gg", "OLD"), /지워짐/);
+    assert.equal(/비밀번호/.test(rowText(view, "erp-gg", "OLD")), false, "비밀번호가 없던 이름은 비밀번호가 지워진다고 하지 않는다");
+    assert.ok(view.find({ type: "Text", text: /erp-gg 보관함에 저장된 비밀번호 1건이 지워집니다/ }));
+    assert.ok(view.find({ type: "Text", text: /파일에 없는 erp-ggfac은\(는\) 그대로 둡니다/ }));
+    assert.deepEqual([requestsOf(host, "runner.armSettings"), requestsOf(host, "runner.importSettings")], [[], []], "미리보기만으로는 worker에 보내지 않는다");
+    assert.equal(JSON.stringify(host.data()), before, "설정·보관함·저장소가 그대로다");
+    assertClean(view);
+  });
+
+  test("확인하고 저장을 눌러야 1단계를 보내고, 이 패널에 온 토큰으로 원문과 미리보기 기준을 보낸다", async () => {
+    const { view, host } = await openImport({
+      ...ARMED,
+      "runner.importSettings": async () => {
+        await settings.set("erp-gg.prodDatabases", IMPORTED);
+        return { ok: true };
+      },
+    });
+    await paste(view, FILE);
+    await view.press({ role: "button", text: "확인하고 저장" });
+    assert.equal(requestsOf(host, "runner.armSettings").length, 1);
+    await view.post("runner.settingsArmed", { requestId: "someone-else", token: "other" });
+    assert.deepEqual(requestsOf(host, "runner.importSettings"), [], "이 패널이 기다리지 않는 토큰은 쓰지 않는다");
+    await announce(view, host);
+    assert.deepEqual(requestsOf(host, "runner.importSettings"), [{ token: "import-token", text: FILE, base: { "erp-gg": GG } }]);
+    await view.post("runner.changed", snapshot({ active: erp(stoppedInstance()), prodSecrets: prodSecretsOf({ "erp-gg": { ...SAVED, saved: [true, false, false] } }) }));
+    assert.ok(view.find({ type: "Callout", label: "설정을 가져왔습니다", text: /운영 비밀번호는 각자 설정 탭에서 입력하세요/ }));
+    assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.equal(view.valueOf({ label: "erp-gg 운영 DB 접속" }), IMPORTED);
+    assert.deepEqual(
+      view.findAll({ type: "Badge", text: /^(저장됨|없음)$/ }).map(({ text }) => text),
+      ["저장됨", "없음", "없음"],
+      "비밀번호가 없는 운영 접속은 없음으로 보인다",
+    );
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null, "저장한 내용은 패널 기억에서 비운다");
+  });
+
+  test("취소하면 미리보기를 닫고 아무것도 보내지 않으며 붙여넣은 값을 비운다", async () => {
+    const { view, host } = await openImport();
+    await paste(view, FILE);
+    assert.ok(view.persisted.plugin.settingsImport, "미리보기 중인 내용은 패널을 다시 열어도 남는다");
+    await view.press({ role: "button", text: "취소" });
+    assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+    assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), "");
+    assert.deepEqual(requestsOf(host, "runner.armSettings"), []);
+  });
+
+  test("잘못된 내용은 미리보기 대신 무엇이 어디서 틀렸는지 보이고, 붙여넣은 값은 패널 기억·저장소·설정에 남기지 않는다", async () => {
+    const { view, host } = await openImport();
+    const before = JSON.stringify(host.data());
+    await paste(view, fileOf({ "erp-gg": { prodDatabases: [{ ...item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-u"), password: "fake-file-pass" }] } }));
+    const callout = view.find({ type: "Callout", label: "가져오지 못했습니다" });
+    assert.match(callout?.text ?? "", /erp-gg 운영 DB 접속 1번째 항목: 비밀번호처럼 보이는 필드\(password\).*각자 설정 탭에서 입력하세요/);
+    assert.equal(callout?.text.includes("fake-file-pass"), false);
+    assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.equal(JSON.stringify(view.persisted).includes("fake-file-pass"), false);
+    assert.equal(JSON.stringify(host.data()), before);
+    assert.deepEqual(requestsOf(host, "runner.armSettings"), []);
+
+    await paste(view, "{ not json");
+    assert.match(view.find({ type: "Callout", label: "가져오지 못했습니다" })?.text ?? "", /JSON 형식이 아닙니다/);
+  });
+
+  test("worker가 거절하면(미리보기 뒤 다른 화면에서 바뀜) 이유를 닫을 때까지 보이고, 다시 미리보기할 수 있게 내용을 돌려 둔다", async () => {
+    const refused = { ok: false, code: "SETTINGS_CONFLICT", message: "미리보기 뒤 다른 화면에서 erp-gg 운영 DB 접속이 바뀌어 아무것도 저장하지 않았습니다. 미리보기를 다시 누르세요." };
+    const { view, host } = await openImport({ ...ARMED, "runner.importSettings": refused });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    await paste(view, FILE);
+    await view.press({ role: "button", text: "확인하고 저장" });
+    await announce(view, host);
+    mock.timers.tick(60_000);
+    await view.settled();
+    assert.ok(view.find({ type: "Callout", label: "가져오지 못했습니다", text: /미리보기를 다시 누르세요/ }));
+    assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), FILE);
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+  });
+
+  test("패널을 다시 열면 미리보기 중이던 내용을 다시 보이고, 기억된 값이 거절 대상이면 비우고 이유를 보인다", async () => {
+    const host = mockHost({ settings: SETTINGS, requests: { "runner.snapshot": STATE, "runner.visibility": null } });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: { text: FILE, base: { "erp-gg": GG } } } } });
+    assert.ok(view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }));
+    assert.match(rowText(view, "erp-gg", "FACTORY"), /바뀜/);
+    await view.unmount();
+
+    const bad = fileOf({ "erp-gg": { prodDatabases: [{ ...item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-u"), secret: "fake-file-pass" }] } });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: { text: bad, base: { "erp-gg": GG } } } } });
+    assert.ok(view.find({ type: "Callout", label: "가져오지 못했습니다", text: /비밀번호처럼 보이는 필드\(secret\)/ }));
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null, "거절한 내용은 패널 기억에서 비운다");
+  });
+});
