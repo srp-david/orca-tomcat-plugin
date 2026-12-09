@@ -1,5 +1,5 @@
 import { mock } from "node:test";
-import { settings } from "orca";
+import { settings, type JsonValue } from "orca";
 import { afterEach, assert, describe, hostError, mockHost, mount, test, type MockHost, type TestElement, type TestPanel } from "orca/testing";
 import { clampList } from "./budget.ts";
 import {
@@ -342,7 +342,7 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
       items?.map(({ label, value, tone }) => [label, value, tone]),
       ENV_READY.paths.map(({ label, value }) => [label, value, undefined]),
     );
-    assert.deepEqual(buttons(view), ["다시 점검", "되돌리기", "저장", "내보내기", "내용 보기"]);
+    assert.deepEqual(buttons(view), ["다시 점검", "설정 값 설명 닫기", "운영 DB 접속 설명 닫기", "되돌리기", "저장", "내보내기·가져오기 설명 닫기", "내보내기", "내용 보기"]);
     assertClean(view);
   });
 
@@ -1848,5 +1848,69 @@ describe("설정 가져오기 (붙여넣기)", () => {
     view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: { text: bad, base: { "erp-gg": GG } } } } });
     assert.ok(view.find({ type: "Callout", label: "가져오지 못했습니다", text: /비밀번호처럼 보이는 필드\(secret\)/ }));
     assert.equal(view.persisted.plugin.settingsImport ?? null, null, "거절한 내용은 패널 기억에서 비운다");
+  });
+});
+
+describe("설정 탭 정보성 안내 닫기", () => {
+  const TIPS = [
+    { label: "설정 값 설명 닫기", text: /Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다/ },
+    { label: "운영 DB 접속 설명 닫기", text: /운영 데이터 조회 확인용입니다/ },
+    { label: "내보내기·가져오기 설명 닫기", text: /팀원에게 프로젝트별 운영 DB 접속/ },
+  ];
+  const SETTINGS = { "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u" };
+  const DAY = 24 * 60 * 60 * 1_000;
+  const open = async (storage: Record<string, JsonValue> = {}, state: RunnerSnapshot = scenarios["prod-running"]) => {
+    const host = mockHost({ settings: SETTINGS, storage, requests: { "runner.snapshot": state, "runner.visibility": null } });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings" } } });
+    await view.settled();
+    return { view, host };
+  };
+  const remembered = (host: MockHost) => host.data().storage.settingsTips as Record<string, { firstSeen: number; dismissed?: true }>;
+  const visibleTips = (shown: TestPanel) => TIPS.filter(({ text }) => shown.find({ type: "Text", text }) !== null).map(({ label }) => label);
+
+  test("안내마다 닫기 버튼이 있고, 닫으면 저장소에 기억해 다시 열어도 뜨지 않는다", async () => {
+    const first = await open();
+    assert.deepEqual(visibleTips(first.view), TIPS.map(({ label }) => label));
+    for (const { label } of TIPS) await first.view.press({ label });
+    assert.deepEqual(visibleTips(first.view), []);
+    const memory = remembered(first.host);
+    assert.equal(Object.values(memory).filter(({ dismissed }) => dismissed).length, 3);
+    assert.equal(JSON.stringify(memory).includes("fake"), false, "기억 값에는 열쇠와 시각만 둔다");
+    assertClean(first.view);
+    await first.view.unmount();
+
+    const again = await open(first.host.data().storage as Record<string, JsonValue>);
+    assert.deepEqual(visibleTips(again.view), [], "다시 열어도 닫힌 채다");
+  });
+
+  test("글이 바뀐 안내는 닫았어도 다시 뜬다", async () => {
+    const first = await open();
+    await first.view.press({ label: TIPS[0]!.label });
+    const memory = remembered(first.host);
+    await first.view.unmount();
+    const changed = Object.fromEntries(Object.entries(memory).map(([key, value]) => [key.replace(/:[^:]+$/, ":00000000"), value]));
+    const again = await open({ settingsTips: changed });
+    assert.ok(visibleTips(again.view).includes(TIPS[0]!.label));
+  });
+
+  test("닫지 않아도 처음 보인 뒤 7일이 지나면 뜨지 않는다", async () => {
+    const first = await open();
+    const seen = remembered(first.host);
+    assert.equal(Object.keys(seen).length, 3, "처음 보인 때를 기억한다");
+    await first.view.unmount();
+    const age = (days: number) => Object.fromEntries(Object.entries(seen).map(([key]) => [key, { firstSeen: Date.now() - days * DAY }]));
+    const sixDays = await open({ settingsTips: age(6) });
+    assert.equal(visibleTips(sixDays.view).length, 3);
+    await sixDays.view.unmount();
+    const eightDays = await open({ settingsTips: age(7.01) });
+    assert.deepEqual(visibleTips(eightDays.view), []);
+  });
+
+  test("오류·경고 안내는 닫기 대상이 아니라 안내를 모두 닫아도 그대로 보인다", async () => {
+    const first = await open({}, scenarios["prod-list-empty"]);
+    for (const { label } of TIPS) await first.view.press({ label });
+    const warning = first.view.find({ type: "Callout", label: "운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다" });
+    assert.ok(warning, "모든 설명을 닫아도 경고는 남는다");
+    assert.deepEqual(first.view.findAll({ label: /설명 닫기/ }).filter(({ path }) => path.startsWith(`${warning.path}/`)), [], "경고에는 닫기 버튼이 없다");
   });
 });

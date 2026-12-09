@@ -105,6 +105,26 @@ type TabKey = (typeof TABS)[number];
 const tab = atom<string>("runnerTab", "run", { persist: "plugin" });
 
 /**
+ * 설정 탭의 정보성 안내(조작 결과·문제 상태와 상관없이 늘 보이는 설명). 닫거나 처음 보인 뒤 7일이 지나면 숨긴다.
+ * 기억 값(플러그인 저장소)의 열쇠는 안내 이름과 글의 해시라, 글이 바뀌면 다시 보인다. 설정 값은 넣지 않는다.
+ */
+const TIPS = {
+  sameValues: { close: "설정 값 설명 닫기", text: "Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다." },
+  prodPurpose: {
+    close: "운영 DB 접속 설명 닫기",
+    text: "운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.",
+  },
+  transfer: {
+    close: "내보내기·가져오기 설명 닫기",
+    text: "팀원에게 프로젝트별 운영 DB 접속(JNDI 이름·호스트·포트·SID·계정)을 나눠 줍니다. 운영 비밀번호와 실행 경로는 넣지 않습니다.",
+  },
+} as const;
+type TipId = keyof typeof TIPS;
+const TIP_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
+type TipMemory = Record<string, { firstSeen: number; dismissed?: true }>;
+const tipMemory = atom<TipMemory>("settingsTips", {}, { persist: "storage" });
+
+/**
  * 설정 탭의 프로젝트별 편집 상태. baseline은 마지막으로 읽은 설정(운영 설정 글은 비밀번호를 지운 것), draft는 고치는 중인 값,
  * bases는 칸마다 고치기 시작할 때의 값(저장할 때 고친 칸만 이 값과 함께 보내 다른 화면에서 바뀐 칸을 덮어쓰지 않는다),
  * passwords는 운영 JNDI 이름별 비밀번호 변경(문자열은 새 비밀번호, null은 지우기)이다. 프로젝트를 바꿔도 고친 값은 남는다.
@@ -312,6 +332,7 @@ export function setup(ctx: PanelContext): () => void {
     settings.onDidChange(() => void loadSettings()),
   );
   restoreImport();
+  if (read(tab) === "settings") noteTipsSeen();
   // 패널을 (다시) 열면 지난 명령의 안내는 지운 상태로 받는다.
   void load("runner.snapshot", { opened: true });
   void loadSettings();
@@ -485,6 +506,44 @@ async function submitSettings(token: string, payload: Omit<SettingsSave, "token"
   }
 }
 
+function tipKey(id: TipId): string {
+  let hash = 0x811c9dc5;
+  for (const char of TIPS[id].text) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193) >>> 0;
+  return `${id}:${hash.toString(16).padStart(8, "0")}`;
+}
+
+/** 설정 탭을 볼 때 안내마다 처음 보인 때를 남긴다. 지금 안내가 아닌 열쇠(글이 바뀐 예전 안내)는 버린다. */
+function noteTipsSeen(): void {
+  const before = read(tipMemory);
+  const now = Date.now();
+  const next = Object.fromEntries((Object.keys(TIPS) as TipId[]).map((id) => [tipKey(id), before[tipKey(id)] ?? { firstSeen: now }]));
+  if (JSON.stringify(next) !== JSON.stringify(before)) set(tipMemory, next);
+}
+
+function dismissTip(id: TipId): void {
+  const key = tipKey(id);
+  const before = read(tipMemory);
+  set(tipMemory, { ...before, [key]: { firstSeen: before[key]?.firstSeen ?? Date.now(), dismissed: true } });
+}
+
+function Tip({ id }: { id: TipId }) {
+  const seen = read(tipMemory)[tipKey(id)];
+  if (seen !== undefined && (seen.dismissed === true || Date.now() - seen.firstSeen >= TIP_DAYS_MS)) return null;
+  return (
+    <Row gap="xs" align="start" justify="between">
+      <Text muted size="xs">
+        {TIPS[id].text}
+      </Text>
+      <IconButton icon="close" label={TIPS[id].close} size="xs" variant="ghost" onPress={() => dismissTip(id)} />
+    </Row>
+  );
+}
+
+function showTab(value: TabKey): void {
+  set(tab, value);
+  if (value === "settings") noteTipsSeen();
+}
+
 function notifyTransfer(notice: TransferNotice | null): void {
   clearTimeout(transferTimer);
   set(transferNotice, notice);
@@ -648,7 +707,7 @@ async function openUrl(url: string): Promise<void> {
 /** 실행 탭에서 설정 탭으로 간다. 그 작업트리의 프로젝트 설정을 연다. */
 function openSettings(project: Project): void {
   set(chosenProject, project);
-  set(tab, "settings");
+  showTab("settings");
 }
 
 function targetOf({ workspaceKey, id, instanceUuid }: InstanceCore): ActionTarget {
@@ -1582,9 +1641,7 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
           <Text weight="medium">운영 DB 접속</Text>
           <Badge tone={found.prod ? "warning" : list === null ? "neutral" : "success"}>{prodStatus(list, secrets)}</Badge>
         </Row>
-        <Text muted size="xs">
-          운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.
-        </Text>
+        <Tip id="prodPurpose" />
         {secrets.blocked === null || list === null ? null : (
           <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
             <Text size="sm">{secrets.blocked}</Text>
@@ -1800,9 +1857,7 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
   return (
     <Stack gap="sm">
       <Text weight="medium">설정 내보내기·가져오기</Text>
-      <Text muted size="xs">
-        팀원에게 프로젝트별 운영 DB 접속(JNDI 이름·호스트·포트·SID·계정)을 나눠 줍니다. 운영 비밀번호와 실행 경로는 넣지 않습니다.
-      </Text>
+      <Tip id="transfer" />
       <Row gap="xs" align="end" wrap>
         <Box grow>
           <Select
@@ -1882,9 +1937,7 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
           if (isProject(value)) set(chosenProject, value);
         }}
       />
-      <Text muted size="xs">
-        Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다.
-      </Text>
+      <Tip id="sameValues" />
       <LegacyNotice state={state} />
       <DbGuardNotice state={state} />
       <SettingsForm state={state} project={project} />
@@ -1913,7 +1966,7 @@ export default function Panel() {
       {state === null ? (
         <Skeleton lines={4} label="Tomcat 상태를 읽는 중" />
       ) : (
-        <Tabs label="Tomcat Runner" value={tabOf(read(tab))} onChange={(value) => set(tab, tabOf(value))}>
+        <Tabs label="Tomcat Runner" value={tabOf(read(tab))} onChange={(value) => showTab(tabOf(value))}>
           <Tab value="run" label="실행" icon="play">
             <Current state={state} />
           </Tab>
