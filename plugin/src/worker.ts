@@ -419,7 +419,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.events.on("workspace.removed", relocate),
       orca.settings.onDidChange(async () => {
         const before = allDiagnosisKeys(settings);
-        await loadSettings();
+        try {
+          await loadSettings();
+        } catch (error) {
+          log(`바뀐 설정을 읽지 못해 지난 설정을 그대로 씁니다: ${String(error)}`);
+          return;
+        }
         await (allDiagnosisKeys(settings) === before ? monitor.refreshStates() : monitor.refreshAndRecheck());
       }),
     ],

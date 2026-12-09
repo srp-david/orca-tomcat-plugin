@@ -822,8 +822,15 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       const { base } = input;
       if (!parsed.projects.every(({ project }) => typeof base[project] === "string")) return refuse("INVALID_INPUT", "요청 형식이 올바르지 않습니다.");
       const reply = await serialized(() => writeImport(parsed.projects, base as Record<string, string>));
-      if (reply.ok || reply.code === "SETTINGS_WRITE_FAILED") await saved();
-      return reply;
+      if (!reply.ok && reply.code !== "SETTINGS_WRITE_FAILED") return reply;
+      try {
+        await saved();
+        return reply;
+      } catch (error) {
+        // 다시 읽지 못해도 어느 프로젝트를 저장했는지 담은 응답은 돌려준다.
+        log(`가져오기를 저장한 뒤 설정을 다시 읽지 못했습니다(${codeOf(error)}).`);
+        return reply.ok ? reply : refuse("SETTINGS_WRITE_FAILED", `${reply.message} 설정을 다시 읽지 못했으니 설정 탭에서 확인하세요.`);
+      }
     },
   };
 }

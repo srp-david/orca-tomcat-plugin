@@ -427,7 +427,8 @@ class Harness {
   /** secrets.set이 끝난 직후 한 번 부르는 갈고리(쓴 뒤 확인하기 전에 다른 쪽이 같은 키를 바꾸는 경우) */
   afterSecretSet: ((key: string) => void) | null = null;
   failingSettingSets = 0;
-  failNextSettingsGet = false;
+  /** 이만큼 settings.get을 실패시킨다(설정을 읽는 도중 실패하는 경우) */
+  failingSettingsGets = 0;
   /** 이 키의 settings.set은 실패시킨다(그 칸만 못 쓰는 경우) */
   failSettingKey: string | null = null;
   /** settings.set이 끝난 직후 한 번 부르는 갈고리(다른 화면이 그사이 다른 칸을 바꾸는 경우 등) */
@@ -649,8 +650,8 @@ class Harness {
           ...orca,
           settings: {
             get: ((key?: string) => {
-              if (this.failNextSettingsGet) {
-                this.failNextSettingsGet = false;
+              if (this.failingSettingsGets > 0) {
+                this.failingSettingsGets--;
                 return Promise.reject(hostError("unavailable", "settings read refused"));
               }
               return key === undefined ? orca.settings.get() : orca.settings.get(key);
@@ -5432,7 +5433,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       const h = importSetup();
       await h.start();
       h.afterSettingSet = async (key) => {
-        if (key === "erp-gg.prodDatabases") h.failNextSettingsGet = true;
+        if (key === "erp-gg.prodDatabases") h.failingSettingsGets = 1;
       };
       const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "moved-fac.fake.example", 1521, "PROD3", "fake-f")] } });
       const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
@@ -5441,6 +5442,21 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
       assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
       assert.deepEqual((await h.snapshot()).prodSecrets["erp-gg"].saved, [true, false, false], "저장 뒤 설정을 다시 읽었다");
+    });
+
+    test("288-8 첫 프로젝트를 쓴 뒤 설정 읽기가 계속 실패해도 어느 프로젝트를 저장했는지 든 응답을 받는다", async () => {
+      const h = importSetup();
+      await h.start();
+      h.afterSettingSet = async (key) => {
+        if (key === "erp-gg.prodDatabases") h.failingSettingsGets = Number.POSITIVE_INFINITY;
+      };
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "moved-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
+      h.failingSettingsGets = 0;
+      assert.equal(codeOfReply(reply), "SETTINGS_WRITE_FAILED");
+      assert.match(reply.ok ? "" : reply.message, /erp-gg 운영 DB 접속은 저장했고 erp-ggfac에서 멈췄습니다.*설정을 다시 읽지 못했으니 설정 탭에서 확인하세요\.$/);
+      assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
     });
 
     test("왕복: 내보낸 내용을 그대로 가져오면 운영 접속 항목과 보관함 비밀번호가 그대로다", async () => {
