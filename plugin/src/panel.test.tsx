@@ -403,12 +403,12 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
 
   test("예전 개발 DB 허용 목록 안내는 어느 상태에서도 뜨지 않는다", async () => {
     const leftover = scenarios["db-unverified"];
-    const old = {
+    const fromOlderWorker = {
       ...leftover,
       selected: { ...leftover.selected!, environment: { ...ENV_READY, ignored: ["allowed-dev-databases.json"] } },
       dbGuard: { prodListEmpty: false, ignoredDevSettings: ["erp-gg.devDatabases"] },
     } as RunnerSnapshot;
-    for (const state of [leftover, old, scenarios["prod-list-empty"]]) {
+    for (const state of [leftover, fromOlderWorker, scenarios["prod-list-empty"]]) {
       for (const tab of ["run", "settings"] as const) {
         const { view } = await show(state, {}, { tab });
         assert.equal(shows(view, /개발 DB 허용 목록/), false, tab);
