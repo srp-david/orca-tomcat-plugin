@@ -17,6 +17,8 @@ import {
 export const SETTINGS_FILE_FORMAT = "orca-tomcat-runner.settings";
 export const SETTINGS_FILE_VERSION = 1;
 export const IMPORT_LIMIT_BYTES = 64 * 1024;
+/** 형식 버전 1의 모양(파일 → projects → 프로젝트 → 목록 → 항목)보다 한 단계까지만 더 깊은 입력을 순회한다. 더 깊으면 파싱 전에 거절한다. */
+const MAX_DEPTH = 6;
 
 const FIELD_NAMES = new Map<ProdField, string>([
   ["name", "JNDI 이름"],
@@ -32,8 +34,13 @@ const NO_PASSWORDS = "비밀번호는 파일에 넣지 않습니다. 각자 설�
 
 export type ExportFile = { json: string | null; notes: string[] };
 
+type FileProjects = Partial<Record<Project, { prodDatabases: ProdEntry[] }>>;
+
+const fileJson = (projects: FileProjects, space?: number) =>
+  JSON.stringify({ format: SETTINGS_FILE_FORMAT, version: SETTINGS_FILE_VERSION, projects }, null, space);
+
 export function buildExport(prodTexts: Partial<Record<Project, string>>): ExportFile {
-  const projects: Partial<Record<Project, { prodDatabases: ProdEntry[] }>> = {};
+  const projects: FileProjects = {};
   const notes: string[] = [];
   for (const project of PROJECTS) {
     const text = prodTexts[project];
@@ -44,12 +51,23 @@ export function buildExport(prodTexts: Partial<Record<Project, string>>): Export
     else projects[project] = { prodDatabases: parsed.entries.map(({ name, host, port, sid, username }) => ({ name, host, port, sid, username })) };
   }
   if (Object.keys(projects).length === 0) return { json: null, notes: [...notes, "내보낼 운영 DB 접속이 없어 파일을 만들지 않았습니다."] };
-  const file = { format: SETTINGS_FILE_FORMAT, version: SETTINGS_FILE_VERSION, projects };
-  return { json: `${JSON.stringify(file, null, 2)}\n`, notes };
+  const json = `${fileJson(projects, 2)}\n`;
+  // 받는 쪽이 가져오기 한도로 거절하지 않게, 같은 한도를 넘는 파일은 만들지 않는다.
+  if (utf8Bytes(json) > IMPORT_LIMIT_BYTES) {
+    return { json: null, notes: [...notes, "내보낼 내용이 64 KiB를 넘어 파일을 만들지 않았습니다. 프로젝트를 하나씩 골라 나눠 내보내세요."] };
+  }
+  return { json, notes };
+}
+
+/** 미리보기 기준 글: 지금 운영 접속 글에서 항목만 다시 만든 것(주석 줄·비밀번호 없음). 형식이 틀리면 지워질 비밀번호를 정할 수 없어 null이다. */
+export function importBase(current: string): string | null {
+  const parsed = parseProdSetting(current);
+  return parsed.error === null ? composeLines(parsed.entries) : null;
 }
 
 export type ImportedProject = { project: Project; entries: ProdEntry[]; text: string };
-export type ParsedImport = { ok: true; projects: ImportedProject[] } | { ok: false; error: string };
+/** text는 검사한 구조로 다시 만든 정규 JSON이다. 기억하거나 worker에 보낼 때 붙여넣은 원문 대신 쓴다. secret은 비밀번호로 보여 거절한 것이다. */
+export type ParsedImport = { ok: true; projects: ImportedProject[]; text: string } | { ok: false; error: string; secret: boolean };
 
 type Path = readonly (string | number)[];
 
@@ -82,7 +100,8 @@ function secretKey(value: unknown, path: Path): string | null {
   }
   if (!isRecord(value)) return null;
   for (const [key, item] of Object.entries(value)) {
-    if (SECRET_KEY.test(key) || SECRET_WORD.test(key)) return `${where(path)}: 비밀번호처럼 보이는 필드(${clip(key)})가 있어 읽지 않았습니다. ${NO_PASSWORDS}`;
+    const plain = key.normalize("NFKC");
+    if (SECRET_KEY.test(plain) || SECRET_WORD.test(plain)) return `${where(path)}: 비밀번호처럼 보이는 필드(${clip(key)})가 있어 읽지 않았습니다. ${NO_PASSWORDS}`;
     const found = secretKey(item, [...path, key]);
     if (found !== null) return found;
   }
@@ -92,6 +111,23 @@ function secretKey(value: unknown, path: Path): string | null {
 function unknownKey(record: Record<string, unknown>, allowed: readonly string[], path: Path): string | null {
   const extra = Object.keys(record).find((key) => !allowed.includes(key));
   return extra === undefined ? null : `${where(path)}: 알 수 없는 필드(${clip(extra)})가 있습니다.`;
+}
+
+/** 문자열 밖의 괄호 중첩 깊이. 한도를 넘으면 그 자리에서 멈춘다. */
+function nestingTooDeep(raw: string): boolean {
+  let depth = 0;
+  let inString = false;
+  for (let index = 0; index < raw.length; index++) {
+    const char = raw[index];
+    if (inString) {
+      if (char === "\\") index++;
+      else if (char === '"') inString = false;
+    } else if (char === '"') inString = true;
+    else if (char === "{" || char === "[") {
+      if (++depth > MAX_DEPTH) return true;
+    } else if (char === "}" || char === "]") depth--;
+  }
+  return false;
 }
 
 function utf8Bytes(text: string): number {
@@ -145,11 +181,12 @@ function readProject(project: Project, value: unknown): ImportedProject | string
 
 /**
  * 붙여넣은 설정 파일 내용을 검사한다. 오류 문구에는 자리(프로젝트·칸 이름·항목 번호)만 싣고 값 원문은 싣지 않는다.
- * 검사 순서: 크기 → JSON → 비밀번호처럼 보이는 필드(어느 깊이든) → 모양·format·version → 프로젝트 → 항목.
+ * 검사 순서: 크기 → 중첩 깊이 → JSON → 비밀번호처럼 보이는 필드(이름은 NFKC로 정규화) → 모양·format·version → 프로젝트 → 항목.
  */
 export function parseImport(raw: string): ParsedImport {
-  const fail = (error: string): ParsedImport => ({ ok: false, error });
+  const fail = (error: string, secret = false): ParsedImport => ({ ok: false, error, secret });
   if (raw.length > IMPORT_LIMIT_BYTES || utf8Bytes(raw) > IMPORT_LIMIT_BYTES) return fail("붙여넣은 내용이 64 KiB를 넘어 읽지 않았습니다. 내보낸 파일의 내용만 붙여넣으세요.");
+  if (nestingTooDeep(raw)) return fail("붙여넣은 내용의 중첩이 너무 깊습니다. 내보낸 파일의 내용을 그대로 붙여넣으세요.");
   let data: unknown;
   try {
     data = JSON.parse(raw);
@@ -158,7 +195,7 @@ export function parseImport(raw: string): ParsedImport {
     return fail("붙여넣은 내용이 JSON 형식이 아닙니다. 내보낸 파일의 내용을 그대로 붙여넣으세요.");
   }
   const secret = secretKey(data, []);
-  if (secret !== null) return fail(secret);
+  if (secret !== null) return fail(secret, true);
   if (!isRecord(data)) return fail("파일 맨 위가 JSON 객체가 아닙니다. 내보낸 파일의 내용을 그대로 붙여넣으세요.");
   if (data.format !== SETTINGS_FILE_FORMAT) return fail(`format이 ${SETTINGS_FILE_FORMAT}가 아닙니다. Tomcat Runner 설정 탭에서 내보낸 파일인지 확인하세요.`);
   if (data.version !== SETTINGS_FILE_VERSION) return fail(`지원하지 않는 version입니다. 이 플러그인은 version ${SETTINGS_FILE_VERSION} 파일만 읽습니다.`);
@@ -173,10 +210,11 @@ export function parseImport(raw: string): ParsedImport {
   for (const project of PROJECTS) {
     if (!(project in data.projects)) continue;
     const read = readProject(project, data.projects[project]);
-    if (typeof read === "string") return fail(read);
+    if (typeof read === "string") return fail(read, read.includes(NO_PASSWORDS));
     projects.push(read);
   }
-  return { ok: true, projects };
+  const text = fileJson(Object.fromEntries(projects.map(({ project, entries }) => [project, { prodDatabases: entries }])));
+  return { ok: true, projects, text };
 }
 
 export type ImportChange = "added" | "changed" | "same" | "removed";

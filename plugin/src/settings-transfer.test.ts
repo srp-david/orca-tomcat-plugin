@@ -1,5 +1,5 @@
 import { assert, describe, test } from "orca/testing";
-import { buildExport, diffImport, parseImport, IMPORT_LIMIT_BYTES } from "./settings-transfer.ts";
+import { buildExport, diffImport, importBase, parseImport, IMPORT_LIMIT_BYTES } from "./settings-transfer.ts";
 
 const GG = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u\nFACTORY=prod2-db.fake.example:1522:PROD2|fake-v";
 const FAC = "CONTROL=prod3-db.fake.example:1521:PROD3|fake-w";
@@ -87,6 +87,11 @@ describe("설정 가져오기 내용 검사", () => {
           text: "CONTROL=prod-db.fake.example:1522:PROD1|fake-u",
         },
       ],
+      text: JSON.stringify({
+        format: "orca-tomcat-runner.settings",
+        version: 1,
+        projects: { "erp-ggfac": { prodDatabases: [{ name: "CONTROL", host: "prod-db.fake.example", port: 1522, sid: "PROD1", username: "fake-u" }] } },
+      }),
     });
   });
 
@@ -232,5 +237,60 @@ describe("왕복", () => {
       assert.deepEqual(diffImport(text, entries, new Set()).map(({ change }) => change), entries.map(() => "same"));
     }
     assert.equal(parsed.projects[0]!.text, GG);
+  });
+});
+
+describe("검토 지적 수정(288)", () => {
+  test("288-1 가져올 내용은 검사한 구조로 다시 만든 정규 JSON이고, 중복 멤버로 가려진 앞쪽 값은 남지 않는다", () => {
+    const raw = `{"format":"orca-tomcat-runner.settings","version":1,"projects":{"erp-gg":{"prodDatabases":[{"name":"HIDDEN","host":"hidden-marker.fake.example","port":1521,"sid":"H","username":"fake-h"}]},"erp-gg":{"prodDatabases":[${JSON.stringify(entry())}]}}}`;
+    const parsed = parseImport(raw);
+    assert.ok(parsed.ok);
+    assert.equal(parsed.text.includes("hidden-marker"), false);
+    assert.equal(parsed.text.includes("HIDDEN"), false);
+    assert.deepEqual(JSON.parse(parsed.text), { format: "orca-tomcat-runner.settings", version: 1, projects: { "erp-gg": { prodDatabases: [entry()] } } });
+    const again = parseImport(parsed.text);
+    assert.ok(again.ok);
+    assert.equal(again.text, parsed.text, "정규 JSON을 다시 읽어도 같다");
+  });
+
+  test("288-1 미리보기 기준 글은 주석 줄과 비밀번호를 뺀 항목만이고, 형식이 틀리면 만들지 않는다(288-2)", () => {
+    assert.equal(
+      importBase(`# 메모 fake-memo-marker | 담당\n${GG.split("\n")[0]}|fake-legacy-pass\n${GG.split("\n")[1]}`),
+      GG,
+    );
+    assert.equal(importBase(""), "");
+    assert.equal(importBase(`${GG}\nbroken line`), null);
+  });
+
+  test("288-1 비밀번호 때문에 거절한 것은 secret으로 알린다", () => {
+    const secretField = parseImport(fileOf({ "erp-gg": { prodDatabases: [entry({ password: "fake-x" })] } }));
+    const smuggled = parseImport(fileOf({ "erp-gg": { prodDatabases: [entry({ username: "fake-u|fake-p" })] } }));
+    const other = parseImport(fileOf({ "erp-gg": { prodDatabases: [entry({ port: 0 })] } }));
+    assert.deepEqual([secretField.ok || secretField.secret, smuggled.ok || smuggled.secret, other.ok || other.secret], [true, true, false]);
+  });
+
+  test("288-4 내보낼 내용이 64 KiB를 넘으면 파일을 만들지 않고 나눠 내보내라고 알린다", () => {
+    const many = Array.from({ length: 450 }, (_, index) => `N${index}=prod-db.fake.example:1521:PROD1|fake-u`).join("\n");
+    const result = buildExport({ "erp-gg": many });
+    assert.equal(result.json, null);
+    assert.match(result.notes.at(-1) ?? "", /64 KiB를 넘어 파일을 만들지 않았습니다.*프로젝트를 하나씩/);
+    const fits = buildExport({ "erp-gg": many.split("\n").slice(0, 100).join("\n") });
+    assert.ok(fits.json !== null && parseImport(fits.json).ok, "한도 안의 파일은 그대로 다시 가져온다");
+  });
+
+  test("288-7 형식보다 깊은 입력은 순회 전에 한국어로 거절하고 예외를 내지 않는다", () => {
+    const deep = `${"[".repeat(30_000)}${"]".repeat(30_000)}`;
+    assert.ok(deep.length < IMPORT_LIMIT_BYTES);
+    assert.match(errorOf(deep), /^붙여넣은 내용의 중첩이 너무 깊습니다/);
+    assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ host: { a: { b: "x" } } })] } })), /^붙여넣은 내용의 중첩이 너무 깊습니다/);
+    assert.match(errorOf(`{"a":"[[[[[[[[[[","format":"orca-tomcat-runner.settings"}`), /^지원하지 않는 version/, "문자열 안의 괄호는 세지 않는다");
+  });
+
+  test("288-7 전각 영문·분해형 한글 비밀번호 필드 이름도 비밀번호 전용 안내를 받는다", () => {
+    for (const key of ["ｐａｓｓｗｏｒｄ", "비밀번호".normalize("NFD"), "ＰＷ"]) {
+      const error = errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ [key]: "fake-secret-value" })] } }));
+      assert.match(error, /비밀번호처럼 보이는 필드.*비밀번호는 파일에 넣지 않습니다/, key);
+      assert.equal(error.includes("fake-secret-value"), false);
+    }
   });
 });
