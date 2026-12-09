@@ -376,6 +376,7 @@ async function loadSettings(): Promise<void> {
       }),
     ) as Record<Project, ProjectForm>;
     set(forms, next);
+    keepCurrentTipsSeen();
     if (restoreImportAfterRead) {
       restoreImportAfterRead = false;
       restoreImport();
@@ -520,12 +521,22 @@ export function tipKey(id: string, text: string): string {
 
 const keyOfTip = (id: TipId) => tipKey(id, TIPS[id].text);
 
+/** 지금 그릴 수 있는 안내. 안내를 그리는 쪽(Tip)과 처음 보인 때를 남기는 쪽이 함께 써서, 그리지 않은 안내는 7일을 세지 않는다. */
+function drawableTips(): TipId[] {
+  if (tabOf(read(tab)) !== "settings" || read(snapshot) === null) return [];
+  return read(forms) === null ? ["sameValues", "transfer"] : ["sameValues", "prodPurpose", "transfer"];
+}
+
 function keepCurrentTipsSeen(): void {
-  // 안내를 실제로 그릴 수 있을 때(worker 상태를 받아 설정 탭을 그릴 때)부터 7일을 센다.
-  if (read(tab) !== "settings" || read(snapshot) === null) return;
+  const drawable = drawableTips();
   const before = read(tipMemory);
   const now = Date.now();
-  const next = Object.fromEntries((Object.keys(TIPS) as TipId[]).map((id) => [keyOfTip(id), before[keyOfTip(id)] ?? { firstSeen: now }]));
+  const next = Object.fromEntries(
+    (Object.keys(TIPS) as TipId[]).flatMap((id) => {
+      const seen = before[keyOfTip(id)] ?? (drawable.includes(id) ? { firstSeen: now } : undefined);
+      return seen === undefined ? [] : [[keyOfTip(id), seen]];
+    }),
+  );
   if (JSON.stringify(next) !== JSON.stringify(before)) set(tipMemory, next);
 }
 
@@ -536,6 +547,7 @@ function dismissTip(id: TipId): void {
 }
 
 function Tip({ id }: { id: TipId }) {
+  if (!drawableTips().includes(id)) return null;
   const seen = read(tipMemory)[keyOfTip(id)];
   if (seen !== undefined && (seen.dismissed === true || Date.now() - seen.firstSeen >= TIP_DAYS_MS)) return null;
   return (

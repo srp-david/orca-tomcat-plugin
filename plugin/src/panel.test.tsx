@@ -2054,6 +2054,31 @@ describe("설정 탭 정보성 안내 닫기", () => {
     assert.equal(Object.keys(remembered(host)).length, 3, "그린 뒤에 처음 보인 때를 남긴다");
   });
 
+  test("재검토 294-1 worker 상태는 받았지만 설정 읽기가 실패한 패널은 그린 두 안내의 시각만 남기고, 운영 DB 접속 설명은 설정을 읽은 뒤에 남긴다", async () => {
+    let failing = true;
+    const host = mockHost({
+      settings: SETTINGS,
+      requests: { "runner.snapshot": scenarios["prod-running"], "runner.visibility": null },
+      results: {
+        "settings.get": () => {
+          if (failing) throw hostError("unavailable", "settings read refused");
+          return { settings: SETTINGS };
+        },
+      },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings" } } });
+    await view.settled();
+    assert.ok(view.find({ type: "Callout", label: "설정을 읽지 못했습니다" }));
+    assert.deepEqual(visibleTips(view), [TIPS[0].label, TIPS[2].label]);
+    const seenIds = () => Object.keys(remembered(host)).map((key) => key.split(":")[0]).sort();
+    assert.deepEqual(seenIds(), ["sameValues", "transfer"], "그리지 않은 운영 DB 접속 설명은 7일을 세지 않는다");
+    failing = false;
+    await settings.set("erp-gg.tomcatHome", "C:\\fake\\tomcat2");
+    await view.settled();
+    assert.deepEqual(visibleTips(view), TIPS.map(({ label }) => label));
+    assert.deepEqual(seenIds(), ["prodPurpose", "sameValues", "transfer"], "설정을 읽어 그린 뒤에 처음 남긴다");
+  });
+
   test("닫지 않아도 처음 보인 뒤 7일이 지나면 뜨지 않는다", async () => {
     const first = await open();
     const seen = remembered(first.host);
