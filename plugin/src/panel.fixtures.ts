@@ -1,5 +1,6 @@
 import {
   isActive,
+  PROD_LIST_EMPTY_WARNING,
   type ActiveWorkspace,
   type DbPreflight,
   type EnvironmentView,
@@ -32,7 +33,7 @@ export function instance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
     ports: { http: 18080, shutdown: 18500, jdwp: 15005 },
     url: "http://127.0.0.1:18080/hypertexERP/",
     openableUrl: "http://127.0.0.1:18080/hypertexERP/",
-    db: "HYPERTEXERP · DEV ***:1521/dev",
+    db: "개발 DB(운영 목록에 없음): HYPERTEXERP",
     logPath: `${BASE}\\logs\\stdout.log`,
     httpPort: 18080,
     lastError: null,
@@ -79,9 +80,9 @@ export function erp(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind
 
 export const DEV_READY: DbPreflight = {
   status: "dev_ready",
-  label: "DEV 준비됨",
+  label: "개발 DB",
   title: "개발 DB로 기동할 수 있습니다",
-  detail: "HYPERTEXERP · DEV ***:1521/dev",
+  detail: "개발 DB(운영 목록에 없음): HYPERTEXERP",
   code: null,
   fix: null,
   warnings: [],
@@ -115,7 +116,6 @@ export const ENV_READY: EnvironmentView = {
     { label: "JDK 17 홈 (Gradle)", value: "C:\\tools\\jdk-17 · 플러그인 설정", ok: true },
     { label: "WebSquare 홈", value: "C:\\tools\\websquare · 플러그인 설정", ok: true },
   ],
-  allowlist: { label: "개발 DB 허용 목록", value: "1건 · allowed-dev-databases.json · fake-dev DEV ***:1521/dev", ok: true },
   ignored: [],
 };
 
@@ -136,7 +136,6 @@ export const ENV_NEEDS_SETTING: EnvironmentView = {
       auto: "자동 탐지 실패: .run/WEB.run.xml에 -DWEBSQUARE_HOME이 없고 WEBSQUARE_HOME 환경 변수도 없습니다. 절대 경로를 입력하세요",
     },
   ],
-  allowlist: { label: "개발 DB 허용 목록", value: "없음 · 플러그인 설정에 입력하거나 팀에서 받은 allowed-dev-databases.json을(를) .orca-tomcat-runner 폴더에 넣으세요", ok: false },
   ignored: [],
 };
 
@@ -216,6 +215,7 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     prodAllowlist: prodLists(),
     prodSecrets: prodSecretsOf(),
     legacy: { pending: [], conflicts: [], error: null },
+    dbGuard: { prodListEmpty: false, ignoredDevSettings: [] },
     updatedAt: "2026-01-01T00:00:00.000Z",
     ...patch,
   };
@@ -338,9 +338,9 @@ export const scenarios = {
     preflightOf({
       status: "prod_blocked",
       label: "운영 DB 차단 예정",
-      title: "개발 DB가 아닌 접속이 있어 기동을 막습니다",
+      title: "운영 DB 접속과 같은 DB가 있어 기동을 막습니다",
       detail:
-        "[erp-gg] context.xml의 HYPERTEXERP이(가) erp-gg 개발 DB 허용 목록에 없거나 운영 DB입니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.",
+        "[erp-gg] 작업트리 context.xml의 HYPERTEXERP이(가) 운영 DB 접속(모든 프로젝트의 운영 접속)과 같은 DB를 가리킵니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.",
       code: "PROD_DB_BLOCKED",
       fix: "workspace",
     }),
@@ -353,9 +353,9 @@ export const scenarios = {
       preflightOf({
         status: "config_issue",
         label: "설정 확인 필요",
-        title: "개발 DB 허용 목록이 없습니다",
+        title: "실행 경로를 정하지 못했습니다",
         detail:
-          "[erp-gg] 개발 DB 허용 목록이 비어 있어 어떤 DB 접속도 허용하지 않습니다. 설정 탭에서 erp-gg의 개발 DB 허용 목록을 입력하고 저장하세요 또는 팀에서 받은 allowed-dev-databases.json을(를) .orca-tomcat-runner 폴더에 넣으세요.",
+          "[erp-gg] Tomcat 7 홈, WebSquare 홈 경로를 정하지 못해 기동하면 CLI가 막습니다. 설정 탭에서 erp-gg의 경로를 절대 경로로 입력하고 저장하세요. DB 접속: 개발 DB(운영 목록에 없음): HYPERTEXERP",
         code: "CONFIG_MISSING",
         fix: "settings",
       }),
@@ -364,13 +364,36 @@ export const scenarios = {
   }),
   "websquare-detected": snapshot({ active: erp(null), selected: selectedOf(erp(null), DEV_READY, ENV_WEBSQUARE_DETECTED) }),
   "prod-running": snapshot({
-    active: erp(instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" })),
-    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null } }),
+    active: erp(instance({ prodDatabase: true, db: "운영 DB(확인 필요): HYPERTEXERP · 개발 DB 그대로: FACTORY" })),
+    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod1"], error: null } }),
     prodSecrets: prodSecretsOf({ "erp-gg": { protection: "os-keyring", saved: [true], blocked: null } }),
+  }),
+  /** 모든 프로젝트 운영 접속이 비었다. 패널 기동은 경고 후 띄우고, 설정 탭은 운영 DB 차단을 할 수 없다고 알린다. */
+  "prod-list-empty": snapshot({
+    active: erp(null),
+    selected: selectedOf(erp(null), preflightOf({ warnings: [PROD_LIST_EMPTY_WARNING] }), ENV_READY),
+    dbGuard: { prodListEmpty: true, ignoredDevSettings: [] },
+  }),
+  /** 예전 개발 DB 허용 목록(설정 칸·팀 파일)이 남았고, 판정할 수 없는 접속이 하나 있다. */
+  "legacy-dev-lists": snapshot({
+    active: erp(null),
+    selected: selectedOf(
+      erp(null),
+      preflightOf({
+        detail: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): FACTORY",
+        warnings: [
+          "FACTORY의 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
+        ],
+      }),
+      { ...ENV_READY, ignored: ["allowed-dev-databases.json"] },
+    ),
+    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod1"], error: null } }),
+    prodSecrets: prodSecretsOf({ "erp-gg": { protection: "os-keyring", saved: [true], blocked: null } }),
+    dbGuard: { prodListEmpty: false, ignoredDevSettings: ["erp-gg.devDatabases"] },
   }),
   "prod-keyring-unavailable": snapshot({
     active: erp(null),
-    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null } }),
+    prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod1"], error: null } }),
     prodSecrets: prodSecretsOf({
       "erp-gg": {
         protection: "unavailable",
@@ -392,9 +415,9 @@ export const scenarios = {
     preflightOf({
       status: "prod_blocked",
       label: "운영 DB 차단 예정",
-      title: "개발 DB가 아닌 접속이 있어 기동을 막습니다",
+      title: "운영 DB 접속과 같은 DB가 있어 기동을 막습니다",
       detail:
-        "[erp-ggfac] context.xml의 HYPERTEXERP, context.xml의 CONTROL이(가) erp-ggfac 개발 DB 허용 목록에 없거나 운영 DB입니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.",
+        "[erp-ggfac] 작업트리 context.xml의 HYPERTEXERP, context.xml의 CONTROL이(가) 운영 DB 접속(모든 프로젝트의 운영 접속)과 같은 DB를 가리킵니다. 작업트리 context.xml을 개발 DB로 바꾼 뒤 새로고침하세요. 운영 데이터 조회 확인이 목적이면 '운영 DB로 기동'을 쓰세요.",
       code: "PROD_DB_BLOCKED",
       fix: "workspace",
     }),
@@ -406,7 +429,7 @@ export const scenarios = {
         label: "설정 확인 필요",
         title: "실행 경로를 정하지 못했습니다",
         detail:
-          "[erp-ggfac] WebSquare 홈 경로를 정하지 못해 기동하면 CLI가 막습니다. 설정 탭에서 erp-ggfac의 경로를 절대 경로로 입력하고 저장하세요. DB 접속: HYPERTEXERP · DEV ***:1521/dev",
+          "[erp-ggfac] WebSquare 홈 경로를 정하지 못해 기동하면 CLI가 막습니다. 설정 탭에서 erp-ggfac의 경로를 절대 경로로 입력하고 저장하세요. DB 접속: 개발 DB(운영 목록에 없음): HYPERTEXERP",
         code: "CONFIG_MISSING",
         fix: "settings",
         warnings: ["보조 JNDI CONTROL의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다."],

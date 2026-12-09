@@ -64,7 +64,6 @@ import {
   EDITABLE_KEYS,
   FIELD_LABELS,
   PROD_FORMAT,
-  DEV_FORMAT,
   TOOL_LABELS,
   parseProdSetting,
   prodNames,
@@ -88,7 +87,7 @@ const armedStop = atom<string | null>(null);
 /** 인스턴스 탭에서 누른 명령. 인스턴스 탭은 이 명령의 결과만 보이고, 다른 탭의 안내는 되풀이하지 않는다. */
 const listActions = atom<string[]>([]);
 
-type ArmedProd = { workspaceKey: string; kind: "start" | "restart"; instanceUuid: string | null; token: string; targets: string[] };
+type ArmedProd = { workspaceKey: string; kind: "start" | "restart"; instanceUuid: string | null; token: string; targets: string[]; kept: string[] };
 const armedProd = atom<ArmedProd | null>(null);
 /** 이 패널이 1단계를 눌러 기다리는 요청. 다른 패널·외부 요청이 만든 확인은 보이지 않는다. */
 let awaitingArm: string | null = null;
@@ -191,9 +190,9 @@ const ERROR_TITLES: Partial<Record<ErrorCode, string>> = {
   STAGING_FAILED: "배포 파일을 만들지 못했습니다",
   RENDER_FAILED: "Tomcat 설정을 만들지 못했습니다",
   STOP_TIMEOUT: "Tomcat이 시간 안에 멈추지 않았습니다",
-  PROD_DB_BLOCKED: "개발 DB가 아닌 접속이 있어 기동을 막았습니다",
+  PROD_DB_BLOCKED: "운영 DB 접속과 같은 DB가 있어 기동을 막았습니다",
   MIXED_DB_BLOCKED: "개발·운영 DB 접속이 섞여 기동을 막았습니다",
-  URL_UNRECOGNIZED: "판정할 수 없는 DB 접속 형식이 있습니다",
+  URL_UNRECOGNIZED: "운영으로 바꿀 접속을 확인할 수 없습니다",
   CONFIG_MISSING: "필요한 설정이 빠져 있습니다",
   CONFIG_INVALID: "설정 값이 올바르지 않습니다",
   PROD_MODE_REQUIRED: "운영 DB로 실행 중인 인스턴스입니다",
@@ -274,10 +273,10 @@ export function setup(ctx: PanelContext): () => void {
       visibility.want(read(visible));
     }),
     // 확인 토큰은 요청 응답이 아니라 열린 패널로만 온다.
-    plugin.on("runner.prodArmed", ({ requestId, workspaceKey, kind, instanceUuid, token, targets }) => {
+    plugin.on("runner.prodArmed", ({ requestId, workspaceKey, kind, instanceUuid, token, targets, kept }) => {
       if (awaitingArm === null || requestId !== awaitingArm) return;
       awaitingArm = null;
-      set(armedProd, { workspaceKey, kind, instanceUuid, token, targets });
+      set(armedProd, { workspaceKey, kind, instanceUuid, token, targets, kept: Array.isArray(kept) ? kept : [] });
     }),
     plugin.on("runner.removeArmed", ({ requestId, expiresInSeconds: _expires, ...armed }) => {
       if (awaitingRemove === null || requestId !== awaitingRemove) return;
@@ -715,10 +714,16 @@ function ProdConfirm({ workspace }: { workspace: SelectedWorkspace }) {
   return (
     <Callout tone="danger" title={`${workspace.erpType} 운영 DB로 ${verb}할까요?`}>
       <Stack gap="xs">
-        <Text size="sm">운영으로 붙을 수 있는 대상:</Text>
+        <Text size="sm">운영 DB로 바꿀 Resource:</Text>
         {armed.targets.map((target) => (
           <Text key={target} size="sm" weight="medium">
             {target}
+          </Text>
+        ))}
+        {armed.kept.length === 0 ? null : <Text size="sm">작업트리 값 그대로 두는 것:</Text>}
+        {armed.kept.map((line) => (
+          <Text key={line} size="sm">
+            {line}
           </Text>
         ))}
         <Text size="sm">
@@ -916,7 +921,14 @@ function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: Ru
         )}
         {prodLive(instance) ? (
           <Callout tone="danger" title="운영 DB로 실행 중">
-            <Text size="sm">저장·삭제하거나 로그인하면 운영 데이터가 바뀝니다. 조회 확인이 끝나면 바로 중지하세요.</Text>
+            <Stack gap="xs">
+              {instance!.db === "" ? null : (
+                <Text size="sm" weight="medium">
+                  {fitFact(instance!.db)}
+                </Text>
+              )}
+              <Text size="sm">저장·삭제하거나 로그인하면 운영 데이터가 바뀝니다. 조회 확인이 끝나면 바로 중지하세요.</Text>
+            </Stack>
           </Callout>
         ) : null}
         <Problems workspace={workspace} state={state} />
@@ -1329,33 +1341,32 @@ function environmentFor(state: RunnerSnapshot, project: Project): EnvironmentVie
   return state.selected?.erpType === project ? state.selected.environment : null;
 }
 
-type ProjectProblems = { paths: number; dev: boolean; prod: boolean; check: boolean };
+type ProjectProblems = { paths: number; prod: boolean };
 
-/** 프로젝트의 문제 요약. 점검 결과(그 프로젝트 작업트리를 골랐을 때)와 설정·운영 요약에서 센다. */
-function problemsOf(state: RunnerSnapshot, project: Project, form: ProjectForm | undefined): ProjectProblems {
+/** 프로젝트의 문제 요약. 경로는 점검 결과(그 프로젝트 작업트리를 골랐을 때), 운영은 설정·보관함 요약에서 센다. */
+function problemsOf(state: RunnerSnapshot, project: Project): ProjectProblems {
   const environment = environmentFor(state, project);
   const list = state.prodAllowlist[project];
   const secrets = state.prodSecrets[project];
-  const devMissing = project !== LEGACY_PROJECT && form !== undefined && form.baseline.devDatabases.trim() === "";
   return {
     paths: environment?.paths.filter(({ ok }) => !ok).length ?? 0,
-    dev: devMissing || (environment !== null && !environment.allowlist.ok),
     prod: (list !== null && list.error !== null) || (prodReady(list) && secrets.blocked !== null),
-    check: environment !== null && (environment.ignored.length > 0 || state.selected?.dbPreflight.fix === "settings"),
   };
 }
 
-/** 프로젝트 고르기에 붙이는 상태 요약(`erp-gg 문제 없음`, `erp-ggfac 운영 1/2`) */
+/** 운영 접속 요약(`운영 접속 2건 · 비밀번호 1/2`) */
+function prodStatus(list: ProdAllowlistView | null, secrets: ProdSecretsView): string {
+  if (list === null) return "운영 접속 없음";
+  if (list.error !== null) return "운영 접속 형식 오류";
+  return `운영 접속 ${list.count}건 · 비밀번호 ${secrets.saved.filter(Boolean).length}/${list.count}`;
+}
+
+/** 프로젝트 고르기에 붙이는 상태 요약(`erp-gg · 운영 접속 2건 · 비밀번호 2/2`, `· 경로 문제 1곳`) */
 function projectLabel(state: RunnerSnapshot, project: Project, form: ProjectForm | undefined): string {
-  const found = problemsOf(state, project, form);
-  const list = state.prodAllowlist[project];
-  const parts = [
-    ...(found.paths > 0 ? [`경로 ${found.paths}곳`] : []),
-    ...(found.dev ? ["개발 DB 없음"] : []),
-    ...(list === null ? [] : list.error !== null ? ["운영 형식 오류"] : found.prod ? [`운영 ${state.prodSecrets[project].saved.filter(Boolean).length}/${list.count}`] : []),
-  ];
+  const found = problemsOf(state, project);
+  const parts = [prodStatus(state.prodAllowlist[project], state.prodSecrets[project]), ...(found.paths > 0 ? [`경로 문제 ${found.paths}곳`] : [])];
   const edited = form === undefined ? 0 : editedCount(form);
-  return `${project} · ${parts.length === 0 ? "문제 없음" : parts.join(" · ")}${edited === 0 ? "" : ` · 고침 ${edited}`}`;
+  return `${project} · ${parts.join(" · ")}${edited === 0 ? "" : ` · 고침 ${edited}`}`;
 }
 
 function isOpen(project: Project, section: string, problem: boolean): boolean {
@@ -1366,52 +1377,29 @@ function toggle(project: Project, section: string, open: boolean): void {
   set(sectionOpen, { ...read(sectionOpen), [`${project}:${section}`]: open });
 }
 
-/** doctor의 점검 결과(읽기만). 고르기 한 프로젝트의 작업트리를 실행 탭에서 골랐을 때만 있다. */
-function CheckSection({ state, project, problem }: { state: RunnerSnapshot; project: Project; problem: boolean }) {
-  const environment = environmentFor(state, project);
-  const list = state.prodAllowlist[project];
-  const secrets = state.prodSecrets[project];
-  if (environment === null) {
-    return (
-      <Text muted size="sm">
-        {state.selected?.erpType === project
-          ? `${state.selected.displayName}의 점검 결과를 기다리는 중입니다.`
-          : `실행 탭에서 ${project} 작업트리를 고르면 그 작업트리 기준 점검 결과를 보입니다.`}
-      </Text>
-    );
-  }
-  const { paths, allowlist, ignored } = environment;
-  const prodValue =
-    list === null
-      ? "없음 · 운영 DB로 기동하지 않음"
-      : list.error !== null
-        ? `형식 오류 · ${list.error}`
-        : `${list.count}건 · 비밀번호 보관함 ${secrets.saved.filter(Boolean).length}/${list.count}`;
-  const resolved = paths.filter(({ ok }) => ok).length;
+/**
+ * 설정 탭 위쪽의 DB 가드 안내. 모든 프로젝트 운영 접속이 비었으면 운영 DB 차단을 할 수 없다는 경고를,
+ * 예전 개발 DB 허용 목록(설정 칸·파일)이 남아 있으면 더 이상 쓰지 않는다는 안내를 한 번 보인다.
+ */
+function DbGuardNotice({ state, project }: { state: RunnerSnapshot; project: Project }) {
+  const { prodListEmpty, ignoredDevSettings } = state.dbGuard;
+  const files = environmentFor(state, project)?.ignored ?? [];
+  const leftovers = [...ignoredDevSettings.map((key) => `설정 ${key}`), ...files];
   return (
-    <Collapsible
-      title="점검 결과"
-      description={`${state.selected?.displayName ?? ""} · 경로 ${resolved}/${paths.length} · 개발 DB ${allowlist.ok ? "확인됨" : "확인 필요"}`}
-      open={isOpen(project, "check", problem)}
-      onChange={(open) => toggle(project, "check", open)}
-    >
-      <Stack gap="xs">
-        <KeyValue
-          label={`${project} 실행 환경 점검`}
-          items={[...paths, allowlist, { label: "운영 DB 접속", value: prodValue, ok: secrets.blocked === null || list === null }].map(({ label, value, ok }) => ({
-            label,
-            value: fitFact(value),
-            tone: ok ? undefined : "warning",
-            code: ok,
-          }))}
-        />
-        {ignored.length === 0 ? null : (
-          <Callout tone="warning" title="개발 DB 허용 목록이 여러 곳에 있음">
-            <Text size="sm">{`${ignored.join("·")}의 목록은 쓰지 않습니다(우선순위: 플러그인 설정 → allowed-dev-databases.json → config.json). 쓰지 않는 쪽을 지우세요.`}</Text>
-          </Callout>
-        )}
-      </Stack>
-    </Collapsible>
+    <>
+      {prodListEmpty ? (
+        <Callout tone="warning" title="운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다">
+          <Text size="sm">
+            어느 프로젝트에도 운영 DB 접속이 없어, 작업트리 DB 설정이 운영 DB를 가리켜도 알아보지 못합니다. 패널에서 누른 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 막습니다. 아래 운영 DB 접속을 적으세요.
+          </Text>
+        </Callout>
+      ) : null}
+      {leftovers.length === 0 ? null : (
+        <Callout tone="neutral" title="개발 DB 허용 목록은 더 이상 쓰지 않습니다">
+          <Text size="sm">{`${leftovers.join(", ")}에 예전 개발 DB 허용 목록이 남아 있지만 기동 판정에 쓰지 않습니다. 이제 운영 DB 접속과 같은 DB만 막습니다. 지우려면 Orca 설정이나 그 파일에서 지우세요.`}</Text>
+        </Callout>
+      )}
+    </>
   );
 }
 
@@ -1454,111 +1442,99 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
   const usable = secrets.protection === "os-keyring";
   const stored = savedNames(baseline.prodDatabases, secrets);
   const names = prodNames(draft.prodDatabases);
-  const found = problemsOf(state, project, form);
+  const found = problemsOf(state, project);
   const environment = environmentFor(state, project);
   const pathErrors = TOOL_KEYS.filter((key) => errors[key] !== undefined).length;
   const pathCount = TOOL_KEYS.filter((key) => draft[key].trim() !== "").length;
-  const devLines = draft.devDatabases.split(/\r?\n/).filter((line) => line.trim() !== "" && !line.trim().startsWith("#")).length;
   const problem = read(saveError);
   const notice = read(saveNotice);
   return (
     <Stack gap="sm">
+      <Stack gap="sm">
+        <Row gap="xs" align="center" justify="between" wrap>
+          <Text weight="medium">운영 DB 접속</Text>
+          <Badge tone={found.prod ? "warning" : list === null ? "neutral" : "success"}>{prodStatus(list, secrets)}</Badge>
+        </Row>
+        <Text muted size="xs">
+          운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.
+        </Text>
+        {secrets.blocked === null || list === null ? null : (
+          <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
+            <Text size="sm">{secrets.blocked}</Text>
+          </Callout>
+        )}
+        <Field
+          label="접속 줄"
+          description={`한 줄에 ${PROD_FORMAT}. 이름은 작업트리 context.xml의 Resource 이름(이름이 없는 Resource는 운영 기동에서도 개발 DB 그대로). 비밀번호는 아래 칸에.`}
+          error={errors.prodDatabases}
+        >
+          <Textarea
+            label={`${project} 운영 DB 접속`}
+            labelHidden
+            rows={3}
+            value={draft.prodDatabases}
+            placeholder={PROD_FORMAT}
+            invalid={errors.prodDatabases !== undefined}
+            disabled={busy}
+            onChange={(value) => editSetting(project, "prodDatabases", value)}
+          />
+        </Field>
+        {usable || secrets.blocked !== null ? null : (
+          <Callout tone="warning" title="암호화 보관함을 쓸 수 없음">
+            <Text size="sm">
+              {secrets.protection === "unavailable"
+                ? "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다."
+                : "Orca 암호화 보관함의 상태를 확인하지 못해 운영 비밀번호를 저장하지 않습니다. Orca를 다시 시작한 뒤 확인하세요."}
+            </Text>
+          </Callout>
+        )}
+        {names.length === 0 ? null : (
+          <Field label={`${project} 운영 비밀번호`} description="Orca 암호화 보관함(OS 키링)에 저장되고 다시 보이지 않습니다." error={errors.passwords}>
+            <Stack gap="sm">
+              {names.map((name) => (
+                <PasswordRow key={name} project={project} name={name} saved={stored.has(name)} edit={form.passwords[name]} usable={usable} busy={busy} />
+              ))}
+            </Stack>
+          </Field>
+        )}
+        {names.length > 0 || errors.passwords === undefined ? null : (
+          <Text tone="danger" size="xs">
+            {errors.passwords}
+          </Text>
+        )}
+      </Stack>
       <Collapsible
-        title="실행 경로"
-        description={`${pathCount}/4 지정 · 비우면 자동 탐지${found.paths > 0 ? ` · 점검 실패 ${found.paths}곳` : ""}`}
+        title="실행 경로 (고급)"
+        description={`${pathCount}/4 직접 지정 · 비우면 자동 탐지${found.paths > 0 ? ` · 경로 문제 ${found.paths}곳` : ""}`}
         open={pathErrors > 0 || isOpen(project, "paths", found.paths > 0)}
         onChange={(open) => toggle(project, "paths", open)}
       >
         <Stack gap="sm">
+          {environment === null ? (
+            <Text muted size="sm">
+              {state.selected?.erpType === project
+                ? `${state.selected.displayName}의 점검 결과를 기다리는 중입니다.`
+                : `실행 탭에서 ${project} 작업트리를 고르면 그 작업트리 기준으로 쓰는 경로와 출처를 보입니다.`}
+            </Text>
+          ) : (
+            <KeyValue
+              label={`${project} 쓰는 경로 (${state.selected?.displayName ?? ""} 기준)`}
+              items={environment.paths.map(({ label, value, ok }) => ({ label, value: fitFact(value), tone: ok ? undefined : "warning", code: ok }))}
+            />
+          )}
           {TOOL_KEYS.map((key) => (
             <Field key={key} label={TOOL_LABELS[key]} description={pathHint(key, draft[key], environment)} error={errors[key]}>
               <Input
                 label={`${project} ${TOOL_LABELS[key]}`}
                 labelHidden
                 value={draft[key]}
-                placeholder={"C:\\…"}
+                placeholder={"비우면 자동 탐지 · C:\\…"}
                 invalid={errors[key] !== undefined}
                 disabled={busy}
                 onChange={(value) => editSetting(project, key, value)}
               />
             </Field>
           ))}
-        </Stack>
-      </Collapsible>
-      <Collapsible
-        title="개발 DB 허용 목록"
-        description={devLines === 0 ? (project === LEGACY_PROJECT ? "비어 있음 · 팀 파일·config.json 사용" : "비어 있음 · 기동 불가") : `${devLines}줄`}
-        open={errors.devDatabases !== undefined || isOpen(project, "dev", found.dev)}
-        onChange={(open) => toggle(project, "dev", open)}
-      >
-        <Field
-          label="개발 DB 허용 목록"
-          description={`한 줄에 ${DEV_FORMAT}. #은 주석.${project === LEGACY_PROJECT ? " 비우면 팀 파일 → config.json." : ""}`}
-          error={errors.devDatabases}
-        >
-          <Textarea
-            label={`${project} 개발 DB 허용 목록`}
-            labelHidden
-            rows={4}
-            value={draft.devDatabases}
-            placeholder={DEV_FORMAT}
-            invalid={errors.devDatabases !== undefined}
-            disabled={busy}
-            onChange={(value) => editSetting(project, "devDatabases", value)}
-          />
-        </Field>
-      </Collapsible>
-      <Collapsible
-        title="운영 DB 접속 (조회 확인용)"
-        description={list === null ? "없음" : list.error !== null ? "형식 오류" : `${list.count}건 · 비밀번호 ${secrets.saved.filter(Boolean).length}/${list.count}`}
-        open={errors.prodDatabases !== undefined || errors.passwords !== undefined || isOpen(project, "prod", found.prod)}
-        onChange={(open) => toggle(project, "prod", open)}
-      >
-        <Stack gap="sm">
-          {secrets.blocked === null || list === null ? null : (
-            <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
-              <Text size="sm">{secrets.blocked}</Text>
-            </Callout>
-          )}
-          <Field
-            label="운영 DB 접속"
-            description={`한 줄에 ${PROD_FORMAT}. 이름은 작업트리 context.xml의 Resource 이름. 비밀번호는 아래 칸에.`}
-            error={errors.prodDatabases}
-          >
-            <Textarea
-              label={`${project} 운영 DB 접속`}
-              labelHidden
-              rows={3}
-              value={draft.prodDatabases}
-              placeholder={PROD_FORMAT}
-              invalid={errors.prodDatabases !== undefined}
-              disabled={busy}
-              onChange={(value) => editSetting(project, "prodDatabases", value)}
-            />
-          </Field>
-          {usable || secrets.blocked !== null ? null : (
-            <Callout tone="warning" title="암호화 보관함을 쓸 수 없음">
-              <Text size="sm">
-                {secrets.protection === "unavailable"
-                  ? "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다."
-                  : "Orca 암호화 보관함의 상태를 확인하지 못해 운영 비밀번호를 저장하지 않습니다. Orca를 다시 시작한 뒤 확인하세요."}
-              </Text>
-            </Callout>
-          )}
-          {names.length === 0 ? null : (
-            <Field label={`${project} 운영 비밀번호`} description="Orca 암호화 보관함(OS 키링)에 저장되고 다시 보이지 않습니다." error={errors.passwords}>
-              <Stack gap="sm">
-                {names.map((name) => (
-                  <PasswordRow key={name} project={project} name={name} saved={stored.has(name)} edit={form.passwords[name]} usable={usable} busy={busy} />
-                ))}
-              </Stack>
-            </Field>
-          )}
-          {names.length > 0 || errors.passwords === undefined ? null : (
-            <Text tone="danger" size="xs">
-              {errors.passwords}
-            </Text>
-          )}
         </Stack>
       </Collapsible>
       {problem === null ? null : (
@@ -1590,13 +1566,12 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
 }
 
 /**
- * 설정 탭. 위에서 프로젝트를 고르고(기본: 실행 탭에서 고른 작업트리의 프로젝트) 그 프로젝트의 점검 결과·경로·개발 DB·운영 접속·비밀번호를
- * 고친다. 저장은 고른 프로젝트 몫만 한다. Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값이다.
+ * 설정 탭. 프로젝트 고르기(기본: 실행 탭에서 고른 작업트리의 프로젝트) → 운영 DB 접속·비밀번호(주 구역) → 실행 경로(고급, 기본 접힘) 순서다.
+ * 저장은 고른 프로젝트 몫만 한다. Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값이다.
  */
 function SettingsTab({ state }: { state: RunnerSnapshot }) {
   const project = projectShown(state);
   const all = read(forms);
-  const found = problemsOf(state, project, all?.[project]);
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
@@ -1617,7 +1592,7 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
         Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다.
       </Text>
       <LegacyNotice state={state} />
-      <CheckSection state={state} project={project} problem={found.check || found.paths > 0} />
+      <DbGuardNotice state={state} project={project} />
       <SettingsForm state={state} project={project} />
     </Stack>
   );

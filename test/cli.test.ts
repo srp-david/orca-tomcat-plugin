@@ -16,6 +16,7 @@ import {
   type Success,
 } from "../plugin/src/contract.ts";
 import { environmentView } from "../plugin/src/environment-view.ts";
+import { createHash, randomBytes } from "node:crypto";
 import { databaseFingerprint } from "../src/config.ts";
 import { analyzeLogs } from "../src/health.ts";
 import { redact, redactEnvelope, setMaskedValues } from "../src/redact.ts";
@@ -42,6 +43,18 @@ function contextXml(host: string, sid: string): string {
 }
 
 const home = path.join(tmp, "home");
+
+/** 플러그인이 남긴 운영 지문(모든 프로젝트 운영 접속). 이 테스트들의 가짜 운영 DB다. */
+const PROD_TARGETS = [
+  { host: PROD_HOST, port: 1521, sid: "prod1" },
+  { host: PROD_DNS_HOST, port: 1521, sid: "PROD1" },
+];
+function publishProd(otrHome: string, targets: { host: string; port: number; sid: string }[]): void {
+  write(
+    path.join(otrHome, "prod-fingerprints.json"),
+    JSON.stringify({ schemaVersion: 1, prodFingerprints: targets.map((target) => databaseFingerprint(target)), invalid: false }),
+  );
+}
 function fakeErp(name: string, context: string | null = contextXml(DEV_HOST, "DEV")): string {
   const dir = path.join(tmp, name);
   const webapp = path.join(dir, "src", "main", "webapp");
@@ -71,12 +84,9 @@ before(() => {
       jdk8Home: path.join(tools, "jdk8"),
       gradleJdkHome: path.join(tools, "jdk17"),
       websquareHome: path.join(tools, "websquare"),
-      allowedDevDatabases: [
-        { name: "fake", type: "oracle", host: DEV_HOST, port: 1521, sid: "dev" },
-        { name: "fake-dns", type: "oracle", host: DEV_DNS_HOST, port: 1521, sid: "dev" },
-      ],
     }),
   );
+  publishProd(home, PROD_TARGETS);
 });
 
 async function cli(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -307,9 +317,10 @@ test(
 function homeWithHosts(name: string, hosts: string[]): string {
   const dir = path.join(tmp, name);
   const config = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8"));
-  const extra = hosts.map((host) => ({ name: "fake", type: "oracle", host, port: 1521, sid: "dev" }));
-  config.allowedDevDatabases.push(...extra);
+  // 쓰지 않는 예전 개발 목록이지만 그 호스트는 계속 가린다.
+  config.allowedDevDatabases = hosts.map((host) => ({ name: "fake", type: "oracle", host, port: 1521, sid: "dev" }));
   write(path.join(dir, "config.json"), JSON.stringify(config));
+  publishProd(dir, PROD_TARGETS);
   return dir;
 }
 
@@ -326,8 +337,8 @@ test("DB 호스트가 명령 이름과 같아도 --json 봉투는 v1 계약을 �
   }
 });
 
-test("state.json의 자유 문자열에 호스트가 섞여 있어도 status 출력에는 남지 않는다", async () => {
-  const workspace = fakeErp("tampered-state");
+test("state.json의 자유 문자열에 작업트리 DB 호스트가 섞여 있어도 status 출력에는 남지 않는다", async () => {
+  const workspace = fakeErp("tampered-state", contextXml(DEV_DNS_HOST, "dev"));
   await failure("BUILD_FAILED", "start", "--workspace", workspace);
   const { stateFile } = instancePaths(home, workspaceId(workspace));
   const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
@@ -346,7 +357,7 @@ test("DB 호스트가 계약 상수와 겹쳐도 고정 필드는 그대로고 �
     ...["doctor", "start", "stop", "restart", "status", "sync"],
     ...["starting", "running", "degraded", "failed", "stopped", "stale", "unknown", "idle", "building", "ready"],
     ...["erp-gg", "unverified", "context.xml", "sfw_conf.xml", "workspace", "config", "db-guard"],
-    ...["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "allowlist", "setting", "config.json", "detected", "none"],
+    ...["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "prod-guard", "setting", "config.json", "detected", "none"],
     ...["allowed-dev-databases.json"],
     ...["BUILD_FAILED", "UNSUPPORTED_WORKSPACE", "INVALID_ARGUMENT", "INSTANCE_NOT_FOUND"],
   ];
@@ -363,13 +374,13 @@ test("DB 호스트가 계약 상수와 겹쳐도 고정 필드는 그대로고 �
   assert.ok(doctor.ok && "checks" in doctor.data);
   assert.deepEqual(
     doctor.data.checks.map((check) => check.name),
-    ["workspace", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "allowlist", "context.xml", "db-guard"],
+    ["workspace", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "prod-guard", "context.xml", "db-guard"],
   );
   assert.deepEqual(
     doctor.data.environment.paths.map(({ key, source }) => [key, source]),
     [["tomcatHome", "config.json"], ["jdk8Home", "config.json"], ["gradleJdkHome", "config.json"], ["websquareHome", "config.json"]],
   );
-  assert.equal(doctor.data.environment.allowlist.source, "config.json");
+  assert.deepEqual(doctor.data.environment.ignoredDevLists, ["config.json"]);
   assert.deepEqual(doctor.data.dbSummary, [{ name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" }]);
 
   const started = await run("start", "--workspace", workspace);
@@ -466,12 +477,23 @@ test("원본 webapp 루트가 정션이면 sync가 거부하고 배포본을 바
   assert.deepEqual(tree(app), before);
 });
 
-/** 팀원 PC: config.json 없이 플러그인 설정(자식 환경 변수)과 팀이 나눠 준 허용 목록만 있다. */
-function teamMachine(name: string, allowlist: unknown | null): { otrHome: string; env: Record<string, string> } {
+/**
+ * 팀원 PC: config.json 없이 플러그인 설정(자식 환경 변수)과, 플러그인이 남긴 운영 지문(prod)만 있다.
+ * allowlist는 예전에 팀이 나눠 준 개발 DB 허용 목록 파일이다. 남아 있어도 쓰지 않는다.
+ */
+function teamMachine(name: string, allowlist: unknown | null, prod = true): { otrHome: string; env: Record<string, string> } {
   const otrHome = path.join(tmp, name, "otr");
   fs.mkdirSync(otrHome, { recursive: true });
   if (allowlist !== null) write(path.join(otrHome, "allowed-dev-databases.json"), JSON.stringify(allowlist));
+  if (prod) publishProd(otrHome, PROD_TARGETS);
   return { otrHome, env: {} };
+}
+
+/** worker가 실행마다 만드는 일회용 패널 표(값은 자식 환경에, 해시 이름 파일은 OTR_HOME에) */
+function panelTicket(otrHome: string): Record<string, string> {
+  const value = randomBytes(32).toString("hex");
+  write(path.join(otrHome, "panel-launches", createHash("sha256").update(value).digest("hex")));
+  return { OTR_PANEL_LAUNCH: value };
 }
 
 const tools = (name: string) => path.join(tmp, "tools", name);
@@ -497,7 +519,7 @@ async function envelopeOf(otrHome: string, env: Record<string, string>, ...args:
   return envelope;
 }
 
-test("팀원 설정: config.json 없이 플러그인 설정 값과 허용 목록 파일로 doctor가 출처와 가린 목록을 보인다", async () => {
+test("팀원 설정: config.json 없이 플러그인 설정 값으로 doctor가 경로 출처를 보이고, 남은 팀 허용 목록 파일은 쓰지 않는다고만 알린다", async () => {
   const { otrHome, env } = teamMachine("team-ok", TEAM_ALLOWLIST);
   const doctor = await envelopeOf(otrHome, { ...env, ...TOOL_SETTINGS }, "doctor", "--workspace", fakeErp("team-ok"));
   assert.ok(doctor.ok, JSON.stringify(doctor));
@@ -511,34 +533,23 @@ test("팀원 설정: config.json 없이 플러그인 설정 값과 허용 목록
       ["websquareHome", tools("websquare"), "setting", true],
     ],
   );
-  assert.deepEqual(
-    [environment.allowlist.source, environment.allowlist.ok, environment.allowlist.count, environment.allowlist.ignored],
-    ["allowed-dev-databases.json", true, 2, []],
-  );
-  assert.deepEqual(environment.allowlist.entries, [
-    { name: "fake", target: "DEV ***:1521/dev" },
-    { name: "fake-dns", target: "DEV ***:1521/dev" },
-  ]
-  );
+  assert.deepEqual([environment.ignoredDevLists, environment.prodFingerprints], [["allowed-dev-databases.json"], PROD_TARGETS.length]);
   assert.ok(checks.every((check) => check.ok));
-  assert.equal(doctor.warnings?.some((warning) => warning.includes("config.json")), false);
+  assert.ok(doctor.warnings?.some((warning) => warning.startsWith("allowed-dev-databases.json의 개발 DB 허용 목록은 더 이상 쓰지 않습니다")));
+  assert.deepEqual(environmentView(environment).ignored, ["allowed-dev-databases.json"]);
 });
 
-test("허용 목록 파일과 config.json이 둘 다 있으면 DB 가드는 파일만 쓰고 경고한다", async () => {
+test("예전 개발 DB 허용 목록에 없는 DB도 운영 지문과 다르면 띄울 수 있다(목록은 무시)", async () => {
   const { otrHome, env } = teamMachine("team-both", {
     schemaVersion: 1,
     allowedDevDatabases: [{ name: "fake-dns", type: "oracle", host: DEV_DNS_HOST, port: 1521, sid: "dev" }],
   });
-  fs.copyFileSync(path.join(home, "config.json"), path.join(otrHome, "config.json"));
-
-  const dns = await envelopeOf(otrHome, env, "doctor", "--workspace", fakeErp("team-both-dns", contextXml(DEV_DNS_HOST, "dev")));
-  assert.ok(dns.ok, JSON.stringify(dns));
-  const { allowlist } = (dns.data as Required<DoctorData>).environment;
-  assert.deepEqual([allowlist.source, allowlist.ignored, allowlist.count], ["allowed-dev-databases.json", ["config.json"], 1]);
-  assert.ok(dns.warnings?.some((warning) => warning.startsWith("config.json의 개발 DB 허용 목록은 쓰지 않고")), JSON.stringify(dns.warnings));
-
-  const blocked = await envelopeOf(otrHome, env, "doctor", "--workspace", fakeErp("team-both-ip"));
-  assert.equal(!blocked.ok && blocked.error.code, "PROD_DB_BLOCKED", "config.json에만 있는 DEV 호스트는 허용하지 않는다");
+  const config = JSON.parse(fs.readFileSync(path.join(home, "config.json"), "utf8"));
+  write(path.join(otrHome, "config.json"), JSON.stringify({ ...config, allowedDevDatabases: TEAM_ALLOWLIST.allowedDevDatabases.slice(1) }));
+  const notListed = await envelopeOf(otrHome, env, "doctor", "--workspace", fakeErp("team-both-ip"));
+  assert.ok(notListed.ok, JSON.stringify(notListed));
+  assert.deepEqual((notListed.data as Required<DoctorData>).environment.ignoredDevLists, ["allowed-dev-databases.json", "config.json"]);
+  assert.deepEqual((notListed.data as DoctorData).dbSummary, [{ name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" }]);
 });
 
 test("경로가 틀리거나 정해지지 않으면 doctor는 플러그인 설정 안내를 보이고 start는 막는다", async () => {
@@ -597,20 +608,32 @@ test("WebSquare 홈 설정이 비어 있으면 doctor·start가 작업트리 .ru
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
 });
 
-test("허용 목록이 어디에도 없으면 doctor·start를 막고 doctor 실패에 점검 결과를 싣는다", async () => {
-  const { otrHome, env } = teamMachine("team-no-allowlist", null);
-  const workspace = fakeErp("team-no-allowlist");
+test("운영 지문이 하나도 없으면 doctor는 막지 않고 알리며, CLI 직접 start·sync는 막고 패널 표가 있는 실행만 띄운다", async () => {
+  const { otrHome, env } = teamMachine("team-no-prod", null, false);
+  const workspace = fakeErp("team-no-prod");
   const doctor = await envelopeOf(otrHome, { ...env, ...TOOL_SETTINGS }, "doctor", "--workspace", workspace);
-  assert.ok(!doctor.ok);
-  assert.equal(doctor.error.code, "CONFIG_MISSING");
-  const environment = doctor.error.details?.environment;
-  assert.ok(isDoctorEnvironment(environment), JSON.stringify(doctor.error.details));
-  assert.deepEqual([environment.allowlist.source, environment.allowlist.ok], ["none", false]);
-  assert.ok(environment.paths.every((check) => check.ok));
+  assert.ok(doctor.ok, JSON.stringify(doctor));
+  const guard = (doctor.data as DoctorData).checks.find(({ name }) => name === "prod-guard");
+  assert.deepEqual([guard?.ok, (doctor.data as DoctorData).environment.prodFingerprints], [false, 0]);
+  assert.ok(doctor.warnings?.includes("운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다. Tomcat 패널 설정 탭에 운영 DB 접속을 적으세요."));
 
-  const started = await envelopeOf(otrHome, { ...env, ...TOOL_SETTINGS }, "start", "--workspace", workspace, "--no-build");
-  assert.equal(!started.ok && started.error.code, "CONFIG_MISSING");
-  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
+  const direct = await envelopeOf(otrHome, { ...env, ...TOOL_SETTINGS }, "start", "--workspace", workspace);
+  assert.ok(!direct.ok);
+  assert.deepEqual([direct.error.code, direct.error.details?.kind], ["CONFIG_MISSING", "prod"]);
+  assert.match(direct.error.message, /에이전트·CLI 직접 실행은 막았습니다.*패널 설정 탭/);
+  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "막히면 아무것도 만들지 않는다");
+  const forged = await envelopeOf(otrHome, { ...TOOL_SETTINGS, OTR_PANEL_LAUNCH: "a".repeat(64) }, "start", "--workspace", workspace);
+  assert.equal(!forged.ok && forged.error.code, "CONFIG_MISSING", "표 파일 없이 값만 흉내 내면 막는다");
+
+  const ticket = panelTicket(otrHome);
+  const panel = await envelopeOf(otrHome, { ...TOOL_SETTINGS, ...ticket }, "start", "--workspace", workspace);
+  assert.equal(!panel.ok && panel.error.code, "BUILD_FAILED", "패널 실행은 경고하고 띄운다(빌드까지 갔다)");
+  assert.deepEqual(fs.readdirSync(path.join(otrHome, "panel-launches")), [], "표는 한 번 쓰면 지운다");
+  const replay = await envelopeOf(otrHome, { ...TOOL_SETTINGS, ...ticket }, "sync", "--workspace", workspace);
+  assert.equal(!replay.ok && replay.error.code, "CONFIG_MISSING", "쓴 표를 다시 쓰면 막는다");
+  const synced = await envelopeOf(otrHome, { ...TOOL_SETTINGS, ...panelTicket(otrHome) }, "sync", "--workspace", workspace);
+  assert.ok(synced.ok, JSON.stringify(synced));
+  assert.ok(synced.warnings?.some((warning) => warning.startsWith("운영 DB 접속이 비어 있어")));
 });
 
 test("config.json이 깨졌으면 doctor·start를 막되 doctor 실패에 읽을 수 있는 점검은 싣는다", async () => {
@@ -628,7 +651,7 @@ test("config.json이 깨졌으면 doctor·start를 막되 doctor 실패에 읽�
     [["tomcatHome", "setting", true], ["jdk8Home", "config.json", false], ["gradleJdkHome", "setting", true], ["websquareHome", "setting", true]],
     "설정으로 준 경로는 보이고, config.json을 봐야 하는 경로는 탐지로 넘어가지 않는다",
   );
-  assert.deepEqual([environment.allowlist.source, environment.allowlist.ok, environment.allowlist.count], ["allowed-dev-databases.json", true, 2]);
+  assert.deepEqual(environment.ignoredDevLists, ["allowed-dev-databases.json"]);
 
   const started = await envelopeOf(otrHome, TOOL_SETTINGS, "start", "--workspace", workspace, "--no-build");
   assert.equal(!started.ok && started.error.code, "CONFIG_INVALID");
@@ -655,40 +678,17 @@ test("플러그인의 호환 표시 --split-settings는 DB 정책을 쓰는 명�
   await failure("INVALID_ARGUMENT", "status", "--workspace", workspace, "--split-settings");
 });
 
-const DEV_LINES = `# 개발 DB\nfake-setting=${DEV_DNS_HOST}:1521:dev\n`;
 const PROD_USER = "fake-prod-user";
 const PROD_PASSWORD = "fake-prod-Pa|ss=word";
 const PROD_LINES = `HYPERTEXERP=${PROD_DNS_HOST}:1521:PROD1|${PROD_USER}|${PROD_PASSWORD}`;
 
-test("개발 DB 목록은 플러그인 설정 → 팀 파일 → config.json 순서이고 위를 쓰면 아래를 무시한다고 경고한다", async () => {
-  const { otrHome } = teamMachine("dev-setting", TEAM_ALLOWLIST);
-  fs.copyFileSync(path.join(home, "config.json"), path.join(otrHome, "config.json"));
+test("예전 플러그인이 넘긴 개발 DB 목록 환경 변수는 형식이 틀려도 무시하고, 그 호스트는 출력에서 계속 가린다", async () => {
+  const { otrHome } = teamMachine("dev-setting", null);
   const workspace = fakeErp("dev-setting", contextXml(DEV_DNS_HOST, "dev"));
-  const doctor = await envelopeOf(otrHome, { OTR_DEV_DATABASES: DEV_LINES }, "doctor", "--workspace", workspace);
-  assert.ok(doctor.ok, JSON.stringify(doctor));
-  const { allowlist } = (doctor.data as Required<DoctorData>).environment;
-  assert.deepEqual(
-    [allowlist.source, allowlist.count, allowlist.entries, allowlist.ignored],
-    ["setting", 1, [{ name: "fake-setting", target: "DEV ***:1521/dev" }], ["allowed-dev-databases.json", "config.json"]],
-  );
-  assert.ok(doctor.warnings?.some((warning) => warning.startsWith("allowed-dev-databases.json·config.json의 개발 DB 허용 목록은 쓰지 않고")));
-  const allowlistCheck = (doctor.data as DoctorData).checks.find(({ name }) => name === "allowlist");
-  assert.equal(allowlistCheck?.detail, "플러그인 설정(개발 DB 허용 목록) (1건)", "설정 출처를 파일 경로처럼 보이지 않는다");
-  const ipOnlyInFile = await envelopeOf(otrHome, { OTR_DEV_DATABASES: DEV_LINES }, "doctor", "--workspace", fakeErp("dev-setting-ip"));
-  assert.equal(!ipOnlyInFile.ok && ipOnlyInFile.error.code, "PROD_DB_BLOCKED", "설정 목록을 쓰면 파일에만 있는 대상은 허용하지 않는다");
-});
-
-test("개발 DB 설정 목록의 형식이 틀리면 아래 출처로 넘어가지 않고 막으며 줄 내용은 싣지 않는다", async () => {
-  const { otrHome } = teamMachine("dev-setting-bad", TEAM_ALLOWLIST);
-  const workspace = fakeErp("dev-setting-bad");
-  for (const bad of [`fake=${DEV_DNS_HOST}:1521`, `${DEV_DNS_HOST}:1521:dev`, `fake=${DEV_DNS_HOST}:99999:dev`, `ok=${DEV_HOST}:1521:dev\nfake=${DEV_DNS_HOST}/1521/dev`]) {
-    const doctor = await envelopeOf(otrHome, { OTR_DEV_DATABASES: bad }, "doctor", "--workspace", workspace);
-    assert.ok(!doctor.ok, bad);
-    assert.equal(doctor.error.code, "CONFIG_INVALID", bad);
-    assert.match(doctor.error.message, /플러그인 설정\(개발 DB 허용 목록\) \d+번째 줄/);
-    const environment = doctor.error.details?.environment;
-    assert.ok(isDoctorEnvironment(environment));
-    assert.deepEqual([environment.allowlist.source, environment.allowlist.ok], ["setting", false]);
+  for (const legacy of [`# 개발 DB\nfake-setting=${DEV_DNS_HOST}:1521:dev\n`, `fake=${DEV_DNS_HOST}:1521`, `${DEV_DNS_HOST}/1521/dev`]) {
+    const doctor = await envelopeOf(otrHome, { ...TOOL_SETTINGS, OTR_DEV_DATABASES: legacy }, "doctor", "--workspace", workspace);
+    assert.ok(doctor.ok, JSON.stringify(doctor));
+    assert.deepEqual((doctor.data as DoctorData).dbSummary, [{ name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" }]);
   }
 });
 
@@ -810,9 +810,9 @@ test("일반 sync도 작업트리 context.xml이 운영을 가리키면 막는�
   assert.equal(!recordedProd.ok && recordedProd.error.code, "PROD_DB_BLOCKED", "기록된 지정 파일도 검사한다");
 });
 
-test("CLI를 직접 불러도 플러그인이 남긴 지문 파일로 팀 파일에 섞인 운영 대상을 막는다", async () => {
+test("CLI를 직접 불러도 플러그인이 남긴 지문 파일로 운영 대상을 막는다(예전 팀 파일에 섞여 있어도)", async () => {
   const overlapping = { ...TEAM_ALLOWLIST, allowedDevDatabases: [{ name: "섞임", type: "oracle", host: PROD_DNS_HOST, port: 1521, sid: "PROD1" }] };
-  const { otrHome } = teamMachine("prod-fingerprint-file", overlapping);
+  const { otrHome } = teamMachine("prod-fingerprint-file", overlapping, false);
   const workspace = fakeErp("prod-fingerprint-file", contextXml(PROD_DNS_HOST, "PROD1"));
   const file = path.join(otrHome, "prod-fingerprints.json");
   const fingerprint = databaseFingerprint({ host: PROD_DNS_HOST, port: 1521, sid: "PROD1" });
@@ -837,7 +837,10 @@ test("CLI를 직접 불러도 플러그인이 남긴 지문 파일로 팀 파일
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
   fs.rmSync(file);
   const withoutFile = await envelopeOf(otrHome, {}, "doctor", "--workspace", workspace);
-  assert.ok(withoutFile.ok, "지문 파일이 없으면(CLI만 쓰는 사람) 개발 목록대로 판정한다");
+  assert.ok(withoutFile.ok, "지문 파일이 없으면 doctor는 막지 않고(운영 DB를 알아볼 기준이 없음) 알린다");
+  assert.ok(withoutFile.warnings?.some((warning) => warning.startsWith("운영 DB 접속이 비어 있어")));
+  const direct = await envelopeOf(otrHome, TOOL_SETTINGS, "start", "--workspace", workspace);
+  assert.equal(!direct.ok && direct.error.code, "CONFIG_MISSING", "기준이 없으면 CLI 직접 start는 막는다");
 });
 
 /** JVM 없이 운영 실행 중 기록을 만든다. 실제 운영 기동은 이 테스트 범위 밖이다. */
@@ -847,13 +850,13 @@ function markProd(otrHome: string, workspace: string): void {
   fs.writeFileSync(file, JSON.stringify({ ...state, dbMode: "prod" }));
 }
 
-test("일반 실행에서도 운영 지문과 맞는 대상은 개발 목록에 있어도 막는다", async () => {
-  const { otrHome } = teamMachine("prod-fingerprint", TEAM_ALLOWLIST);
+test("일반 실행에서도 운영 지문과 맞는 대상은 예전 개발 목록에 있어도 막는다", async () => {
+  const { otrHome } = teamMachine("prod-fingerprint", TEAM_ALLOWLIST, false);
   const workspace = fakeErp("prod-fingerprint", contextXml(PROD_DNS_HOST, "PROD1"));
   const devLines = `겹침=${PROD_DNS_HOST}:1521:prod1`;
   const fingerprint = databaseFingerprint({ host: PROD_DNS_HOST.toUpperCase(), port: 1521, sid: "PROD1" });
   const withoutFingerprint = await envelopeOf(otrHome, { OTR_DEV_DATABASES: devLines }, "doctor", "--workspace", workspace);
-  assert.ok(withoutFingerprint.ok, "지문이 없으면 개발 목록대로 판정한다");
+  assert.ok(withoutFingerprint.ok, "지문이 없으면 막을 기준이 없다(doctor는 알리기만 한다)");
   for (const command of ["doctor", "start"]) {
     const blocked = await envelopeOf(
       otrHome,
@@ -910,15 +913,24 @@ test("운영 모드 인스턴스는 운영 허용 없이 sync·restart를 막고
   assert.deepEqual([readState(otrHome, workspaceId(workspace))?.status, readState(otrHome, workspaceId(workspace))?.dbMode], ["stopped", "dev"]);
 });
 
-test("개발·운영 접속이 한 기동에 섞이면 MIXED_DB_BLOCKED로 막는다", async () => {
+test("운영 기동은 운영 접속에 이름이 있는 Resource만 운영으로 바꾸고 나머지는 개발 그대로 기록하며, 이름이 맞는 것이 없으면 막는다", async () => {
   const { otrHome } = teamMachine("prod-mixed", TEAM_ALLOWLIST);
-  const mixed = `<Context>${contextXml(PROD_DNS_HOST, "PROD1").slice("<Context>".length, -"</Context>".length)}${contextXml(DEV_HOST, "dev")
-    .slice("<Context>".length, -"</Context>".length)
-    .replace('name="HYPERTEXERP"', 'name="FACTORY"')}</Context>`;
+  const factory = contextXml(DEV_HOST, "dev").slice("<Context>".length, -"</Context>".length).replace('name="HYPERTEXERP"', 'name="FACTORY"');
+  const mixed = `<Context>${contextXml(DEV_HOST, "DEV").slice("<Context>".length, -"</Context>".length)}${factory}</Context>`;
   const workspace = fakeErp("prod-mixed", mixed);
-  const started = await envelopeOf(otrHome, { ...TOOL_SETTINGS, OTR_PROD_DATABASES: PROD_LINES }, "start", "--workspace", workspace, "--allow-prod");
-  assert.equal(!started.ok && started.error.code, "MIXED_DB_BLOCKED");
-  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
+  const env = { ...TOOL_SETTINGS, OTR_PROD_DATABASES: PROD_LINES };
+  const started = await envelopeOf(otrHome, env, "start", "--workspace", workspace, "--allow-prod");
+  assert.equal(!started.ok && started.error.code, "BUILD_FAILED", "막지 않고 빌드까지 갔다");
+  assert.deepEqual(readState(otrHome, workspaceId(workspace))?.dbSummary, [
+    { name: "HYPERTEXERP", source: "context.xml", target: "PROD ***:1521/prod1" },
+    { name: "FACTORY", source: "context.xml", target: "DEV ***:1521/dev" },
+  ]);
+  const none = fakeErp("prod-none", `<Context>${factory}</Context>`);
+  const refused = await envelopeOf(otrHome, env, "start", "--workspace", none, "--allow-prod");
+  assert.deepEqual([!refused.ok && refused.error.code, !refused.ok && refused.error.details?.kind], ["CONFIG_INVALID", "prod"], "0건 일치는 막는다");
+  // 에이전트·CLI 직접 실행에는 운영 접속(비밀번호 포함)이 없어 운영으로 띄울 수 없다.
+  const agent = await envelopeOf(otrHome, TOOL_SETTINGS, "start", "--workspace", workspace, "--allow-prod");
+  assert.deepEqual([!agent.ok && agent.error.code, !agent.ok && agent.error.details?.kind], ["CONFIG_MISSING", "prod"]);
 });
 
 test("호스트가 이름·SID 안에 붙은 같은 가짜 입력이 doctor 성공·실패, start 오류, state.json, 경고, 패널 어디에도 남지 않는다", async () => {
@@ -933,10 +945,11 @@ test("호스트가 이름·SID 안에 붙은 같은 가짜 입력이 doctor 성�
   assert.equal(seen(doctored), false, `doctor 성공: ${JSON.stringify(doctored)}`);
   assert.equal(seen(environmentView((doctored.data as DoctorData).environment)), false, "패널 실행 환경 카드");
 
-  const unknown = fakeErp("mask-everywhere-unknown", contextXml("unknown.fake.example", "DEV"));
-  const refused = await envelopeOf(otrHome, TOOL_SETTINGS, "doctor", "--workspace", unknown);
-  assert.equal(refused.ok, false);
+  publishProd(otrHome, [{ host, port: 1521, sid: `${host}x` }]);
+  const refused = await envelopeOf(otrHome, TOOL_SETTINGS, "doctor", "--workspace", workspace);
+  assert.equal(!refused.ok && refused.error.code, "PROD_DB_BLOCKED");
   assert.equal(seen(refused), false, `doctor 실패(환경 요약 포함): ${JSON.stringify(refused)}`);
+  publishProd(otrHome, PROD_TARGETS);
 
   const started = await envelopeOf(otrHome, TOOL_SETTINGS, "start", "--workspace", workspace);
   assert.equal(!started.ok && started.error.code, "BUILD_FAILED");

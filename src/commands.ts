@@ -4,35 +4,37 @@ import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
-import type {
-  DoctorCheck,
-  DoctorData,
-  PathSource,
-  ToolPathCheck,
-  ErrorInfo,
-  InstanceState,
-  InstanceStatus,
-  Phase,
-  RemoveData,
-  StatusAllData,
-  StatusData,
-  SyncData,
+import {
+  UNVERIFIED_TARGET,
+  type DoctorCheck,
+  type DoctorData,
+  type PathSource,
+  type ToolPathCheck,
+  type ErrorInfo,
+  type InstanceState,
+  type InstanceStatus,
+  type Phase,
+  type RemoveData,
+  type StatusAllData,
+  type StatusData,
+  type SyncData,
 } from "../plugin/src/contract.ts";
 import { buildClasses } from "./builder.ts";
 import { newShutdownToken, writeCatalinaBase } from "./catalina.ts";
 import {
+  databaseFingerprint,
   environmentOf,
   javaExe,
   loadConfig,
   loadToolPaths,
+  PROD_GUARD_EMPTY_WARNING,
   readSetup,
-  requireAllowlist,
   requireProdAllowlist,
   requireProdFingerprints,
-  type Allowlist,
+  requireProdGuard,
   type Config,
 } from "./config.ts";
-import { DEV_ONLY, guardDatabases, resolveContextXml, type DbLists, type GuardReport } from "./db-guard.ts";
+import { contextResourceNames, DEV_ONLY, guardDatabases, resolveContextXml, type DbLists, type GuardReport } from "./db-guard.ts";
 import { detectWorkspace, workspaceId, type Workspace } from "./detector.ts";
 import { errorMessage, OtrError } from "./errors.ts";
 import {
@@ -224,6 +226,8 @@ interface PreparedStart {
   config: Config;
   guard: GuardReport;
   options: StartOptions;
+  /** 운영 목록이 비어 차단 기준 없이 띄우는 등, 설정 상태 경고 */
+  warnings: string[];
 }
 
 function prepareStart(runtime: Runtime, options: StartOptions): PreparedStart {
@@ -234,19 +238,18 @@ function prepareStart(runtime: Runtime, options: StartOptions): PreparedStart {
   if (options.allowProd && config.prodDatabases.length === 0) {
     throw new OtrError(
       "CONFIG_MISSING",
-      `--allow-prod를 받았지만 ${workspace.erpType} 운영 DB 허용 목록이 없습니다. 운영 목록은 플러그인 설정에서만 넘어옵니다.`,
+      `--allow-prod를 받았지만 ${workspace.erpType} 운영 DB 접속이 없습니다. 운영 접속은 Tomcat 패널에서 운영 기동을 확인할 때만 넘어옵니다.`,
       { kind: "prod" },
     );
   }
-  const lists: DbLists = {
-    dev: config.allowedDevDatabases,
-    prod: config.prodDatabases,
-    allowProd: options.allowProd,
-    prodFingerprints: config.prodFingerprints,
-  };
+  // 운영 목록은 플러그인이 넘긴 이 프로젝트 것이다. 지문에도 넣어, 다른 Resource가 그 운영 대상을 가리키면 막는다.
+  const prodFingerprints = new Set([...config.prodFingerprints, ...config.prodDatabases.map(databaseFingerprint)]);
+  const warnings = requireProdGuard(runtime.home, prodFingerprints);
+  const lists: DbLists = { prod: config.prodDatabases, allowProd: options.allowProd, prodFingerprints };
   return {
     workspace,
     config,
+    warnings,
     // 운영 기동은 작업트리의 개발용 context.xml을 틀로 운영 접속 정보를 채운 결과를 검사한다. 작업트리 파일은 그대로다.
     guard: inspectWorkspace(
       workspace,
@@ -261,12 +264,11 @@ interface Started extends Result<InstanceState> {
   child: ChildProcess;
 }
 
-async function startLocked(
-  runtime: Runtime,
-  { workspace, config, guard, options }: PreparedStart,
-  signal: AbortSignal,
-): Promise<Started> {
+async function startLocked(runtime: Runtime, prepared: PreparedStart, signal: AbortSignal): Promise<Started> {
+  const { workspace, config, guard, options } = prepared;
   const { home, progress } = runtime;
+  // 작업트리 DB 설정에서 본 호스트(개발 포함)도 이 기동의 로그 발췌·오류 문구에서 가린다.
+  const dbHosts = [...runtime.dbHosts, ...guard.hosts];
   const paths = instancePaths(home, workspace.id);
   const previous = readState(home, workspace.id);
   assertExpectedPrevious(previous, options.expectInstance);
@@ -361,7 +363,7 @@ async function startLocked(
       probe,
       child,
       connections: guard.connections,
-      dbHosts: runtime.dbHosts,
+      dbHosts,
       readLogs: () => readNewLogs(paths.logs, marks),
       timeoutMs: options.timeoutMs,
       signal,
@@ -385,12 +387,12 @@ async function startLocked(
       ownership.verdict === "unknown" ? ["프로세스 생성 시각과 shutdown 포트 소유를 확인하지 못했습니다."] : [];
     return {
       data: state,
-      warnings: [...config.warnings, ...dbModeWarnings(guard, options), ...degradations, ...unverified, UNGUARDED_WARNING],
+      warnings: [...prepared.warnings, ...dbModeWarnings(guard, options), ...guard.cautions, ...degradations, ...unverified, UNGUARDED_WARNING],
       child,
     };
   } catch (error) {
     const pid = launchedPid === null ? null : await cleanUpFailedStart(runtime, state, launchedPid);
-    const lastError = toErrorInfo(error, runtime.dbHosts);
+    const lastError = toErrorInfo(error, dbHosts);
     const interrupted = lastError.code === "INTERRUPTED" && pid === null;
     // JVM이 남지 않았으면 운영 표시와 운영 접속 설정도 지운다. 남았으면 stop이 정리할 때까지 운영으로 둔다.
     if (pid === null) forgetConnection(home, state);
@@ -520,9 +522,13 @@ export async function start(runtime: Runtime, options: StartOptions): Promise<St
 
 const PROD_WARNING = "운영 DB로 기동했습니다. 화면에서 저장·삭제하거나 로그인하면 운영 데이터가 실제로 바뀝니다. 조회만 확인하고 바로 중지하세요.";
 
+/** 운영 기동에서 운영 접속에 이름이 없어 개발 값 그대로 둔 Resource를 알린다(FACTORY: 개발 DB 그대로). */
 function dbModeWarnings(guard: GuardReport, options: StartOptions): string[] {
-  if (guard.dbMode === "prod") return [PROD_WARNING];
-  return options.allowProd ? ["운영 허용으로 기동했지만 운영 목록과 일치한 접속이 없어 개발 DB로 떴습니다."] : [];
+  if (guard.dbMode !== "prod") {
+    return options.allowProd ? ["운영 허용으로 기동했지만 운영 목록과 일치한 접속이 없어 개발 DB로 떴습니다."] : [];
+  }
+  const kept = guard.dbSummary.filter(({ source, target }) => source === "context.xml" && !target.startsWith("PROD ")).map(({ name }) => name);
+  return [PROD_WARNING, ...(kept.length === 0 ? [] : [`운영 기동이지만 ${kept.join(", ")}은(는) 개발 DB 그대로입니다.`])];
 }
 
 /** 운영 조회 모드로 뜬 인스턴스에는 운영 허용 없이 코드를 밀어 넣거나 다시 띄우지 못한다. 중지는 언제나 된다. */
@@ -691,11 +697,12 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
   // sync에는 운영 허용 인자가 없다. 운영 인스턴스에는 언제나 막는다.
   assertNotProdWithout(recorded, false, "동기화");
   const setup = readSetup(runtime.home, workspace.erpType, process.env, workspace.path);
-  const allowlist = requireAllowlist(setup);
+  if (setup.configError !== null) throw setup.configError;
   const prodFingerprints = requireProdFingerprints(setup);
+  const warnings = requireProdGuard(runtime.home, prodFingerprints);
   return withInstanceLock(runtime.home, workspace.id, async () => {
     assertNotProdWithout(readState(runtime.home, workspace.id), false, "동기화");
-    const lists = DEV_ONLY(allowlist.entries, prodFingerprints);
+    const lists = DEV_ONLY(prodFingerprints);
     // 작업트리 context.xml은 복사하지 않지만, 운영을 가리키게 바뀌었으면 start·doctor처럼 동기화도 막는다.
     // 지금 작업트리의 기본 위치와 지난 기동에 지정한 파일을 모두 검사하고, 검사한 그 SFW 바이트만 배포한다.
     const sfwConfXml = readSfwConf(webappOf(workspace));
@@ -719,7 +726,7 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
         skipped: webapp.skipped + conf.skipped,
         removed: webapp.removed + conf.removed,
       },
-      warnings: allowlist.warnings,
+      warnings: [...warnings, ...verified!.cautions, ...verified!.warnings],
     };
   });
 }
@@ -909,37 +916,37 @@ function pathCheck({ key, path: value, source, ok, detail, candidates }: ToolPat
   return { name: key, ok, detail: candidates.length === 0 ? detail : `${detail} 후보: ${candidates.join(", ")}` };
 }
 
-/** 설정 출처는 파일이 아니다. 파일 출처만 실제 경로로 보인다. */
-function allowlistLabel(home: string, source: Allowlist["source"]): string {
-  return source === "setting" ? "플러그인 설정(개발 DB 허용 목록)" : path.join(home, source);
-}
-
 /**
- * 경로가 틀려도 DB 판정까지 마저 보인다. config.json·허용 목록·DB 판정이 실패하면 그 오류에 경로·허용 목록 점검을 붙여 던진다.
- * 점검 요약과 DB 가드 입력은 설정 파일을 한 번 읽은 같은 결과에서 만든다.
+ * 경로가 틀려도 DB 판정까지 마저 보인다. config.json·운영 목록·DB 판정이 실패하면 그 오류에 경로 점검과 context.xml Resource 이름을 붙여 던진다.
+ * 점검 요약과 DB 가드 입력은 설정 파일을 한 번 읽은 같은 결과에서 만든다. doctor는 아무것도 띄우지 않으므로 운영 목록이 비어도 막지 않고 알린다.
  */
 export function doctor(runtime: Runtime, options: { workspace: string }): Result<DoctorData> {
   const workspace = detectWorkspace(options.workspace);
   const setup = readSetup(runtime.home, workspace.erpType, process.env, workspace.path);
   const environment = environmentOf(setup);
-  let allowlist: Allowlist;
   let contextXml: string;
   let guard: GuardReport;
+  let contextResources: string[] = [];
   try {
-    allowlist = requireAllowlist(setup);
+    if (setup.configError !== null) throw setup.configError;
     contextXml = resolveContextXml(workspace.path, null);
-    guard = inspectWorkspace(
-      workspace,
-      { dev: allowlist.entries, prod: requireProdAllowlist(setup), allowProd: false, prodFingerprints: requireProdFingerprints(setup) },
-      fs.readFileSync(contextXml),
-    );
+    const lists: DbLists = { prod: requireProdAllowlist(setup), allowProd: false, prodFingerprints: requireProdFingerprints(setup) };
+    const bytes = fs.readFileSync(contextXml);
+    contextResources = contextResourceNames(bytes, lists);
+    guard = inspectWorkspace(workspace, lists, bytes);
   } catch (error) {
     if (!(error instanceof OtrError)) throw error;
-    throw new OtrError(error.code, error.message, { ...error.details, environment });
+    throw new OtrError(error.code, error.message, { ...error.details, environment, contextResources });
   }
   const unresolved = environment.paths.filter((check) => !check.ok).map((check) => check.key);
   const pathWarning =
     unresolved.length === 0 ? [] : [`${unresolved.join(", ")} 경로를 정하지 못해 기동할 수 없습니다. ${SETTING_HINT}`];
+  const guarded = (environment.prodFingerprints ?? 0) > 0;
+  const unverified = guard.dbSummary.filter(({ target }) => target === UNVERIFIED_TARGET).length;
+  const ignoredWarning =
+    environment.ignoredDevLists.length === 0
+      ? []
+      : [`${environment.ignoredDevLists.join("·")}의 개발 DB 허용 목록은 더 이상 쓰지 않습니다(운영 DB 접속과 같은 DB만 막습니다).`];
   return {
     data: {
       id: workspace.id,
@@ -948,15 +955,24 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
       checks: [
         { name: "workspace", ok: true, detail: workspace.erpType },
         ...environment.paths.map(pathCheck),
-        { name: "allowlist", ok: true, detail: `${allowlistLabel(runtime.home, allowlist.source)} (${allowlist.entries.length}건)` },
+        {
+          name: "prod-guard",
+          ok: guarded,
+          detail: guarded ? `운영 DB 지문 ${environment.prodFingerprints}건(모든 프로젝트)` : PROD_GUARD_EMPTY_WARNING,
+        },
         { name: "context.xml", ok: true, detail: contextXml },
-        { name: "db-guard", ok: true, detail: `활성 접속 ${guard.dbSummary.length}건 모두 DEV` },
+        {
+          name: "db-guard",
+          ok: true,
+          detail: `활성 접속 ${guard.dbSummary.length}건 · 운영 DB 접속과 같은 것 없음${unverified === 0 ? "" : ` · 판정 불가 ${unverified}건`}`,
+        },
       ],
       dbSummary: guard.dbSummary,
       dbConnectivity: "unverified",
       environment,
       dbNotices: guard.notices,
+      contextResources,
     },
-    warnings: [...allowlist.warnings, ...pathWarning, ...guard.warnings, UNGUARDED_WARNING],
+    warnings: [...ignoredWarning, ...pathWarning, ...(guarded ? [] : [PROD_GUARD_EMPTY_WARNING]), ...guard.cautions, ...guard.warnings, UNGUARDED_WARNING],
   };
 }

@@ -16,7 +16,7 @@ import {
 } from "./budget.ts";
 import { isInstanceId, isInstanceState, type DbTarget, type InstanceState, type InstanceStatus } from "./contract.ts";
 import { cleanupCandidateOf, openableUrlOf, type InstanceDetail, type InstanceSummary } from "./protocol.ts";
-import { isMaskedName, maskDisplay, maskTarget } from "./output-mask.ts";
+import { isMaskedName, maskDisplay } from "./output-mask.ts";
 import { workspaceKeyOf } from "./workspace-key.ts";
 
 const PROBE_TIMEOUT_MS = 1_500;
@@ -188,11 +188,24 @@ function mask(text: string): string {
     .replace(/\b(?!127\.0\.0\.1\b)\d{1,3}(?:\.\d{1,3}){3}\b/g, "***");
 }
 
+/**
+ * 카드의 DB 줄. 개발 기동은 `개발 DB(운영 목록에 없음): HYPERTEXERP, FACTORY`, 운영 기동은
+ * `운영 DB(확인 필요): HYPERTEXERP · 개발 DB 그대로: FACTORY`처럼 어느 Resource가 운영이고 개발인지만 보인다.
+ * 판정할 수 없던 접속은 따로 센다. 이름은 가린 뒤 조립하고 다듬는다.
+ */
 function dbText(dbSummary: readonly DbTarget[]): string {
-  // 이름과 대상을 따로 가린 뒤(대상은 모드·포트를 두고 SID만) 조립하고 다듬는다.
-  return clampList(
-    dbSummary.map(({ name, target }) => clampComposed(`${isMaskedName(name) ? "***" : mask(name)} · ${mask(maskTarget(target))}`, MAX_LABEL_BYTES)),
-  );
+  const names = (entries: readonly DbTarget[]) =>
+    clampList(entries.map(({ name }) => clampComposed(isMaskedName(name) ? "***" : mask(name), MAX_LABEL_BYTES)));
+  const prod = dbSummary.filter(({ target }) => target.startsWith("PROD "));
+  const dev = dbSummary.filter(({ target }) => /^DEV \*\*\*:\d{1,5}\//.test(target));
+  const unverified = dbSummary.filter((entry) => !prod.includes(entry) && !dev.includes(entry));
+  const parts =
+    prod.length > 0
+      ? [`운영 DB(확인 필요): ${names(prod)}`, ...(dev.length === 0 ? [] : [`개발 DB 그대로: ${names(dev)}`])]
+      : dev.length > 0
+        ? [`개발 DB(운영 목록에 없음): ${names(dev)}`]
+        : [];
+  return [...parts, ...(unverified.length === 0 ? [] : [`판정 불가(개발로 봄): ${names(unverified)}`])].join(" · ");
 }
 
 /** worker 안에만 두는 값. */

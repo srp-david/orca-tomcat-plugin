@@ -10,6 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { workspaceId } from "../src/detector.ts";
 import { acquireLock, instancePaths, isLockHeld, isProcessAlive, readState } from "../src/state.ts";
+import { databaseFingerprint } from "../src/config.ts";
 
 const csc = path.join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 const skip = !fs.existsSync(csc) && "java.exe 대역을 만들 csc.exe가 없다";
@@ -90,8 +91,12 @@ before(async () => {
       jdk8Home: path.join(tmp, "jdk"),
       gradleJdkHome: path.join(tmp, "jdk"),
       websquareHome: path.join(tmp, "websquare"),
-      allowedDevDatabases: [{ name: "fake", type: "oracle", host: "192.0.2.10", port: 1521, sid: "dev" }],
     }),
+  );
+  // 플러그인이 남긴 운영 지문(가짜 운영 DB 하나). 지문이 없으면 CLI 직접 실행은 막힌다.
+  write(
+    path.join(home, "prod-fingerprints.json"),
+    JSON.stringify({ schemaVersion: 1, prodFingerprints: [databaseFingerprint({ host: "prod-db.fake.example", port: 1521, sid: "PRD" })], invalid: false }),
   );
 });
 

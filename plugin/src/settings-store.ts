@@ -3,6 +3,7 @@ import type { JsonValue } from "orca";
 import type { OrcaWorkerApi } from "orca/worker";
 import { TOOL_KEYS } from "./contract.ts";
 import {
+  LEGACY_DEV_KEYS,
   LEGACY_KEYS,
   LEGACY_PASSWORDS_KEY,
   LEGACY_PROJECT,
@@ -17,7 +18,6 @@ import {
   EDITABLE_KEYS,
   FIELD_LABELS,
   composeProd,
-  devSettingError,
   inlinePasswordLine,
   isToolKey,
   parseProdSetting,
@@ -105,6 +105,8 @@ export interface LoadedSettings {
    * CLI에 운영 목록으로 넘기지는 않는다.
    */
   legacyProd: string;
+  /** 값이 남은 예전 개발 DB 허용 목록 설정 키와 그 글. 쓰지 않고, 알림과 호스트 가림에만 쓴다. */
+  legacyDev: { keys: string[]; text: string };
 }
 
 export interface SettingsStoreInput {
@@ -224,7 +226,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   }
 
   /**
-   * 예전 전역 칸(경로 4개·개발 DB·운영 접속)을 erp-gg 칸으로 옮긴다. erp-gg 칸이 비었으면 복사하고 다시 읽어 같은지 본 뒤 예전 칸을 비운다.
+   * 예전 전역 칸(경로 4개·운영 접속)을 erp-gg 칸으로 옮긴다. 예전 개발 DB 허용 목록은 쓰지 않으므로 옮기지 않는다. erp-gg 칸이 비었으면 복사하고 다시 읽어 같은지 본 뒤 예전 칸을 비운다.
    * 이미 같은 값이면 예전 칸만 비운다. 둘 다 값이 있고 다르면 아무것도 바꾸지 않고(erp-gg 칸을 쓴다) 충돌로 알린다.
    * Orca 설정에는 지우기가 없어 비운 값("")이 "지운 것"이다.
    */
@@ -542,6 +544,10 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       maskSecrets,
       legacy: legacy.pending.length + legacy.conflicts.length === 0 && legacy.error === null ? NO_LEGACY : legacy,
       legacyProd: textOf(values.prodDatabases),
+      legacyDev: {
+        keys: LEGACY_DEV_KEYS.filter((key) => textOf(values[key]).trim() !== ""),
+        text: LEGACY_DEV_KEYS.map((key) => textOf(values[key])).join("\n"),
+      },
     };
   }
 
@@ -573,8 +579,6 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       const error = value === undefined ? null : toolPathError(value.trim());
       if (error !== null) fields[key] = `${project} ${TOOL_LABELS[key]}: ${error}`;
     }
-    const dev = changes.devDatabases === undefined ? null : devSettingError(changes.devDatabases);
-    if (dev !== null) fields.devDatabases = `${project} 개발 DB 허용 목록 ${dev}`;
     if (changes.prodDatabases !== undefined) {
       const inline = inlinePasswordLine(changes.prodDatabases);
       const prod = parseProdSetting(changes.prodDatabases);

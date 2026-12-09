@@ -90,7 +90,11 @@ export type DbPreflightStatus =
 
 /** 이전 CLI가 호환 표시 인자를 INVALID_ARGUMENT로 거절했을 때의 안내. 이 플러그인은 그 밖의 인자 오류를 만들지 않는다. */
 export const CLI_MISMATCH =
-  "설정의 CLI가 이 플러그인보다 이전 버전이라 명령을 거절했습니다(팀 DEV DB 허용 목록을 읽지 못하는 버전). 설정의 CLI 경로(cliPath)를 이 저장소의 최신 CLI로 바꾸세요.";
+  "설정의 CLI가 이 플러그인보다 이전 버전이라 명령을 거절했습니다. 설정의 CLI 경로(cliPath)를 이 저장소의 최신 CLI로 바꾸세요.";
+
+/** 운영 목록이 비었을 때 사전 진단에 붙이는 경고(패널 기동은 띄우고, 에이전트·CLI 직접 실행은 CLI가 막는다). */
+export const PROD_LIST_EMPTY_WARNING =
+  "운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다. 여기서 누른 기동은 띄우지만 에이전트·CLI 직접 실행은 막힙니다. 설정 탭에서 프로젝트마다 운영 DB 접속을 적으세요.";
 
 /** 판정을 고칠 곳. settings면 실행 탭이 「설정 탭 열기」 버튼을 함께 보인다. */
 export type PreflightFix = "settings" | "workspace" | "cli" | null;
@@ -106,26 +110,31 @@ export type DbPreflight = {
   detail: string;
   code: string | null;
   fix: PreflightFix;
-  /** 기동은 막지 않지만 알릴 DB 설정 경고(보조 JNDI Resource 없음 등) */
+  /** 기동은 막지 않지만 알릴 DB 설정 경고(보조 JNDI Resource 없음, 판정 불가 접속, 운영 목록 비어 있음 등) */
   warnings: string[];
 };
 
 /**
- * doctor가 본 경로·허용 목록 한 줄. value는 worker가 구조화된 값으로 만든 글이다.
+ * doctor가 본 경로 한 줄. value는 worker가 구조화된 값으로 만든 글이다.
  * auto는 경로를 자동 탐지로 정하려 했을 때(설정·config.json 값이 없음) 그 결과 글이다. 설정 칸이 비었을 때 칸 설명으로 보인다.
  */
 export type EnvironmentItem = { label: string; value: string; ok: boolean; auto?: string };
 
-/** 패널에서 읽기만 하는 실행 환경 점검. 고치는 곳은 플러그인 설정과 팀 허용 목록 파일이다. */
+/** 패널에서 읽기만 하는 실행 환경 점검. 고치는 곳은 플러그인 설정이다. */
 export type EnvironmentView = {
   paths: EnvironmentItem[];
-  allowlist: EnvironmentItem;
-  /** 위 출처에 목록이 있어 쓰지 않은 아래 출처(파일 이름) */
+  /** 남아 있지만 더 이상 쓰지 않는 예전 개발 DB 허용 목록 파일(allowed-dev-databases.json, config.json) */
   ignored: string[];
 };
 
 /**
- * 플러그인 설정의 운영 DB 허용 목록을 worker가 읽어 가린 요약. 비어 있으면 null이다.
+ * DB 가드 상태. prodListEmpty는 모든 프로젝트 운영 접속이 비어 운영 DB를 알아볼 기준이 없다는 것이다
+ * (패널 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 CLI가 막는다). ignoredDevSettings는 값이 남은 예전 개발 DB 허용 목록 설정 키다.
+ */
+export type DbGuardView = { prodListEmpty: boolean; ignoredDevSettings: string[] };
+
+/**
+ * 플러그인 설정의 운영 DB 접속을 worker가 읽어 가린 요약. 비어 있으면 null이다.
  * error가 있으면 형식이 틀린 것이고 운영 기동을 보이지 않는다.
  */
 export type ProdAllowlistView = { count: number; entries: string[]; error: string | null };
@@ -178,7 +187,7 @@ export type SettingsReply =
  * 패널의 운영 기동 1단계(runner.armProd)가 받는 답. 확인 토큰은 싣지 않는다.
  * 요청 응답은 패널이 아닌 호출(orca plugin dev request 등)도 받을 수 있기 때문이다.
  */
-export type ProdConfirmation = { ok: true; targets: string[]; expiresInSeconds: number };
+export type ProdConfirmation = { ok: true; targets: string[]; kept: string[]; expiresInSeconds: number };
 
 /**
  * 운영 기동 확인 토큰. worker가 열린 패널에만 보낸다(runner.prodArmed). 한 번만, 짧은 시간 안에만 쓸 수 있고,
@@ -191,7 +200,13 @@ export type ProdArmed = {
   kind: "start" | "restart";
   instanceUuid: string | null;
   token: string;
+  /** 운영 접속으로 바꿀 Resource(`이름 PROD ***:포트/SID`) */
   targets: string[];
+  /**
+   * 운영 접속에 이름이 없어 작업트리 값(개발 DB) 그대로 둘 것(`FACTORY: 개발 DB 그대로`)과, context.xml에 없어 쓰지 않을 운영 접속 안내.
+   * 작업트리의 사전 진단(doctor)이 Resource 이름을 아직 주지 않았으면 일반 안내 한 줄이다.
+   */
+  kept: string[];
   expiresInSeconds: number;
 };
 
@@ -260,6 +275,7 @@ export type RunnerSnapshot = {
   prodAllowlist: Record<ErpType, ProdAllowlistView | null>;
   prodSecrets: Record<ErpType, ProdSecretsView>;
   legacy: LegacyMigrationView;
+  dbGuard: DbGuardView;
   /** 행을 자르기 전 전체에서 센 정리 대상. bytes는 잰 것만 더한 값이고, measuring은 아직 재는 수, unknown은 재지 못한 수다. */
   cleanup: CleanupTotals;
   updatedAt: string;

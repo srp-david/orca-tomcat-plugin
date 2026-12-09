@@ -8,13 +8,11 @@ const SETTINGS = {
   "erp-gg.jdk8Home": "C:\\fake\\jdk1.8",
   "erp-gg.gradleJdkHome": "",
   "erp-gg.websquareHome": "",
-  "erp-gg.devDatabases": "dev=dev-db.fake.example:1521:dev",
   "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u\nFACTORY=prod2-db.fake.example:1521:PROD2|fake-v",
   "erp-ggfac.tomcatHome": "",
   "erp-ggfac.jdk8Home": "",
   "erp-ggfac.gradleJdkHome": "",
   "erp-ggfac.websquareHome": "",
-  "erp-ggfac.devDatabases": "",
   "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
 };
 
@@ -54,4 +52,8 @@ export default defineCheck({
   "instances-tab-multi-project": scene(scenarios["multi-project"], "instances"),
   "settings-tab-erp-ggfac": scene(scenarios["error-guide"], "settings"),
   "settings-tab-legacy-conflict": scene(scenarios["legacy-conflict"], "settings"),
+  "prod-list-empty": scene(scenarios["prod-list-empty"]),
+  "settings-tab-prod-list-empty": scene(scenarios["prod-list-empty"], "settings"),
+  "legacy-dev-lists": scene(scenarios["legacy-dev-lists"]),
+  "settings-tab-legacy-dev-lists": scene(scenarios["legacy-dev-lists"], "settings"),
 });

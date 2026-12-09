@@ -76,7 +76,8 @@ const longestFirst = (values: readonly string[]) =>
 
 /** 설정이 깨졌어도 읽히는 만큼 모은다(src/config.ts의 configuredHosts·configuredSecrets와 같다). */
 export function outputMaskValues(input: {
-  devDatabases: string;
+  /** 쓰지 않지만 값이 남은 예전 개발 DB 허용 목록 설정 글. 호스트는 계속 가린다. */
+  legacyDevDatabases: string;
   prodDatabases: string;
   otrRoot: string;
   /** 형식 검사와 상관없이 모은 운영 계정·비밀번호(보관함 값 포함, settings-store.ts) */
@@ -84,7 +85,7 @@ export function outputMaskValues(input: {
 }): MaskValues {
   const hosts = [
     ...[CONFIG_FILE, ALLOWLIST_FILE].flatMap((file) => hostsInFile(path.join(input.otrRoot, file))),
-    ...[input.devDatabases, input.prodDatabases].flatMap((text) =>
+    ...[input.legacyDevDatabases, input.prodDatabases].flatMap((text) =>
       settingLines(text).flatMap((line) => {
         const host = /=\s*([^:=\s]+):/.exec(line)?.[1];
         return host === undefined ? [] : [host];
@@ -181,7 +182,7 @@ export function maskTarget(target: string, values: MaskValues = displayValues())
 }
 
 /** 고정 문구만 담는 라벨(사전 진단 상태, 실행 환경 항목 이름). 호스트가 dev여도 "DEV 준비됨"이 지워지지 않게 한다. */
-const FIXED_LABEL_PARENTS = new Set(["dbPreflight", "paths", "allowlist"]);
+const FIXED_LABEL_PARENTS = new Set(["dbPreflight", "paths"]);
 
 /**
  * 가린 부품으로 조립한 문구. 부품은 만들 때 이미 가렸고(DB 요약은 maskTarget), 다시 가리면 호스트가 dev일 때
@@ -190,9 +191,10 @@ const FIXED_LABEL_PARENTS = new Set(["dbPreflight", "paths", "allowlist"]);
 function isComposed(key: string, parent: string | null): boolean {
   return (
     (key === "detail" && parent === "dbPreflight") ||
-    (key === "value" && (parent === "paths" || parent === "allowlist")) ||
+    (key === "value" && parent === "paths") ||
     key === "db" ||
     key === "targets" ||
+    key === "kept" ||
     (key === "entries" && parent === "prodAllowlist")
   );
 }

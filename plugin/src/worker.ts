@@ -6,7 +6,7 @@ import { isRegularFile, locateCli, type CliLocation } from "./adapter/cli-locato
 import { findOrcaExe } from "./adapter/orca-exe.ts";
 import { createRunnerClient, prodFingerprintSources, type Spawn } from "./adapter/runner-client.ts";
 import { createActions, type Actions } from "./actions.ts";
-import { markProdFingerprintsUnpublished, prodAllowlistView, writeProdFingerprints } from "./db-lines.ts";
+import { markProdFingerprintsUnpublished, prodAllowlistView, prodFingerprints, writeProdFingerprints } from "./db-lines.ts";
 import { createDbPreview, type DbPreview } from "./db-preview.ts";
 import { createMonitor, type Clock, type Monitor } from "./monitor.ts";
 import { createPanelOpener, type OrcaResult } from "./open-panel.ts";
@@ -65,7 +65,6 @@ export function resetWorkerDeps(): void {
 interface ProjectState {
   /** CLI가 검증한다. 틀린 값을 여기서 버리면 CLI가 config.json이나 탐지 결과로 조용히 넘어간다. */
   toolPaths: Record<ToolKey, string>;
-  devDatabases: string;
   /**
    * 설정의 운영 접속에 그 프로젝트 보관함의 비밀번호를 붙인 목록(settings-store.ts). 운영 기동을 확인한 start·restart에만
    * CLI에 넘기고, 다른 명령에는 모든 프로젝트 지문의 합집합만 넘긴다.
@@ -84,6 +83,8 @@ interface Settings {
   legacy: LegacyMigrationView;
   /** 아직 옮기지 못한 예전 운영 접속 칸. 지문과 호스트 가림에만 쓴다. */
   legacyProd: string;
+  /** 값이 남은 예전 개발 DB 허용 목록. 쓰지 않고, 알림과 호스트 가림에만 쓴다. */
+  legacyDev: LoadedSettings["legacyDev"];
 }
 
 const NO_TOOL_PATHS = Object.fromEntries(TOOL_KEYS.map((key) => [key, ""])) as Record<ToolKey, string>;
@@ -92,9 +93,9 @@ const text = (value: unknown) => (typeof value === "string" ? value.trim() : "")
 
 const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked: null };
 
-const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, devDatabases: "", prodDatabases: "", prodSecrets: NO_SECRETS };
+const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, prodDatabases: "", prodSecrets: NO_SECRETS };
 
-function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacyProd }: Omit<LoadedSettings, "values">): Settings {
+function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacyProd, legacyDev }: Omit<LoadedSettings, "values">): Settings {
   const seconds = typeof values.pollIntervalSeconds === "number" ? values.pollIntervalSeconds : 10;
   return {
     cliPath: text(values.cliPath),
@@ -104,7 +105,6 @@ function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacy
       const loaded = projects[project];
       return {
         toolPaths: Object.fromEntries(TOOL_KEYS.map((key) => [key, text(loaded.values[key])])) as Record<ToolKey, string>,
-        devDatabases: text(loaded.values.devDatabases),
         prodDatabases: loaded.prodDatabases,
         prodSecrets: loaded.prodSecrets,
       };
@@ -112,8 +112,12 @@ function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacy
     maskSecrets,
     legacy,
     legacyProd,
+    legacyDev,
   };
 }
+
+/** 모든 프로젝트(예전 칸 포함) 운영 접속이 비었는지. 비면 운영 DB를 알아볼 기준이 없다. 형식이 틀린 글은 비지 않은 것으로 본다. */
+const prodListEmpty = (settings: Settings) => prodFingerprintSources(settings).every(({ text }) => prodFingerprints([text]) === "");
 
 /** monitor가 만든 snapshot(가림·전송량 맞춤을 마친 것)인지. 요청 응답에서 다시 가리지 않는다. */
 function isFittedSnapshot(value: unknown): value is RunnerSnapshot {
@@ -125,7 +129,7 @@ function isFittedSnapshot(value: unknown): value is RunnerSnapshot {
  * 어느 프로젝트의 운영 접속이 바뀌어도 다시 진단한다.
  */
 const diagnosisKey = (settings: Settings, project: ErpType) =>
-  JSON.stringify([settings.projects[project].toolPaths, settings.projects[project].devDatabases, prodFingerprintSources(settings)]);
+  JSON.stringify([settings.projects[project].toolPaths, prodFingerprintSources(settings)]);
 const allDiagnosisKeys = (settings: Settings) => JSON.stringify(PROJECTS.map((project) => diagnosisKey(settings, project)));
 
 async function readRemembered(orca: OrcaWorkerApi, log: (message: string) => void): Promise<string | null> {
@@ -157,6 +161,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     maskSecrets: [],
     legacy: { pending: [], conflicts: [], error: null },
     legacyProd: "",
+    legacyDev: { keys: [], text: "" },
   };
   const locate = (): CliLocation =>
     locateCli({ ...settings, workerUrl: import.meta.url, env, isRegularFile });
@@ -169,7 +174,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let currentMask: MaskValues = NO_MASK;
   const refreshMask = (): boolean => {
     const next = outputMaskValues({
-      devDatabases: PROJECTS.map((project) => settings.projects[project].devDatabases).join("\n"),
+      legacyDevDatabases: settings.legacyDev.text,
       prodDatabases: prodFingerprintSources(settings).map(({ text }) => text).join("\n"),
       otrRoot,
       extraSecrets: settings.maskSecrets,
@@ -293,6 +298,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // 가림 목록도 진단 키에 넣는다. 팀 파일에 호스트가 더해지면 이전 doctor의 표시 문자열을 버리고 다시 진단한다.
     settingsKey: (project) => JSON.stringify([diagnosisKey(settings, project), unpublished !== null, currentMask]),
     preflightChanged: () => void monitor.refreshStates(),
+    prodListEmpty: () => prodListEmpty(settings),
   });
   const actions = createActions({
     client,
@@ -309,6 +315,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     timers: clock,
     prodDatabases: (project) => settings.projects[project].prodDatabases,
     prodBlocked: (project) => settings.projects[project].prodSecrets.blocked,
+    contextResources: (workspaceKey) => preview.resourcesOf(workspaceKey),
     recheck: (workspace) => preview.recheck(workspace),
     knownHosts: () => currentMask.hosts,
     announceProd: (armed) => {
@@ -345,6 +352,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     prodAllowlist: (project) => prodAllowlistView(settings.projects[project].prodDatabases, currentMask.hosts),
     prodSecrets: (project) => settings.projects[project].prodSecrets,
     legacy: () => settings.legacy,
+    dbGuard: () => ({ prodListEmpty: prodListEmpty(settings), ignoredDevSettings: settings.legacyDev.keys }),
     preflightOf: (workspaceKey) => preview.preflightOf(workspaceKey),
     environmentOf: (workspaceKey) => preview.environmentOf(workspaceKey),
     diagnose: (workspace, kind) => (kind === "force" ? preview.recheck(workspace) : preview.check(workspace)),

@@ -18,7 +18,6 @@ import { tokenizeXml } from "../src/xml.ts";
 const DEV_HOST = "192.0.2.10";
 const PROD_HOST = "prod-db.fake.example";
 const PROD_PASSWORD = `fake-"p&ss<|=`;
-const devList = [{ name: "fake-dev", type: "oracle" as const, host: DEV_HOST, port: 1521, sid: "dev" }];
 const prod: ProdDatabase[] = parseProdLines(`HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-prod-user|${PROD_PASSWORD}`, "운영");
 
 function resource(name: string, extra = ` username="fake-user" password="fake-password"`): string {
@@ -38,7 +37,7 @@ test("운영 접속 정보는 이름이 같은 Resource의 url·계정·비밀�
   assert.ok(generated.includes(`password="fake-&quot;p&amp;ss&lt;|="`), "비밀번호는 XML 속성으로 이스케이프한다");
   assert.ok(generated.includes(`maxActive="20"`) && !generated.includes(DEV_HOST), "다른 속성은 두고 개발 접속은 남기지 않는다");
 
-  const lists = { dev: devList, prod, allowProd: true, prodFingerprints: new Set<string>() };
+  const lists = { prod, allowProd: true, prodFingerprints: new Set<string>() };
   const report = guardDatabases({ contextXml: Buffer.from(generated), sfwConfXml: sfw, lists });
   assert.equal(report.dbMode, "prod");
   assert.deepEqual(report.dbSummary, [{ name: "HYPERTEXERP", source: "context.xml", target: "PROD ***:1521/prod1" }]);
@@ -61,31 +60,23 @@ test("틀에 계정·비밀번호 속성이 없으면 운영 값을 덧붙인다
   assert.match(generated, /maxActive="20" username=\S+ password=\S+\/>/, "url·계정·비밀번호 순서로 태그 끝에 붙인다");
 });
 
-test("운영 값이 없는 Resource가 남으면 MIXED_DB_BLOCKED, 이름이 맞는 Resource가 없으면 CONFIG_INVALID", () => {
-  assert.throws(
-    () => prodContextXml(context(resource("HYPERTEXERP"), resource("FACTORY")), prod),
-    (error) => error instanceof OtrError && error.code === "MIXED_DB_BLOCKED" && !error.message.includes(PROD_HOST),
-  );
-  assert.throws(
-    () => prodContextXml(context(resource("FACTORY")), prod),
-    (error) => error instanceof OtrError && (error.code === "MIXED_DB_BLOCKED" || error.code === "CONFIG_INVALID"),
-  );
-  assert.throws(
-    () => prodContextXml(context(), prod),
-    (error) => error instanceof OtrError && error.code === "CONFIG_INVALID",
-  );
-});
-
-test("운영 기동에서 빠진 Resource 이름을 오류에 싣되, 운영 값과 겹치는 이름은 숨긴다", () => {
-  let caught: unknown;
-  assert.throws(() => prodContextXml(context(resource("HYPERTEXERP"), resource("FACTORY"), resource("fake-prod-user_DS")), prod), (error) => {
-    caught = error;
-    return error instanceof OtrError && error.code === "MIXED_DB_BLOCKED";
-  });
-  const error = caught as OtrError;
-  assert.deepEqual(error.details?.missing, [{ name: "FACTORY" }, { name: "***" }]);
-  assert.match(error.message, /\(FACTORY, \*\*\*\)/);
-  assert.equal(JSON.stringify(error.details).includes("fake-prod-user"), false);
+test("운영 접속에 이름이 없는 Resource는 개발 값 그대로 두고, 이름이 맞는 Resource가 없으면 CONFIG_INVALID로 막는다", () => {
+  const generated = text(prodContextXml(context(resource("HYPERTEXERP"), resource("FACTORY")), prod));
+  assert.ok(generated.includes(`url="jdbc:oracle:thin:@${PROD_HOST}:1521:PROD1"`));
+  assert.equal(generated.split(`url="jdbc:oracle:thin:@${DEV_HOST}:1521:DEV"`).length, 2, "FACTORY는 개발 접속 그대로다");
+  const lists = { prod, allowProd: true, prodFingerprints: new Set<string>() };
+  const report = guardDatabases({ contextXml: Buffer.from(generated), sfwConfXml: sfw, lists });
+  assert.equal(report.dbMode, "prod");
+  assert.deepEqual(report.dbSummary, [
+    { name: "HYPERTEXERP", source: "context.xml", target: "PROD ***:1521/prod1" },
+    { name: "FACTORY", source: "context.xml", target: "DEV ***:1521/dev" },
+  ]);
+  for (const template of [context(resource("FACTORY")), context()]) {
+    assert.throws(
+      () => prodContextXml(template, prod),
+      (error) => error instanceof OtrError && error.code === "CONFIG_INVALID" && !error.message.includes(PROD_HOST),
+    );
+  }
 });
 
 test("운영 항목은 JNDI이름=host:port:SID|계정|비밀번호이고, 틀린 줄은 줄 번호만 알린다", () => {
@@ -120,7 +111,7 @@ test("이름의 일부인 운영 비밀번호와 한 글자 비밀번호도 요�
     "운영",
   );
   const template = context(resource("HYPERTEXERP"), resource("Dept-demoAlias"));
-  const lists = { dev: devList, prod: partial, allowProd: true, prodFingerprints: new Set<string>() };
+  const lists = { prod: partial, allowProd: true, prodFingerprints: new Set<string>() };
   const report = guardDatabases({ contextXml: prodContextXml(template, partial), sfwConfXml: sfw, lists });
   assert.equal(JSON.stringify(report.dbSummary).includes("demoAlias"), false, JSON.stringify(report.dbSummary));
   const short = `HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-user|~`;
@@ -201,7 +192,7 @@ test("지문 게시에 실패하면 그 자리에 invalid를 덮어써 CLI가 �
 test("운영 비밀번호가 SID의 일부여도 CLI 상태 요약과 패널 확인 화면 둘 다 SID째 가린다", () => {
   const line = `HYPERTEXERP=${PROD_HOST}:1521:DEMOFIXTURE01|fake-user|fixture`;
   const entries = parseProdLines(line, "운영");
-  const lists = { dev: devList, prod: entries, allowProd: true, prodFingerprints: new Set<string>() };
+  const lists = { prod: entries, allowProd: true, prodFingerprints: new Set<string>() };
   const report = guardDatabases({ contextXml: prodContextXml(context(resource("HYPERTEXERP")), entries), sfwConfXml: sfw, lists });
   assert.deepEqual(report.dbSummary.map(({ target }) => target), ["PROD ***:1521/***"]);
   assert.deepEqual(prodAllowlistView(line)?.entries, ["HYPERTEXERP PROD ***:1521/***"]);
@@ -235,7 +226,7 @@ test("운영 호스트가 JNDI 이름·SID의 일부여도 CLI 요약·출력과
   const host = "fakeproddb01";
   const line = `${host}-dept=${host}:1521:${host}x|fake-user|fake-pass`;
   const entries = parseProdLines(`HYPERTEXERP=${host}:1521:${host}x|fake-user|fake-pass\n${line}`, "운영");
-  const lists = { dev: devList, prod: entries, allowProd: true, prodFingerprints: new Set<string>() };
+  const lists = { prod: entries, allowProd: true, prodFingerprints: new Set<string>() };
   const generated = prodContextXml(context(resource("HYPERTEXERP"), resource(`${host}-dept`)), entries);
   const report = guardDatabases({ contextXml: generated, sfwConfXml: sfw, lists });
   const printed = JSON.stringify(redactEnvelope({ ok: true, data: { dbSummary: report.dbSummary } }, configuredHosts(os.tmpdir(), {})));
@@ -259,17 +250,17 @@ test("끝에 탭이 있거나 탭만인 비밀번호도 원문과 XML 표기를 
 test("운영 계정·비밀번호가 JNDI 이름이나 SID와 같아도 요약에 남기지 않는다", () => {
   const overlapping = parseProdLines(`HYPERTEXERP=${PROD_HOST}:1521:PROD1|HYPERTEXERP|prod1`, "운영");
   const generated = prodContextXml(context(resource("HYPERTEXERP")), overlapping);
-  const lists = { dev: devList, prod: overlapping, allowProd: true, prodFingerprints: new Set<string>() };
+  const lists = { prod: overlapping, allowProd: true, prodFingerprints: new Set<string>() };
   const report = guardDatabases({ contextXml: generated, sfwConfXml: sfw, lists });
   assert.deepEqual(report.dbSummary, [{ name: "***", source: "context.xml", target: "PROD ***:1521/***" }]);
   assert.deepEqual(prodAllowlistView(`HYPERTEXERP=${PROD_HOST}:1521:PROD1|HYPERTEXERP|prod1`)?.entries, ["(이름 숨김) PROD ***:1521/***"]);
 });
 
-test("일반 실행에는 운영 값이 없어 작업트리 개발 접속만 검사한다", () => {
-  const report = guardDatabases({ contextXml: context(resource("HYPERTEXERP")), sfwConfXml: sfw, lists: DEV_ONLY(devList) });
+test("일반 실행에는 운영 값이 없어 작업트리 접속을 운영 지문과만 대조한다", () => {
+  const report = guardDatabases({ contextXml: context(resource("HYPERTEXERP")), sfwConfXml: sfw, lists: DEV_ONLY() });
   assert.equal(report.dbMode, "dev");
   const fingerprint = databaseFingerprint({ host: DEV_HOST, port: 1521, sid: "DEV" });
-  assert.throws(() => guardDatabases({ contextXml: context(resource("HYPERTEXERP")), sfwConfXml: sfw, lists: DEV_ONLY(devList, new Set([fingerprint])) }));
+  assert.throws(() => guardDatabases({ contextXml: context(resource("HYPERTEXERP")), sfwConfXml: sfw, lists: DEV_ONLY(new Set([fingerprint])) }));
 });
 
 test("로그 줄 끝의 끝 공백 비밀번호도 발췌를 다듬기 전에 가린다", () => {
@@ -302,12 +293,12 @@ test("자유 문자열은 머리말 예외 없이 가리고, DB 요약 대상은
   assert.deepEqual(out.data.dbSummary, [{ name: "***", source: "context.xml", target: "DEV ***:1521/***" }], "구조화된 이름 칸은 칸째 가린다");
 });
 
-test("worker 가림은 설정·팀 파일의 값을 모두 알고, 원본을 가린 뒤 다듬으며, 표시 URL은 정규 러너 URL만 둔다", () => {
+test("worker 가림은 운영 설정과 남은 예전 개발 목록(설정·팀 파일)의 호스트를 모두 알고, 원본을 가린 뒤 다듬으며, 표시 URL은 정규 러너 URL만 둔다", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "otr-output-mask-"));
   try {
     fs.writeFileSync(path.join(root, "allowed-dev-databases.json"), JSON.stringify({ allowedDevDatabases: [{ host: "teamhost01" }] }));
     const values = outputMaskValues({
-      devDatabases: "dev=dev:1521:dev",
+      legacyDevDatabases: "dev=dev:1521:dev",
       prodDatabases: `HYPERTEXERP=${PROD_HOST}:1521:PROD1|acctprod|fake\tpass`,
       otrRoot: root,
     });
@@ -319,14 +310,9 @@ test("worker 가림은 설정·팀 파일의 값을 모두 알고, 원본을 가
       // 탭이 든 비밀번호: 탭을 공백으로 바꾸기 전에 가린다. 잘리는 경계에 걸려도 원문이 이미 가려져 있다.
       assert.equal(clampText("rejected fake\tpass", 1024), "rejected ***");
       assert.equal(clampText(`${"x".repeat(20)}acctprod`, 24).includes("acct"), false);
-      // 64자 SID에 가림값이 있으면 SID째 가려 포트를 잃지 않는다.
-      const longSid = `${"a".repeat(30)}dev${"b".repeat(28)}dev`;
-      const env = {
-        paths: [],
-        allowlist: { source: "setting" as const, ok: true, count: 1, entries: [{ name: "fake", target: `DEV ***:1521/${longSid}` }], ignored: [], detail: "setting" },
-        prodCount: null,
-      };
-      assert.match(environmentView(env).allowlist.value, /fake DEV \*\*\*:1521\/\*\*\*/);
+      // 남은 예전 개발 목록 파일은 쓰지 않음 안내로만 싣는다.
+      const env = { paths: [], ignoredDevLists: ["allowed-dev-databases.json" as const], prodCount: null, prodFingerprints: 0 };
+      assert.deepEqual(environmentView(env).ignored, ["allowed-dev-databases.json"]);
     } finally {
       setDisplayMask(() => NO_MASK);
     }

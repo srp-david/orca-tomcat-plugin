@@ -4,14 +4,14 @@ import { EDITABLE_KEYS, type EditableKey } from "./settings-format.ts";
 /**
  * 프로젝트마다 따로 두는 설정과 보관함 키. node 모듈을 쓰지 않아 패널과 worker가 함께 쓴다.
  *
- * 설정은 `<프로젝트>.<칸>`(예: `erp-ggfac.devDatabases`)에 둔다. 여러 프로젝트를 지원하기 전의 전역 칸(`tomcatHome`,
- * `devDatabases`, `prodDatabases` 등)은 erp-gg의 값이라, worker가 처음 읽을 때 erp-gg 칸으로 옮기고 비운다.
+ * 설정은 `<프로젝트>.<칸>`(예: `erp-ggfac.prodDatabases`)에 둔다. 여러 프로젝트를 지원하기 전의 전역 칸(`tomcatHome`,
+ * `prodDatabases` 등)은 erp-gg의 값이라, worker가 처음 읽을 때 erp-gg 칸으로 옮기고 비운다.
  * 운영 비밀번호는 보관함 키 `prodPasswords.<프로젝트>`에 둔다. 예전 키 `prodPasswords`도 erp-gg 몫으로 옮긴다.
  */
 export const PROJECTS = ERP_TYPES;
 export type Project = ErpType;
 
-/** 팀 파일·config.json·예전 전역 설정이 속하는 프로젝트 */
+/** config.json·예전 전역 설정이 속하는 프로젝트 */
 export const LEGACY_PROJECT: Project = "erp-gg";
 
 export const isProject = isErpType;
@@ -22,6 +22,12 @@ export function settingKey(project: Project, field: EditableKey): string {
 
 /** 예전 전역 설정 키. 칸 이름과 같다. */
 export const LEGACY_KEYS: readonly EditableKey[] = EDITABLE_KEYS;
+
+/**
+ * 더 이상 쓰지 않는 개발 DB 허용 목록 설정 키(예전 전역 칸과 프로젝트별 칸). 값이 남아 있어도 기동 판정에 쓰지 않고 지우지도 않는다.
+ * 설정 탭은 "더 이상 쓰지 않음"만 알리고, 값에 든 호스트는 출력에서 계속 가린다.
+ */
+export const LEGACY_DEV_KEYS: readonly string[] = ["devDatabases", ...PROJECTS.map((project) => `${project}.devDatabases`)];
 
 export function passwordsKey(project: Project): string {
   return `prodPasswords.${project}`;

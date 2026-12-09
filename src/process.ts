@@ -4,9 +4,12 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV, type ErpType } from "../plugin/src/contract.ts";
+import { PANEL_LAUNCH_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV, type ErpType } from "../plugin/src/contract.ts";
 import { errorMessage, OtrError } from "./errors.ts";
 import { isProcessAlive, type InstancePaths } from "./state.ts";
+
+/** 더 이상 쓰지 않는 개발 DB 허용 목록 환경 변수. 이전 플러그인이 넘겨도 자식에는 닿지 않게 지운다. */
+const LEGACY_DEV_DATABASES_ENV = "OTR_DEV_DATABASES";
 
 const REMOVED_ENV = new Set([
   "ELECTRON_RUN_AS_NODE",
@@ -16,13 +19,14 @@ const REMOVED_ENV = new Set([
   "JDK_JAVA_OPTIONS",
   "JAVA_HOME",
   "CLASSPATH",
-  // DB 목록은 CLI만 읽는다. Gradle·Tomcat과 그 로그에 운영 호스트가 닿지 않게 한다.
-  DEV_DATABASES_ENV,
+  // DB 목록·패널 실행 표는 CLI만 읽는다. Gradle·Tomcat과 그 로그에 운영 호스트가 닿지 않게 한다.
+  LEGACY_DEV_DATABASES_ENV,
   PROD_DATABASES_ENV,
   PROD_FINGERPRINTS_ENV,
+  PANEL_LAUNCH_ENV,
 ]);
 
-const DB_ENV = new Set([DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV]);
+const DB_ENV = new Set([LEGACY_DEV_DATABASES_ENV, PROD_DATABASES_ENV, PROD_FINGERPRINTS_ENV, PANEL_LAUNCH_ENV]);
 
 /** CLI가 띄우는 모든 보조 자식(소유권 점검 PowerShell 등)에는 DB 목록·운영 접속을 넘기지 않는다. */
 export function withoutDbEnv(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

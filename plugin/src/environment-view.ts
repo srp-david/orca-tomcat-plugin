@@ -1,9 +1,5 @@
 import { clampComposed, clampList, clampPath, MAX_FACT_BYTES } from "./budget.ts";
-import { isMaskedName, maskTarget } from "./output-mask.ts";
 import {
-  ALLOWLIST_FILE,
-  type AllowlistEntry,
-  type AllowlistSummary,
   type DetectOrigin,
   type DetectProblem,
   type DoctorEnvironment,
@@ -22,13 +18,6 @@ const SOURCE_LABELS: Record<PathSource, string> = {
   none: "없음",
 };
 
-/**
- * CLI의 가린 요약 모양. 이름과 대상을 따로 거른다. 점이 든 이름은 호스트일 수 있어 싣지 않는다.
- * SID는 민감값과 겹친 부분이 `***`로 가려져 올 수 있으므로 `*`도 받는다.
- */
-const SAFE_TARGET = /^DEV \*\*\*:\d{1,5}\/[a-z0-9_$#*]{1,64}$/;
-const SAFE_NAME = /^[\p{L}\p{N}][\p{L}\p{N} _/-]{0,63}$/u;
-const HEX_RUN = /[0-9a-f]{32,}/i;
 const PATH_BYTES = MAX_FACT_BYTES / 2;
 
 const item = (label: string, value: string, ok: boolean): EnvironmentItem => ({
@@ -97,32 +86,13 @@ function autoText(check: ToolPathCheck): string | undefined {
   return undefined;
 }
 
-/** 원래 구조에서 모드·포트를 검증하고 SID만 가린 대상, 가린 이름으로 조립한다. 이름이 가려졌으면 이름만 숨긴다. */
-function entryText({ name, target: raw }: AllowlistEntry): string {
-  const target = maskTarget(raw);
-  if (!SAFE_TARGET.test(target) || HEX_RUN.test(target)) return "(형식 확인 불가)";
-  const safeName = !isMaskedName(name) && SAFE_NAME.test(name) && !HEX_RUN.test(name);
-  return safeName ? `${name} ${target}` : `(이름 숨김) ${target}`;
-}
-
-function allowlistValue({ source, ok, count, entries }: AllowlistSummary): string {
-  if (!ok) {
-    return source === "none"
-      ? `없음 · 플러그인 설정에 입력하거나 팀에서 받은 ${ALLOWLIST_FILE}을(를) .orca-tomcat-runner 폴더에 넣으세요`
-      : `${source === "setting" ? "플러그인 설정의 개발 DB 허용 목록" : source} 내용이 올바르지 않거나 읽을 수 없습니다`;
-  }
-  const from = source === "setting" ? "플러그인 설정" : source;
-  return `${count}건 · ${from} · ${clampList(entries.map(entryText))}`;
-}
-
-export function environmentView({ paths, allowlist }: DoctorEnvironment): EnvironmentView {
+export function environmentView({ paths, ignoredDevLists }: DoctorEnvironment): EnvironmentView {
   return {
     paths: paths.map((check) => {
       const auto = autoText(check);
       const shown = item(TOOL_LABELS[check.key], pathValue(check), check.ok);
       return auto === undefined ? shown : { ...shown, auto: clampComposed(auto, MAX_FACT_BYTES) };
     }),
-    allowlist: item("개발 DB 허용 목록", allowlistValue(allowlist), allowlist.ok),
-    ignored: allowlist.ok ? allowlist.ignored : [],
+    ignored: [...ignoredDevLists],
   };
 }

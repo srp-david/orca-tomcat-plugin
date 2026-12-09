@@ -122,7 +122,7 @@ test("권한은 최소 4개만 선언한다(운영 비밀번호 보관함 secret
 test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
   const settings = manifest.contributes.settings as Record<string, unknown>[];
   assert.doesNotMatch(JSON.stringify(settings), /"(?:oneOf|anyOf|exclusiveMinimum)"/);
-  const fields = ["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "devDatabases", "prodDatabases"];
+  const fields = ["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "prodDatabases"];
   const text = (key: string) => ({ key, type: "string", initial: "", minimum: undefined, maximum: undefined });
   assert.deepEqual(
     settings.map(({ key, type, default: initial, minimum, maximum }) => ({ key, type, initial, minimum, maximum })),
@@ -152,18 +152,18 @@ test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 비�
   assert.ok(legacy.every(({ title, description }) => title.startsWith("(예전 값)") && /erp-gg 칸으로 옮긴 뒤 비웁니다/.test(description)));
 });
 
-test("DB 허용 목록 설정은 프로젝트마다 여러 줄 문자열이고 운영 목록은 데이터가 바뀔 수 있다고 알린다", () => {
+test("DB 설정은 프로젝트마다 운영 접속 하나(여러 줄)이고 개발 DB 허용 목록 칸은 없으며, 운영 목록은 데이터가 바뀔 수 있다고 알린다", () => {
   const settings = manifest.contributes.settings as { key: string; multiline?: boolean; description: string }[];
+  assert.deepEqual(settings.filter(({ key }) => key.endsWith("devDatabases")), [], "개발 DB 허용 목록 칸은 더 이상 선언하지 않는다");
   for (const project of ["erp-gg", "erp-ggfac"]) {
-    const lists = settings.filter(({ key }) => key === `${project}.devDatabases` || key === `${project}.prodDatabases`);
-    assert.deepEqual(lists.map(({ key, multiline }) => [key, multiline]), [[`${project}.devDatabases`, true], [`${project}.prodDatabases`, true]]);
-    const prod = lists.find(({ key }) => key.endsWith("prodDatabases"))!.description;
-    for (const phrase of [/운영 데이터가 실제로 바뀔 수 있/, /바로 중지/, /에이전트가 CLI를 직접 부르면 쓰이지 않/, /암호화 보관함/]) assert.match(prod, phrase);
-    assert.doesNotMatch(prod, /평문으로 저장/, "운영 비밀번호는 설정에 평문으로 두지 않는다");
+    const prod = settings.find(({ key }) => key === `${project}.prodDatabases`)!;
+    assert.equal(prod.multiline, true);
+    for (const phrase of [/운영 데이터가 실제로 바뀔 수 있/, /바로 중지/, /에이전트·CLI 직접 실행은 막힙니다/, /두 단계 확인으로만/, /암호화 보관함/, /개발 DB 그대로/]) {
+      assert.match(prod.description, phrase);
+    }
+    assert.doesNotMatch(prod.description, /평문으로 저장/, "운영 비밀번호는 설정에 평문으로 두지 않는다");
   }
-  const dev = (project: string) => settings.find(({ key }) => key === `${project}.devDatabases`)!.description;
-  assert.match(dev("erp-gg"), /allowed-dev-databases\.json/, "팀 파일은 erp-gg 몫이다");
-  assert.doesNotMatch(dev("erp-ggfac"), /allowed-dev-databases\.json/);
+  assert.deepEqual(manifest.capabilities, [{ kind: "workspace:read" }, { kind: "settings:own" }, { kind: "storage:own" }, { kind: "secrets:own" }]);
 });
 
 test("worker와 패널은 허용 목록의 host 메서드만 부른다", () => {

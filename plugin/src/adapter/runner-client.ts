@@ -1,7 +1,11 @@
 import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import {
-  DEV_DATABASES_ENV,
   isEnvelope,
+  PANEL_LAUNCH_DIR,
+  PANEL_LAUNCH_ENV,
   PROD_DATABASES_ENV,
   PROD_FINGERPRINTS_ENV,
   SETTINGS_PROJECT_ENV,
@@ -38,7 +42,7 @@ export type LaunchResult = { ok: true; exit: Promise<RunnerExit> } | { ok: false
 
 export interface RunnerClient {
   /**
-   * project는 대상 작업트리(또는 인스턴스)의 프로젝트다. 그 프로젝트의 경로·개발 DB 목록만 CLI에 넘긴다.
+   * project는 대상 작업트리(또는 인스턴스)의 프로젝트다. 그 프로젝트의 경로만 CLI에 넘긴다.
    * prodDatabases는 사람이 패널에서 확인한 그 프로젝트의 운영 목록이다. 운영 start·restart에만 주고, 지금 설정을 다시 읽지 않는다.
    */
   launch(command: RunnerCommand, project: ErpType, prodDatabases?: string | null): LaunchResult;
@@ -60,7 +64,6 @@ export interface RunnerClientInput {
 
 export interface ProjectRunnerSettings {
   toolPaths: Readonly<Record<ToolKey, string>>;
-  devDatabases: string;
   prodDatabases: string;
 }
 
@@ -84,22 +87,48 @@ export function prodFingerprintSources(settings: RunnerSettings): { label: strin
 }
 
 /**
- * 대상 프로젝트의 경로·개발 목록과 그 프로젝트 표시(SETTINGS_PROJECT_ENV)만 담는다. 다른 프로젝트의 값은 넘기지 않는다.
+ * 대상 프로젝트의 경로와 그 프로젝트 표시(SETTINGS_PROJECT_ENV)만 담는다. 다른 프로젝트의 값은 넘기지 않는다.
  * 운영 목록 원문은 확인된 운영 start·restart에만 담고, 그 밖의 호출에는 빈 값으로 가린다.
- * 지문은 모든 프로젝트의 합집합을 모든 호출에 담아, 개발 목록에도 들어간 운영 대상을 일반 실행에서 막게 한다.
+ * 지문은 모든 프로젝트의 합집합을 모든 호출에 담아, 작업트리 DB 설정이 어느 프로젝트의 운영 DB든 가리키면 일반 실행에서 막게 한다.
+ * panelLaunch는 이번 실행의 일회용 표다(없으면 빈 값). 운영 목록이 비었을 때 CLI가 패널 실행인지 가른다.
  */
-function settingsEnv(project: ErpType, settings: ProjectRunnerSettings, fingerprints: string, prodDatabases: string): Record<string, string> {
+function settingsEnv(
+  project: ErpType,
+  settings: ProjectRunnerSettings,
+  fingerprints: string,
+  prodDatabases: string,
+  panelLaunch: string,
+): Record<string, string> {
   return {
     ...Object.fromEntries(TOOL_KEYS.map((key) => [TOOL_PATH_ENV[key], settings.toolPaths[key]])),
-    [DEV_DATABASES_ENV]: settings.devDatabases,
     [PROD_DATABASES_ENV]: prodDatabases,
     [PROD_FINGERPRINTS_ENV]: fingerprints,
+    [PANEL_LAUNCH_ENV]: panelLaunch,
     [SETTINGS_PROJECT_ENV]: project,
   };
 }
 
-/** 운영 지문을 만들 수 없으면(운영 목록 형식 오류) DB 접속을 바꾸는 명령은 보내지 않는다. */
+/** 운영 지문을 만들 수 없으면(운영 목록 형식 오류) DB 접속을 바꾸는 명령은 보내지 않는다. 이 명령들에는 일회용 패널 표도 붙인다. */
 const needsFingerprints = ({ kind }: RunnerCommand) => kind === "start" || kind === "restart" || kind === "sync";
+
+/**
+ * 일회용 패널 실행 표(contract.ts의 PANEL_LAUNCH_ENV). 임의 값은 자식 환경에만 넘기고, 파일에는 그 SHA-256 이름만 남긴다.
+ * CLI가 표 파일을 지워 한 번만 쓴다. 남은 표는 자식이 끝난 뒤 worker가 지운다. 링크된 자리에는 만들지 않는다.
+ */
+function issuePanelLaunch(otrRoot: string): { value: string; file: string } | null {
+  const isLink = (target: string) => fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+  const dir = path.join(otrRoot, PANEL_LAUNCH_DIR);
+  try {
+    if (isLink(otrRoot) || isLink(dir)) return null;
+    fs.mkdirSync(dir, { recursive: true });
+    const value = randomBytes(32).toString("hex");
+    const file = path.join(dir, createHash("sha256").update(value).digest("hex"));
+    fs.writeFileSync(file, "", { flag: "wx" });
+    return { value, file };
+  } catch {
+    return null;
+  }
+}
 
 const isProd = (command: RunnerCommand) => (command.kind === "start" || command.kind === "restart") && command.prod;
 
@@ -146,7 +175,7 @@ export function createRunnerClient({
       const current = all[project];
       const prod = isProd(command);
       if (prod && (prodDatabases === null || prodDatabases.trim() === "")) {
-        return { ok: false, code: "PROD_LIST_EMPTY", message: "확인한 운영 DB 허용 목록이 없어 운영 DB로 기동하지 않았습니다." };
+        return { ok: false, code: "PROD_LIST_EMPTY", message: "확인한 운영 DB 접속이 없어 운영 DB로 기동하지 않았습니다." };
       }
       if (!prod && prodDatabases !== null) return { ok: false, code: "REJECTED", message: "운영 목록은 운영 기동에만 넘깁니다." };
       const parsedProd = prod ? parseProdSetting(prodDatabases!) : null;
@@ -173,6 +202,8 @@ export function createRunnerClient({
       }
       const location = locate();
       if (!location.ok) return location;
+      // 표를 만들지 못하면 빈 값으로 보낸다. 운영 목록이 있으면 아무 영향이 없고, 비었으면 CLI가 직접 실행처럼 막는다(안전한 쪽).
+      const ticket = needsFingerprints(command) ? issuePanelLaunch(otrRoot) : null;
       const exit = new Promise<RunnerExit>((resolve) => {
         const chunks: Buffer[] = [];
         const piped = pipesStdout(command);
@@ -184,6 +215,11 @@ export function createRunnerClient({
           if (settled) return;
           settled = true;
           clock.clearTimeout(timer);
+          try {
+            if (ticket !== null) fs.rmSync(ticket.file, { force: true });
+          } catch {
+            // 남은 표는 값이 자식 환경에만 있었으므로 다른 실행이 쓸 수 없다.
+          }
           resolve(result);
         };
         const done = (code: number | null, spawnError: string | null) =>
@@ -191,7 +227,10 @@ export function createRunnerClient({
         try {
           const child = spawn(location.node, [location.cli, ...checked.args], {
             cwd: home,
-            env: childEnv(env, home, { OTR_HOME: otrRoot, ...settingsEnv(project, current, fingerprints ?? "", prod ? prodDatabases! : "") }),
+            env: childEnv(env, home, {
+              OTR_HOME: otrRoot,
+              ...settingsEnv(project, current, fingerprints ?? "", prod ? prodDatabases! : "", ticket?.value ?? ""),
+            }),
             detached: true,
             shell: false,
             windowsHide: true,

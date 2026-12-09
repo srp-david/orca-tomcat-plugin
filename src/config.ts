@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import {
   ALLOWLIST_FILE,
-  DEV_DATABASES_ENV,
+  PANEL_LAUNCH_DIR,
+  PANEL_LAUNCH_ENV,
   PROD_DATABASES_ENV,
   PROD_FINGERPRINTS_ENV,
   PROD_FINGERPRINTS_FILE,
@@ -12,12 +13,9 @@ import {
   SETTINGS_PROJECT_ENV,
   TOOL_KEYS,
   TOOL_PATH_ENV,
-  type AllowlistSource,
-  type AllowlistSummary,
-  type ConfigProblemKind,
   type DoctorEnvironment,
   type ErpType,
-  type LowerAllowlistSource,
+  type LegacyDevListSource,
   type ToolKey,
   type ToolPathCheck,
 } from "../plugin/src/contract.ts";
@@ -25,16 +23,13 @@ import { OtrError } from "./errors.ts";
 import { envValue, resolveToolPaths, type Env } from "./tool-paths.ts";
 import { escapeXmlAttribute } from "./xml.ts";
 
-export interface AllowedDatabase {
+/** 플러그인 설정의 운영 DB 접속. 운영 지문의 원천이면서, 운영 기동 때 같은 이름의 JNDI Resource에 넣을 접속 정보다. */
+export interface ProdDatabase {
   name: string;
   type: "oracle";
   host: string;
   port: number;
   sid: string;
-}
-
-/** 플러그인 설정의 운영 DB 항목. 허용 목록이면서, 운영 기동 때 같은 이름의 JNDI Resource에 넣을 접속 정보다. */
-export interface ProdDatabase extends AllowedDatabase {
   username: string;
   password: string;
 }
@@ -42,20 +37,16 @@ export interface ProdDatabase extends AllowedDatabase {
 export type ToolPaths = Record<ToolKey, string>;
 
 export interface Config extends ToolPaths {
-  allowedDevDatabases: AllowedDatabase[];
   /** 플러그인이 넘긴 운영 DB 항목. 파일에서는 읽지 않는다. 없으면 빈 배열이다. */
   prodDatabases: ProdDatabase[];
-  /** 플러그인이 넘긴 운영 목록 지문. 운영 허용 근거가 아니라, 개발 목록에도 있는 운영 대상을 막는 데만 쓴다. */
+  /** 모든 프로젝트 운영 접속의 지문. 운영 허용 근거가 아니라, 작업트리 DB 설정이 운영을 가리키면 막는 데만 쓴다. */
   prodFingerprints: ReadonlySet<string>;
-  /** 기동은 막지 않지만 사용자가 알아야 하는 설정 상태 */
-  warnings: string[];
 }
 
 type RawConfig = Readonly<Record<string, unknown>>;
 
 const CONFIG_FILE = "config.json";
-const DEV_SETTING = "플러그인 설정(개발 DB 허용 목록)";
-const PROD_SETTING = "플러그인 설정(운영 DB 허용 목록)";
+const PROD_SETTING = "플러그인 설정(운영 DB 접속)";
 const FINGERPRINTS = { kind: "fingerprints" } as const;
 const HOST = /^[A-Za-z0-9._-]+$/;
 const SID = /^[A-Za-z0-9_$#]+$/;
@@ -69,8 +60,7 @@ export function javaExe(jdkHome: string): string {
 }
 
 function invalid(file: string, key: string, reason: string): never {
-  const kind: ConfigProblemKind = file === CONFIG_FILE ? "config" : "dev";
-  throw new OtrError("CONFIG_INVALID", `${file}의 ${key}: ${reason}`, { file, key, kind });
+  throw new OtrError("CONFIG_INVALID", `${file}의 ${key}: ${reason}`, { file, key, kind: "config" });
 }
 
 /**
@@ -104,51 +94,12 @@ export function readConfigFile(home: string): RawConfig | null {
   return readJsonObject(home, CONFIG_FILE);
 }
 
-function parseDatabase(file: string, value: unknown, index: number): AllowedDatabase {
-  const key = `allowedDevDatabases[${index}]`;
-  const entry = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
-  const { name, type, host, port, sid } = entry;
-  if (typeof name !== "string") return invalid(file, `${key}.name`, "문자열이 필요합니다.");
-  if (type !== "oracle") return invalid(file, `${key}.type`, "oracle만 지원합니다.");
-  if (typeof host !== "string" || !HOST.test(host)) return invalid(file, `${key}.host`, "호스트 형식이 아닙니다.");
-  if (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535) {
-    return invalid(file, `${key}.port`, "1~65535 정수가 필요합니다.");
-  }
-  if (typeof sid !== "string" || !SID.test(sid)) return invalid(file, `${key}.sid`, "SID 형식이 아닙니다.");
-  return { name, type, host, port, sid };
-}
-
 /** 빈 줄과 `#` 주석 줄을 뺀, 번호가 붙은 줄. */
 function settingLines(text: string): { line: string; number: number }[] {
   return text
     .split(/\r?\n/)
     .map((line, index) => ({ line: line.trim(), number: index + 1 }))
     .filter(({ line }) => line !== "" && !line.startsWith("#"));
-}
-
-/**
- * 플러그인 설정의 목록. 한 줄에 `이름=host:port:SID`(Oracle SID 접속만). 틀린 줄이 하나라도 있으면 막는다.
- * 오류 문구에는 줄 번호만 싣고 줄 내용(호스트)은 옮기지 않는다.
- */
-export function parseDatabaseLines(text: string, label: string): AllowedDatabase[] {
-  return settingLines(text).map(({ line, number }) => {
-    const match = /^([^=]+)=([^:=\s]+):(\d{1,5}):([^:=\s]+)$/.exec(line);
-    const [, rawName, host, port, sid] = match ?? [];
-    const name = rawName?.trim();
-    const valid =
-      name !== undefined &&
-      name !== "" &&
-      host !== undefined &&
-      HOST.test(host) &&
-      Number(port) >= 1 &&
-      Number(port) <= 65535 &&
-      sid !== undefined &&
-      SID.test(sid);
-    if (!valid) {
-      throw new OtrError("CONFIG_INVALID", `${label} ${number}번째 줄: 형식은 이름=host:port:SID입니다.`, { line: number, kind: "dev" });
-    }
-    return { name: name!, type: "oracle", host: host!, port: Number(port), sid: sid! };
-  });
 }
 
 const JNDI_NAME = /^[A-Za-z][\w/-]{0,63}$/;
@@ -191,67 +142,16 @@ export function parseProdLines(text: string, label: string): ProdDatabase[] {
   return entries;
 }
 
-export interface Allowlist {
-  source: Exclude<AllowlistSource, "none">;
-  entries: AllowedDatabase[];
-  /** 위 출처에 목록이 있어 쓰지 않은 아래 출처 */
-  ignored: LowerAllowlistSource[];
-  warnings: string[];
-}
-
-function ignoredWarning(source: Allowlist["source"], ignored: LowerAllowlistSource[]): string[] {
-  if (ignored.length === 0) return [];
-  const used = source === "setting" ? "플러그인 설정의 개발 DB 허용 목록" : source;
-  return [`${ignored.join("·")}의 개발 DB 허용 목록은 쓰지 않고 ${used}만 씁니다. 혼동하지 않도록 쓰지 않는 쪽을 지우세요.`];
-}
-
 /**
- * 개발 DB 허용 목록은 플러그인 설정 → 팀 파일(allowed-dev-databases.json) → config.json 순서다.
- * 위에 목록이 있으면 아래는 쓰지 않고 경고한다. 위가 틀렸거나 비었으면 아래로 넘어가지 않고 막는다.
- * config.json을 읽지 못했으면(configError) 그 파일을 봐야 할 때 그 오류로 막는다.
- * 운영 성격의 항목이 파일에 있어도 여기서는 개발 목록으로만 읽는다(운영 허용 근거가 되지 않는다).
+ * 남아 있지만 쓰지 않는 예전 개발 DB 허용 목록(팀 파일, config.json의 allowedDevDatabases). erp-gg만 본다.
+ * 내용은 읽지 않고 있는지만 본다. 기동 판정에는 쓰지 않는다.
  */
-function loadAllowlist(home: string, env: Env, config: RawConfig | null, configError: OtrError | null, erpType: ErpType): Allowlist {
-  const setting = envValue(env, DEV_DATABASES_ENV) ?? "";
-  if (erpType !== LEGACY_PROJECT) {
-    // 팀 파일·config.json은 erp-gg의 목록이다. 다른 프로젝트는 그 프로젝트의 플러그인 설정만 쓴다.
-    if (settingLines(setting).length === 0) {
-      throw new OtrError(
-        "CONFIG_MISSING",
-        `${erpType}의 개발 DB 허용 목록이 없습니다. Tomcat 패널 설정 탭에서 ${erpType}을(를) 고르고 개발 DB 허용 목록을 입력하세요.`,
-        { kind: "dev" },
-      );
-    }
-    return { source: "setting", entries: parseDatabaseLines(setting, `${erpType} ${DEV_SETTING}`), ignored: [], warnings: [] };
-  }
-  const teamExists = fs.lstatSync(path.join(home, ALLOWLIST_FILE), { throwIfNoEntry: false }) !== undefined;
-  const legacy = config?.allowedDevDatabases;
-  if (settingLines(setting).length > 0) {
-    const ignored: LowerAllowlistSource[] = [
-      ...(teamExists ? [ALLOWLIST_FILE] : []),
-      ...(legacy !== undefined ? [CONFIG_FILE] : []),
-    ];
-    return { source: "setting", entries: parseDatabaseLines(setting, DEV_SETTING), ignored, warnings: ignoredWarning("setting", ignored) };
-  }
-  const team = readJsonObject(home, ALLOWLIST_FILE);
-  if (team === null && configError !== null) throw configError;
-  const source: Allowlist["source"] = team === null ? CONFIG_FILE : ALLOWLIST_FILE;
-  const list = team === null ? legacy : team.allowedDevDatabases;
-  const ignored: LowerAllowlistSource[] = team !== null && legacy !== undefined ? [CONFIG_FILE] : [];
-  if (team === null && legacy === undefined) {
-    throw new OtrError(
-      "CONFIG_MISSING",
-      `DEV DB 허용 목록이 없습니다. 플러그인 설정에 입력하거나 팀에서 받은 ${ALLOWLIST_FILE}을(를) ${home}에 넣으세요.`,
-      { path: path.join(home, ALLOWLIST_FILE), kind: "dev" },
-    );
-  }
-  if (!Array.isArray(list) || list.length === 0) return invalid(source, "allowedDevDatabases", "하나 이상 필요합니다.");
-  return {
-    source,
-    entries: list.map((entry, index) => parseDatabase(source, entry, index)),
-    ignored,
-    warnings: ignoredWarning(source, ignored),
-  };
+function legacyDevLists(home: string, config: RawConfig | null, erpType: ErpType): LegacyDevListSource[] {
+  if (erpType !== LEGACY_PROJECT) return [];
+  return [
+    ...(fs.lstatSync(path.join(home, ALLOWLIST_FILE), { throwIfNoEntry: false }) !== undefined ? [ALLOWLIST_FILE] : []),
+    ...(config?.allowedDevDatabases !== undefined ? [CONFIG_FILE] : []),
+  ];
 }
 
 /** 운영 목록은 플러그인이 넘긴 자식 환경 변수에서만 읽는다. config.json·팀 파일은 보지 않는다. 비었으면 null이다. */
@@ -261,7 +161,7 @@ function loadProdAllowlist(env: Env): ProdDatabase[] | null {
 }
 
 /** 운영 대상 지문. 플러그인(db-lines.ts)과 같은 규칙이어야 한다. */
-export function databaseFingerprint({ host, port, sid }: Pick<AllowedDatabase, "host" | "port" | "sid">): string {
+export function databaseFingerprint({ host, port, sid }: Pick<ProdDatabase, "host" | "port" | "sid">): string {
   return createHash("sha256").update(`${host.toLowerCase()}:${port}:${sid.toLowerCase()}`).digest("hex");
 }
 
@@ -289,7 +189,7 @@ function fingerprintsFromFile(home: string): string[] {
     throw new OtrError("CONFIG_INVALID", `${PROD_FINGERPRINTS_FILE}의 형식이 틀려 DB 접속을 판정하지 않습니다.`, FINGERPRINTS);
   }
   if (invalid) {
-    throw new OtrError("CONFIG_INVALID", "플러그인 설정의 운영 DB 허용 목록 형식이 틀려 DB 접속을 판정하지 않습니다. 설정에서 고치세요.", FINGERPRINTS);
+    throw new OtrError("CONFIG_INVALID", "플러그인 설정의 운영 DB 접속 형식이 틀려 DB 접속을 판정하지 않습니다. Tomcat 패널 설정 탭에서 고치세요.", FINGERPRINTS);
   }
   return prodFingerprints as string[];
 }
@@ -308,9 +208,7 @@ function loadProdFingerprints(home: string, env: Env): ReadonlySet<string> {
 export interface Setup {
   configError: OtrError | null;
   paths: ToolPathCheck[];
-  allowlist: Allowlist | OtrError;
-  /** 허용 목록을 실패로 보일 때의 출처 */
-  allowlistSource: AllowlistSource;
+  ignoredDevLists: LegacyDevListSource[];
   /** 플러그인이 넘긴 운영 목록. 넘기지 않았으면 null이다. */
   prod: ProdDatabase[] | OtrError | null;
   prodFingerprints: ReadonlySet<string> | OtrError;
@@ -325,18 +223,11 @@ function caught<T>(run: () => T): T | OtrError {
   }
 }
 
-function failedSource(home: string, env: Env, raw: RawConfig | null, configError: OtrError | null, erpType: ErpType): AllowlistSource {
-  if (settingLines(envValue(env, DEV_DATABASES_ENV) ?? "").length > 0) return "setting";
-  if (erpType !== LEGACY_PROJECT) return "none";
-  if (fs.lstatSync(path.join(home, ALLOWLIST_FILE), { throwIfNoEntry: false }) !== undefined) return ALLOWLIST_FILE;
-  return configError !== null || raw?.allowedDevDatabases !== undefined ? CONFIG_FILE : "none";
-}
-
-/** 팀 파일·config.json·프로젝트 표시 없는 설정 환경 변수가 속하는 프로젝트(여러 프로젝트를 지원하기 전의 값). */
+/** config.json·프로젝트 표시 없는 설정 환경 변수가 속하는 프로젝트(여러 프로젝트를 지원하기 전의 값). */
 export const LEGACY_PROJECT: ErpType = "erp-gg";
 
 /** 프로젝트마다 따로 두는 설정 환경 변수. 운영 지문은 모든 프로젝트의 합집합이라 넣지 않는다. */
-const PROJECT_ENV = [...TOOL_KEYS.map((key) => TOOL_PATH_ENV[key]), DEV_DATABASES_ENV, PROD_DATABASES_ENV];
+const PROJECT_ENV = [...TOOL_KEYS.map((key) => TOOL_PATH_ENV[key]), PROD_DATABASES_ENV];
 
 /**
  * 이 작업트리의 프로젝트에 쓸 설정 환경 변수. 플러그인은 대상 작업트리의 프로젝트 값만 넘기고 SETTINGS_PROJECT_ENV에 그 프로젝트를 적는다.
@@ -357,44 +248,31 @@ export function projectEnv(env: Env, erpType: ErpType): Env {
 }
 
 /**
- * 경로·허용 목록·config.json이 틀려도 던지지 않는다. 판정은 쓰는 쪽이 한다. 프로젝트 표시가 작업트리와 다를 때만 던진다.
+ * 경로·운영 목록·config.json이 틀려도 던지지 않는다. 판정은 쓰는 쪽이 한다. 프로젝트 표시가 작업트리와 다를 때만 던진다.
  * workspacePath는 WebSquare 홈을 탐지할 작업트리다. null이면 작업트리 실행 설정을 보지 않는다.
  */
 export function readSetup(home: string, erpType: ErpType, source: Env = process.env, workspacePath: string | null = null): Setup {
   const env = projectEnv(source, erpType);
-  // config.json은 erp-gg의 경로·목록이다. 다른 프로젝트는 읽지 않는다(경로는 자동 탐지로 시작한다).
+  // config.json은 erp-gg의 경로다. 다른 프로젝트는 읽지 않는다(경로는 자동 탐지로 시작한다).
   const config = erpType === LEGACY_PROJECT ? caught(() => readConfigFile(home)) : null;
   const configError = config instanceof OtrError ? config : null;
   const raw = config instanceof OtrError ? null : config;
-  const allowlist = caught(() => loadAllowlist(home, env, raw, configError, erpType));
   return {
     configError,
     paths: resolveToolPaths(env, raw, configError === null ? null : configError.message, workspacePath),
-    allowlist,
-    allowlistSource: allowlist instanceof OtrError ? failedSource(home, env, raw, configError, erpType) : allowlist.source,
+    ignoredDevLists: legacyDevLists(home, raw, erpType),
     prod: caught(() => loadProdAllowlist(env)),
     prodFingerprints: caught(() => loadProdFingerprints(home, env)),
   };
 }
 
-function summarizeAllowlist({ allowlist, allowlistSource }: Setup): AllowlistSummary {
-  if (allowlist instanceof OtrError) {
-    return { source: allowlistSource, ok: false, count: 0, entries: [], ignored: [], detail: allowlist.message };
-  }
-  const { source, entries, ignored } = allowlist;
-  return {
-    source,
-    ok: true,
-    count: entries.length,
-    entries: entries.map(({ name, port, sid }) => ({ name, target: `DEV ***:${port}/${sid.toLowerCase()}` })),
-    ignored,
-    detail: source,
-  };
-}
-
 export function environmentOf(setup: Setup): DoctorEnvironment {
-  const prodCount = Array.isArray(setup.prod) ? setup.prod.length : null;
-  return { paths: setup.paths, allowlist: summarizeAllowlist(setup), prodCount };
+  return {
+    paths: setup.paths,
+    ignoredDevLists: setup.ignoredDevLists,
+    prodCount: Array.isArray(setup.prod) ? setup.prod.length : null,
+    prodFingerprints: setup.prodFingerprints instanceof OtrError ? null : setup.prodFingerprints.size,
+  };
 }
 
 export function requireToolPaths({ configError, paths }: Setup): ToolPaths {
@@ -408,13 +286,6 @@ export function requireToolPaths({ configError, paths }: Setup): ToolPaths {
     });
   }
   return Object.fromEntries(paths.map((check) => [check.key, check.path])) as ToolPaths;
-}
-
-/** config.json이 깨졌으면 개발 목록이 다른 곳에 있어도 막는다(기동 차단 유지). */
-export function requireAllowlist({ configError, allowlist }: Setup): Allowlist {
-  if (configError !== null) throw configError;
-  if (allowlist instanceof OtrError) throw allowlist;
-  return allowlist;
 }
 
 export function requireProdAllowlist({ prod }: Setup): ProdDatabase[] {
@@ -433,14 +304,47 @@ export function loadToolPaths(home: string, erpType: ErpType, env: Env = process
 
 export function loadConfig(home: string, erpType: ErpType, env: Env = process.env, workspacePath: string | null = null): Config {
   const setup = readSetup(home, erpType, env, workspacePath);
-  const allowlist = requireAllowlist(setup);
   return {
     ...requireToolPaths(setup),
-    allowedDevDatabases: allowlist.entries,
     prodDatabases: requireProdAllowlist(setup),
     prodFingerprints: requireProdFingerprints(setup),
-    warnings: allowlist.warnings,
   };
+}
+
+/** 모든 프로젝트 운영 접속이 비어 운영 DB를 알아볼 기준이 없을 때 패널 기동에 붙이는 경고 */
+export const PROD_GUARD_EMPTY_WARNING = "운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다. Tomcat 패널 설정 탭에 운영 DB 접속을 적으세요.";
+
+/**
+ * 플러그인 worker가 이번 실행에 넘긴 일회용 표(PANEL_LAUNCH_ENV)를 쓴다. 맞는 표 파일이 있으면 지우고 true다.
+ * 값은 64자리 16진수이고, 표 파일은 그 값의 SHA-256 이름이다. 링크·폴더는 표로 보지 않는다.
+ */
+export function consumePanelLaunch(home: string, env: Env = process.env): boolean {
+  const value = (envValue(env, PANEL_LAUNCH_ENV) ?? "").trim();
+  if (!/^[0-9a-f]{64}$/.test(value)) return false;
+  const file = path.join(home, PANEL_LAUNCH_DIR, createHash("sha256").update(value).digest("hex"));
+  if (fs.lstatSync(path.join(home, PANEL_LAUNCH_DIR), { throwIfNoEntry: false })?.isDirectory() !== true) return false;
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() !== true) return false;
+  try {
+    fs.rmSync(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 운영 지문이 하나도 없으면 운영 DB를 알아볼 기준이 없다. 패널이 보낸 실행(일회용 표)만 경고와 함께 띄우고,
+ * 에이전트·CLI 직접 실행은 막는다. 지문이 있으면 아무것도 하지 않는다. 표가 있으면 판정과 상관없이 한 번 쓴다.
+ */
+export function requireProdGuard(home: string, prodFingerprints: ReadonlySet<string>, env: Env = process.env): string[] {
+  const panel = consumePanelLaunch(home, env);
+  if (prodFingerprints.size > 0) return [];
+  if (panel) return [PROD_GUARD_EMPTY_WARNING];
+  throw new OtrError(
+    "CONFIG_MISSING",
+    "모든 프로젝트의 운영 DB 접속이 비어 있어 운영 DB를 알아볼 기준이 없으므로, 에이전트·CLI 직접 실행은 막았습니다. Tomcat 패널 설정 탭에서 프로젝트를 고르고 운영 DB 접속을 적은 뒤 다시 실행하세요(패널에서 누른 기동은 경고 후 띄웁니다).",
+    { kind: "prod" },
+  );
 }
 
 /** 줄 형식이 틀려도 host 자리로 보이는 값은 모은다. */
@@ -453,7 +357,7 @@ function hostsInLines(text: string): string[] {
 
 /**
  * 설정이 깨졌어도 출력에서 호스트를 가릴 수 있게, 검증하지 않고 읽히는 만큼 모은다.
- * 두 허용 목록 파일과 플러그인이 넘긴 개발·운영 목록을 모두 보고, 운영 줄의 계정·비밀번호도 함께 돌려준다.
+ * 남은 예전 개발 목록 파일(쓰지 않지만 호스트는 가린다)과 플러그인이 넘긴 운영 목록을 본다.
  */
 export function configuredHosts(home: string, env: Env = process.env): string[] {
   const fromFiles = [CONFIG_FILE, ALLOWLIST_FILE].flatMap((file) => {
@@ -470,8 +374,29 @@ export function configuredHosts(home: string, env: Env = process.env): string[] 
       return [];
     }
   });
-  const fromSettings = [DEV_DATABASES_ENV, PROD_DATABASES_ENV].flatMap((name) => hostsInLines(envValue(env, name) ?? ""));
+  const fromSettings = hostsInLines(envValue(env, PROD_DATABASES_ENV) ?? "");
   return [...fromFiles, ...fromSettings];
+}
+
+/**
+ * 작업트리 DB 설정 파일(context.xml·sfw_conf.xml, 지정한 context.xml)에 든 호스트. 개발 DB 허용 목록이 없어진 뒤에도
+ * 개발 호스트가 출력·오류·로그 발췌에 남지 않게, 명령 대상 작업트리에서 읽히는 만큼 모은다. 읽지 못하면 건너뛴다.
+ */
+export function workspaceHosts(workspacePath: string, contextXml: string | null = null): string[] {
+  const webapp = path.join(workspacePath, "src", "main", "webapp");
+  const files = [path.join(webapp, "META-INF", "context.xml"), path.join(webapp, "WEB-INF", "config", "sfw_conf.xml"), ...(contextXml === null ? [] : [contextXml])];
+  return files.flatMap((file) => {
+    let text: string;
+    try {
+      text = fs.readFileSync(path.resolve(file), "utf8");
+    } catch {
+      return [];
+    }
+    return [
+      ...[...text.matchAll(/jdbc:[^"'<>\s]*?@(?:\/\/)?([A-Za-z0-9._-]+)/gi)].map((match) => match[1]!),
+      ...[...text.matchAll(/\(\s*HOST\s*=\s*([A-Za-z0-9._-]+)\s*\)/gi)].map((match) => match[1]!),
+    ].filter((host) => !/^(127\.0\.0\.1|0\.0\.0\.0|localhost)$/i.test(host));
+  });
 }
 
 /**

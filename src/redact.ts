@@ -99,7 +99,7 @@ const FIXED_INSTANCE_PATHS: readonly FixedInstancePath[] = [
   "dbMode",
 ];
 
-const FIXED_ENVIRONMENT_PATHS = ["paths.key", "paths.source", "allowlist.source", "allowlist.ignored"];
+const FIXED_ENVIRONMENT_PATHS = ["paths.key", "paths.source", "ignoredDevLists"];
 
 const FIXED_PATHS = new Set([
   "command",
@@ -145,8 +145,8 @@ export function redactTarget(target: string, dbHosts: readonly string[] = []): s
   return `${mode} ***:${Number(port)}/${containsKnown(sid!, dbHosts) || redact(sid!, dbHosts) !== sid ? "***" : sid}`;
 }
 
-/** DB 요약의 이름 칸(dbSummary·허용 목록 항목). 알려진 값이 들어 있으면 칸째 가린다. */
-const STRUCTURED_NAME = /(?:^|\.)(?:dbSummary|entries|dbNotices|violations|missing)\.name$/;
+/** DB 요약의 이름 칸(dbSummary·Resource 이름 목록 등). 알려진 값이 들어 있으면 칸째 가린다. */
+const STRUCTURED_NAME = /(?:^|\.)(?:(?:dbSummary|entries|dbNotices|violations|missing)\.name|contextResources)$/;
 
 export function redactEnvelope<T>(envelope: T, dbHosts: readonly string[]): T {
   const visit = (value: unknown, path: string): unknown => {

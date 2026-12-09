@@ -11,6 +11,7 @@ import {
   type InstanceDetail,
   type DbPreflight,
   type EnvironmentView,
+  type DbGuardView,
   type LegacyMigrationView,
   type PendingAction,
   type ProdAllowlistView,
@@ -58,6 +59,7 @@ export interface MonitorInput {
   prodAllowlist(project: ErpType): ProdAllowlistView | null;
   prodSecrets?(project: ErpType): ProdSecretsView;
   legacy?(): LegacyMigrationView;
+  dbGuard?(): DbGuardView;
   preflightOf(workspaceKey: string): DbPreflight;
   environmentOf(workspaceKey: string): EnvironmentView | null;
   diagnose(workspace: Workspace, kind: Recheck): void;
@@ -179,6 +181,7 @@ export function createMonitor(input: MonitorInput): Monitor {
       prodAllowlist: perProject((project) => input.prodAllowlist(project)),
       prodSecrets: perProject((project) => input.prodSecrets?.(project) ?? NO_SECRETS),
       legacy: input.legacy?.() ?? { pending: [], conflicts: [], error: null },
+      dbGuard: input.dbGuard?.() ?? { prodListEmpty: false, ignoredDevSettings: [] },
       cleanup: cleanupTotals(),
       updatedAt: new Date(clock.now()).toISOString(),
     };

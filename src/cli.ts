@@ -23,7 +23,7 @@ import {
   sync,
   type Runtime,
 } from "./commands.ts";
-import { configuredHosts, configuredSecrets, otrHome } from "./config.ts";
+import { configuredHosts, configuredSecrets, otrHome, workspaceHosts } from "./config.ts";
 import { workspaceId } from "./detector.ts";
 import { errorMessage, OtrError } from "./errors.ts";
 import { redact, redactEnvelope, setMaskedValues } from "./redact.ts";
@@ -45,6 +45,10 @@ const USAGE = `사용법: orca-tomcat-runner <명령> [옵션]
   --split-settings·--db-lists는 Orca 플러그인이 붙이는 호환 표시입니다(doctor·start·restart·sync). 동작은 바뀌지 않습니다.
   --instance(start·restart)는 플러그인이 확인한 인스턴스 기록이 그대로일 때만 실행합니다.
   --allow-prod(start·restart)는 플러그인이 운영 DB 목록을 넘긴 실행에서만 운영 접속을 허용합니다.
+
+  DB 가드: 작업트리 context.xml·sfw_conf.xml의 접속이 모든 프로젝트 운영 DB 접속(플러그인이 남긴 지문)과 같으면 막고,
+  그 밖의 접속(판정할 수 없는 형식 포함)은 개발 DB로 보고 띄웁니다. 운영 DB 접속이 하나도 없으면 직접 실행한
+  start·restart·sync는 막습니다(Tomcat 패널 설정 탭에 운영 DB 접속을 적으세요).
 `;
 
 type OptionKind = "flag" | "value" | "optional";
@@ -242,7 +246,15 @@ export async function main(argv: string[]): Promise<number> {
     return argv.length === 0 ? 2 : 0;
   }
   const home = otrHome();
-  const dbHosts = configuredHosts(home, process.env);
+  // 남은 예전 목록·운영 접속의 호스트와, 명령 대상 작업트리 DB 설정에 든 호스트(개발 포함)를 가린다.
+  const valueOf = (flag: string) => {
+    const at = argv.indexOf(flag);
+    return at >= 0 && at + 1 < argv.length ? argv[at + 1]! : null;
+  };
+  const dbHosts = [
+    ...configuredHosts(home, process.env),
+    ...(argv.includes("--id") ? [] : workspaceHosts(valueOf("--workspace") ?? process.cwd(), valueOf("--context-xml"))),
+  ];
   // 출력·state·오류의 모든 문자열이 지나는 redact에 알려진 DB 호스트와 운영 계정·비밀번호를 한 번 등록한다.
   setMaskedValues({ hosts: dbHosts, secrets: configuredSecrets(process.env) });
   const runtime: Runtime = {

@@ -61,15 +61,9 @@ function validEnvironment(): Record<string, unknown> {
   const check = (key: string) => ({ key, path: "C:\\tools", source: "detected", ok: true, detail: "d", candidates: [] });
   return {
     paths: ["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome"].map(check),
-    allowlist: {
-      source: "allowed-dev-databases.json",
-      ok: true,
-      count: 1,
-      entries: [{ name: "fake", target: "DEV ***:1521/dev" }],
-      ignored: [],
-      detail: "d",
-    },
+    ignoredDevLists: ["allowed-dev-databases.json"],
     prodCount: null,
+    prodFingerprints: 2,
   };
 }
 const validData: Record<string, Record<string, unknown>[]> = {
@@ -142,19 +136,17 @@ test("doctor의 environment는 네 경로를 정해진 순서로, 출처는 정�
   assert.equal(websquare({ ok: false, source: "none", origin: "env", problem: "folder-missing" }), true);
   assert.equal(websquare({ origin: ".idea/workspace.xml" }), false);
   assert.equal(websquare({ ok: false, source: "none", problem: "guess" }), false);
-  const allowlist = validEnvironment().allowlist as Record<string, unknown>;
   for (const bad of [
-    { source: "other.json" },
-    { count: -1 },
-    { entries: [1] },
-    { entries: ["fake DEV ***:1521/dev"] },
-    { entries: [{ name: "fake" }] },
-    { entries: [{ name: "fake", target: "DEV ***:1521/dev", host: "db.example" }] },
-    { ignored: "no" },
-    { ignored: ["setting"] },
+    { ignoredDevLists: "no" },
+    { ignoredDevLists: ["setting"] },
+    { ignoredDevLists: undefined },
+    { prodFingerprints: -1 },
+    { prodFingerprints: "2" },
+    { prodCount: -1 },
   ]) {
-    assert.equal(doctor({ ...validEnvironment(), allowlist: { ...allowlist, ...bad } }), false, JSON.stringify(bad));
+    assert.equal(doctor({ ...validEnvironment(), ...bad }), false, JSON.stringify(bad));
   }
+  assert.equal(doctor({ ...validEnvironment(), prodFingerprints: null }), true, "지문을 읽지 못했으면 null이다");
 });
 
 test("인스턴스 id는 12자리 소문자 16진수다", () => {

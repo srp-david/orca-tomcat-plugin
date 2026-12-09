@@ -24,7 +24,8 @@ const port = Number(values.port);
 const FIRST_SHUTDOWN_PORT = 18500;
 
 const bin = path.resolve(import.meta.dirname, "..", "..", "bin", "orca-tomcat-runner.mjs");
-// 사용자의 실제 인스턴스를 건드리지 않도록 설정 파일(config.json·allowed-dev-databases.json)만 복사한 전용 홈을 쓴다.
+// 사용자의 실제 인스턴스를 건드리지 않도록 설정 파일(config.json·운영 지문 prod-fingerprints.json)만 복사한 전용 홈을 쓴다.
+// 운영 지문이 없으면 CLI 직접 실행은 막히므로(운영 DB를 알아볼 기준이 없음) 플러그인이 남긴 지문 파일을 함께 복사한다.
 const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-e2e-")));
 const devHosts = [];
 const outputs = [];
@@ -82,7 +83,7 @@ async function step(title, run) {
 
 let paths = null;
 try {
-  for (const file of ["config.json", "allowed-dev-databases.json"]) {
+  for (const file of ["config.json", "prod-fingerprints.json"]) {
     if (fs.existsSync(path.join(otrHome(), file))) fs.copyFileSync(path.join(otrHome(), file), path.join(home, file));
   }
   devHosts.push(...configuredHosts(home));

@@ -4,6 +4,7 @@ import { parseEnvelope, type RunnerClient, type RunnerExit } from "./adapter/run
 import { clampComposed, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
 import { explainSystemError, isInstanceId, type ErpType } from "./contract.ts";
 import { PROD_SHOWN_LIMIT, prodAllowlistView } from "./db-lines.ts";
+import { prodNames } from "./settings-format.ts";
 import type { Inspection, Scope, Ticket, Workspace } from "./monitor.ts";
 import {
   CLI_MISMATCH,
@@ -62,6 +63,8 @@ export interface ActionsInput {
   prodDatabases(project: ErpType): string;
   /** 그 프로젝트의 운영 기동을 막는 이유(보관함을 쓸 수 없음, 비밀번호 없음 등). 없으면 null이다. */
   prodBlocked?(project: ErpType): string | null;
+  /** 그 작업트리의 마지막 사전 진단이 본 context.xml Resource 이름(가린 값). 모르면 null이다. */
+  contextResources?(workspaceKey: string): string[] | null;
   /** 기동·재시작이 state.json에 기록하기 전에 실패했을 때, 원인을 카드에 보이려고 그 작업트리의 doctor를 다시 돌린다. */
   recheck?(workspace: Workspace): void;
   /** 운영 확인 목록의 이름·SID에서 숨길 다른 알려진 호스트(개발 설정·팀 파일). */
@@ -143,6 +146,23 @@ const PROD_INSTANCE = refuse(
   "PROD_INSTANCE",
   "운영 DB로 뜬 인스턴스입니다. 동기화할 수 없고, 재시작은 패널의 운영 DB 재시작 확인으로만 됩니다.",
 );
+
+/** 사전 진단이 Resource 이름을 주지 않았을 때 확인 화면에 보이는 안내 */
+export const KEPT_UNKNOWN = "운영 DB 접속에 이름이 없는 context.xml Resource는 개발 DB 그대로 둡니다(기동 뒤 카드의 DB 줄에서 확인).";
+
+/**
+ * 운영 확인 화면의 "개발 그대로" 줄. context.xml Resource 가운데 운영 접속에 이름이 없는 것(`FACTORY: 개발 DB 그대로`)과,
+ * context.xml에 없어 쓰지 않을 운영 접속을 보인다. 이름을 모르면 일반 안내 한 줄이다. 운영으로 바뀌는 것이 하나도 없으면 null이다.
+ */
+function keptResources(prod: readonly string[], resources: readonly string[] | null): string[] | null {
+  // 가려진 이름이 있으면 운영 접속 이름과 맞춰 볼 수 없다. 막지 않고 일반 안내만 보인다(CLI가 이름으로 다시 맞춘다).
+  if (resources === null || resources.some((name) => !/^[A-Za-z][\w/-]{0,63}$/.test(name))) return [KEPT_UNKNOWN];
+  if (!resources.some((name) => prod.includes(name))) return null;
+  return [
+    ...resources.filter((name) => !prod.includes(name)).map((name) => `${name}: 개발 DB 그대로`),
+    ...prod.filter((name) => !resources.includes(name)).map((name) => `${name}: context.xml에 없어 쓰지 않음`),
+  ];
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -408,13 +428,20 @@ export function createActions(input: ActionsInput): Actions {
         ? requested === null && control === "start"
         : instance !== null && instance.prodDatabase && instance.instanceUuid === requested && ALLOWED.restart.includes(control);
     if (!fits) return STALE;
+    const kept = keptResources(prodNames(prodDatabases), input.contextResources?.(workspaceKey) ?? null);
+    if (kept === null) {
+      return refuse(
+        "PROD_NO_MATCH",
+        `작업트리 context.xml에 ${project} 운영 DB 접속과 이름이 같은 Resource가 없어 운영으로 바꿀 것이 없습니다. 설정 탭의 운영 DB 접속 이름을 context.xml의 Resource 이름과 같게 적으세요.`,
+      );
+    }
     // start도 확인할 때 있던 기록(중지된 인스턴스 포함)에 묶어, 그사이 다른 기동이 끼면 다시 확인하게 한다.
     const instanceUuid = kind === "start" ? (instance?.instanceUuid ?? null) : requested;
     const token = randomUUID();
     const expiresAt = input.now() + PROD_CONFIRM_SECONDS * 1_000;
     prodTickets.set(workspaceKey, { token, workspaceKey, project, kind, instanceUuid, expiresAt, prodDatabases });
-    input.announceProd({ requestId, workspaceKey, kind, instanceUuid: requested, token, targets: list.entries, expiresInSeconds: PROD_CONFIRM_SECONDS });
-    return { ok: true, targets: list.entries, expiresInSeconds: PROD_CONFIRM_SECONDS };
+    input.announceProd({ requestId, workspaceKey, kind, instanceUuid: requested, token, targets: list.entries, kept, expiresInSeconds: PROD_CONFIRM_SECONDS });
+    return { ok: true, targets: list.entries, kept, expiresInSeconds: PROD_CONFIRM_SECONDS };
   }
 
   return {

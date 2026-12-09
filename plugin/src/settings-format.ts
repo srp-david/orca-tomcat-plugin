@@ -8,13 +8,11 @@ import { TOOL_KEYS, type ToolKey } from "./contract.ts";
  * CLI에는 worker가 보관함의 비밀번호를 붙인 예전 형식으로 넘긴다(src/config.ts의 parseProdLines).
  */
 const PROD_LINE = /^([^=]+)=([^:=\s]+):(\d{1,5}):([^:=\s|]+)\|([^|\s]+)(?:\|(.+))?$/;
-const DEV_LINE = /^([^=]+)=([^:=\s]+):(\d{1,5}):([^:=\s]+)$/;
 const HOST = /^[A-Za-z0-9._-]+$/;
 const SID = /^[A-Za-z0-9_$#]+$/;
 const JNDI_NAME = /^[A-Za-z][\w/-]{0,63}$/;
 
 export const PROD_FORMAT = "JNDI이름=host:port:SID|계정";
-export const DEV_FORMAT = "이름=host:port:SID";
 
 export type ProdLine = {
   name: string;
@@ -187,27 +185,6 @@ export function composeProd(entries: readonly ProdLine[], passwordOf: (entry: Pr
     .join("\n");
 }
 
-/** CLI의 parseDatabaseLines와 같은 검사다. 틀린 첫 줄의 번호를 돌려준다. */
-export function devSettingError(text: string): string | null {
-  const lines = text
-    .split(/\r?\n/)
-    .map((line, index) => ({ line: line.trim(), number: index + 1 }))
-    .filter(({ line }) => line !== "" && !line.startsWith("#"));
-  for (const { line, number } of lines) {
-    const [, rawName, host, port, sid] = DEV_LINE.exec(line) ?? [];
-    const valid =
-      (rawName?.trim() ?? "") !== "" &&
-      host !== undefined &&
-      HOST.test(host) &&
-      Number(port) >= 1 &&
-      Number(port) <= 65535 &&
-      sid !== undefined &&
-      SID.test(sid);
-    if (!valid) return `${number}번째 줄의 형식이 ${DEV_FORMAT}이 아닙니다.`;
-  }
-  return null;
-}
-
 /** CLI(src/tool-paths.ts)의 path.isAbsolute(Windows)와 같은 검사다. 필수 파일이 있는지는 CLI가 doctor에서 본다. */
 export function toolPathError(value: string): string | null {
   if (value === "") return null;
@@ -215,7 +192,7 @@ export function toolPathError(value: string): string | null {
 }
 
 /** 설정 탭에서 고치는 설정 키. 운영 비밀번호는 따로 보관함에 둔다. */
-export const EDITABLE_KEYS = [...TOOL_KEYS, "devDatabases", "prodDatabases"] as const;
+export const EDITABLE_KEYS = [...TOOL_KEYS, "prodDatabases"] as const;
 export type EditableKey = (typeof EDITABLE_KEYS)[number];
 export type SettingsValues = Record<EditableKey, string>;
 export type SettingsField = EditableKey | "passwords";
@@ -230,7 +207,6 @@ export const TOOL_LABELS: Record<ToolKey, string> = {
 /** 오류 문구에 쓰는 칸 이름 */
 export const FIELD_LABELS: Record<EditableKey, string> = {
   ...TOOL_LABELS,
-  devDatabases: "개발 DB 허용 목록",
   prodDatabases: "운영 DB 접속",
 };
 
