@@ -139,6 +139,7 @@ const importOpen = atom(false);
 
 type ExportScope = Project | "all";
 const exportScope = atom<ExportScope>("all");
+const exportShown = atom<ExportScope | null>(null);
 type TransferNotice = { tone: "success" | "neutral" | "danger"; title: string; lines: string[] };
 const transferNotice = atom<TransferNotice | null>(null);
 let transferTimer: ReturnType<typeof setTimeout> | undefined;
@@ -494,24 +495,39 @@ function notifyTransfer(notice: TransferNotice | null): void {
  * 저장된 설정(편집 칸의 baseline, 비밀번호를 지운 글)으로 파일을 만들어 Orca 저장 창에 넘긴다. 플러그인은 저장 경로를 알 수 없어
  * 제안한 파일 이름만 보인다. files.saveAs는 사람이 누른 직후에만 되므로 그 사이에 다른 비동기 호출을 두지 않는다.
  */
-async function exportSettings(scope: ExportScope): Promise<void> {
+function exportContent(scope: ExportScope): { json: string | null; notes: string[] } | null {
   const all = read(forms);
-  if (all === null) return;
+  if (all === null) return null;
   const chosen = scope === "all" ? PROJECTS : [scope];
   const { json, notes } = buildExport(Object.fromEntries(chosen.map((project) => [project, all[project].baseline.prodDatabases])));
   const unsaved = chosen.some((project) => editedCount(all[project]) > 0) ? ["설정 탭에서 저장하지 않은 변경은 포함되지 않습니다. 저장된 값으로 만들었습니다."] : [];
-  if (json === null) return notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [...notes, ...unsaved] });
+  return { json, notes: [...notes, ...unsaved] };
+}
+
+async function exportSettings(scope: ExportScope): Promise<void> {
+  const content = exportContent(scope);
+  if (content === null) return;
+  const { json, notes } = content;
+  if (json === null) return notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: notes });
   const suggestedName = `tomcat-runner-settings-${scope}.json`;
   try {
     const { status } = await host.call("files.saveAs", { suggestedName, mimeType: "application/json", data: json });
     notifyTransfer(
       status === "saved"
-        ? { tone: "success", title: "설정을 내보냈습니다", lines: [`제안한 파일 이름 ${suggestedName}(으)로 저장했습니다. 저장 위치는 저장 창에서 고른 곳입니다.`, ...notes, ...unsaved] }
+        ? { tone: "success", title: "설정을 내보냈습니다", lines: [`제안한 파일 이름 ${suggestedName}(으)로 저장했습니다. 저장 위치는 저장 창에서 고른 곳입니다.`, ...notes] }
         : { tone: "neutral", title: "내보내기 취소", lines: ["내보내기를 취소했습니다. 파일을 만들지 않았습니다."] },
     );
   } catch (error) {
     notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [messageOf(error)] });
   }
+}
+
+/** Orca 패널 API에 클립보드가 없어, 내보낼 내용을 패널 안에 보여 사람이 직접 복사하게 한다. 보인 내용은 기억하지 않는다. */
+function showExportContent(scope: ExportScope): void {
+  const content = exportContent(scope);
+  if (content === null) return;
+  if (content.json === null) return notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: content.notes });
+  set(exportShown, scope);
 }
 
 const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
@@ -1711,6 +1727,24 @@ function TransferNoticeView() {
   );
 }
 
+function ExportContentView() {
+  const scope = read(exportShown);
+  const json = scope === null ? null : (exportContent(scope)?.json ?? null);
+  if (scope === null || json === null) return null;
+  return (
+    <Stack gap="xs">
+      <Field label="내보낼 내용" description={`「내보내기」로 저장되는 내용과 같습니다(${scope === "all" ? "전체 프로젝트" : scope}). 칸을 눌러 모두 선택(Ctrl+A)해 복사하면 메신저로 보낼 수 있습니다.`}>
+        <Textarea label="내보낼 내용" labelHidden rows={12} value={json} />
+      </Field>
+      <Row gap="xs">
+        <Button size="sm" variant="ghost" onPress={() => set(exportShown, null)}>
+          내용 닫기
+        </Button>
+      </Row>
+    </Stack>
+  );
+}
+
 const CHANGE_LABELS: Record<ImportChange, [string, Tone]> = {
   added: ["새로 생김", "accent"],
   changed: ["바뀜", "warning"],
@@ -1797,7 +1831,11 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
         <Button size="sm" variant="outline" disabled={read(forms) === null} onPress={() => exportSettings(scope)}>
           내보내기
         </Button>
+        <Button size="sm" variant="ghost" disabled={read(forms) === null} onPress={() => showExportContent(scope)}>
+          내용 보기
+        </Button>
       </Row>
+      <ExportContentView />
       <Collapsible
         title="가져오기"
         description="내보낸 파일의 내용을 붙여넣어 그 프로젝트의 운영 DB 접속 목록을 바꿉니다."

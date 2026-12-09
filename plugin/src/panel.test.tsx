@@ -342,7 +342,7 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
       items?.map(({ label, value, tone }) => [label, value, tone]),
       ENV_READY.paths.map(({ label, value }) => [label, value, undefined]),
     );
-    assert.deepEqual(buttons(view), ["다시 점검", "되돌리기", "저장", "내보내기"]);
+    assert.deepEqual(buttons(view), ["다시 점검", "되돌리기", "저장", "내보내기", "내용 보기"]);
     assertClean(view);
   });
 
@@ -1673,6 +1673,35 @@ describe("설정 내보내기·가져오기", () => {
       await exportAs(view, "erp-gg");
       assert.equal(savedFiles(host)[0]!.data.includes("NEW"), false);
       assert.ok(view.find({ type: "Callout", text: /저장하지 않은 변경은 포함되지 않습니다/ }));
+    });
+  });
+
+  describe("내용 보기", () => {
+    test("내보내기와 글자 그대로 같은 내용을 패널 안에 보이고 닫을 수 있으며, 어디에도 남기지 않는다", async () => {
+      const { view, host } = await openTransfer();
+      const before = JSON.stringify(host.data());
+      await view.select({ label: "내보낼 프로젝트" }, "all");
+      await view.press({ role: "button", text: "내용 보기" });
+      const shown = view.valueOf({ label: "내보낼 내용" });
+      assert.equal(typeof shown, "string");
+      await view.press({ role: "button", text: "내보내기" });
+      assert.equal(shown, savedFiles(host)[0]!.data, "저장 창에 넘기는 내용과 같다");
+      for (const absent of ["fake-legacy-pass", "fake-comment-pass", "fake-vault-pass", "tomcatHome", "C:\\\\fake"]) {
+        assert.equal(String(shown).includes(absent), false, absent);
+      }
+      assert.equal(JSON.stringify(view.persisted).includes("prod-db.fake.example"), false, "보인 내용은 패널 기억에 두지 않는다");
+      assert.equal(JSON.stringify(host.data()), before, "저장소·설정은 그대로다");
+      await view.press({ role: "button", text: "내용 닫기" });
+      assert.equal(view.find({ label: "내보낼 내용" }), null);
+      assertClean(view);
+    });
+
+    test("고른 프로젝트가 모두 비었으면 내용을 보이지 않고 이유를 보인다", async () => {
+      const { view } = await openTransfer({ settings: { "erp-gg.prodDatabases": "", "erp-ggfac.prodDatabases": FAC } });
+      await view.select({ label: "내보낼 프로젝트" }, "erp-gg");
+      await view.press({ role: "button", text: "내용 보기" });
+      assert.equal(view.find({ label: "내보낼 내용" }), null);
+      assert.ok(view.find({ type: "Callout", label: "내보내지 못했습니다", text: /내보낼 운영 DB 접속이 없어/ }));
     });
   });
 });
