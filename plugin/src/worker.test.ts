@@ -4752,6 +4752,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal((await settingOf(h, "erp-ggfac.prodDatabases")) ?? "", "", "다른 프로젝트로는 옮기지 않는다");
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined, "옮긴 뒤 예전 보관함 키를 지운다");
       assert.deepEqual(stored(h), { HYPERTEXERP: "fake-old-pass" });
+      assert.equal(h.secrets[passwordsKey("erp-gg")]!.includes("copied"), false, "이전을 마치면 복사본 표시를 걷어 낸다");
       const snapshot = await settle(h);
       assert.deepEqual(snapshot.prodSecrets["erp-gg"], { protection: "os-keyring", saved: [true], blocked: null });
       assert.deepEqual(snapshot.legacy, { pending: [], conflicts: [], error: null });
@@ -4942,6 +4943,35 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
       assert.deepEqual(stored(h), { HYPERTEXERP: "fake-newer-pass" }, "사람이 저장한 새 값을 예전 값으로 덮지 않는다");
       assert.equal(recovered.prodSecrets["erp-gg"].blocked, null);
+    });
+
+    test("이전하는 사이 예전 키에서 지운 비밀번호는 복사본에서도 지워 운영 기동에 쓰지 않는다", async () => {
+      const { h } = setup(STRIPPED);
+      const target = prodTargets(STRIPPED).get("HYPERTEXERP")!;
+      h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target, password: "fake-old-pass" } });
+      h.afterSecretSet = (key) => {
+        assert.equal(key, passwordsKey("erp-gg"));
+        h.secrets[LEGACY_PASSWORDS_KEY] = "{}";
+      };
+      await h.start();
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+      assert.deepEqual(stored(h) ?? {}, {}, "지운 비밀번호를 되살리지 않는다");
+      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked ?? "", /비밀번호가 보관함에 없어/);
+    });
+
+    test("끝나지 않은 이전의 복사본이 예전 키에 없으면 다시 읽을 때 지우고, 사람이 저장한 값은 둔다", async () => {
+      const LINES = `${STRIPPED}\nFACTORY=prod-db2.fake.example:1522:PROD2|fake-u2`;
+      const { h } = setup(LINES);
+      const targets = prodTargets(LINES);
+      h.secrets[passwordsKey("erp-gg")] = JSON.stringify({
+        HYPERTEXERP: { target: targets.get("HYPERTEXERP"), password: "fake-removed-copy", copied: true },
+        FACTORY: { target: targets.get("FACTORY"), password: "fake-typed-pass" },
+      });
+      h.secrets[LEGACY_PASSWORDS_KEY] = "{}";
+      await h.start();
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+      assert.deepEqual(stored(h), { FACTORY: "fake-typed-pass" });
+      assert.deepEqual((await settle(h)).prodSecrets["erp-gg"].saved, [false, true]);
     });
 
     test("지난 이전이 남긴 복사본은 예전 키의 최신 값으로 바꾸고, 사람이 저장한 값은 그대로 둔다", async () => {

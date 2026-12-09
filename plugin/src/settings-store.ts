@@ -131,15 +131,22 @@ const textOf = (value: JsonValue | undefined): string => (typeof value === "stri
 const isStoredPassword = (value: unknown): value is StoredPassword =>
   isRecord(value) && typeof value.target === "string" && typeof value.password === "string" && (value.copied === undefined || value.copied === true);
 
-/** 예전 키의 항목을 새 키에 합친다. 새 키에 사람이 저장한 값(copied 없음)이 있으면 그 값을 두고, 없거나 복사본이면 예전 값으로 둔다. */
+/**
+ * 예전 키의 항목을 새 키에 합친다. 새 키에 사람이 저장한 값(copied 없음)이 있으면 그 값을 두고, 없거나 복사본이면 예전 값으로 둔다.
+ * 지난 시도가 남긴 복사본 중 예전 키에서 빠진 이름은 지운다(예전 키에서 지운 비밀번호를 되살리지 않는다).
+ * 이전을 마치면 표시를 걷어 내므로(withoutCopied), 표시가 남은 항목은 끝나지 않은 이전의 복사본뿐이다.
+ */
 function mergeLegacy(current: Stored, legacy: Stored): Stored {
-  const merged: Stored = { ...current };
+  const merged: Stored = Object.fromEntries(Object.entries(current).filter(([name, entry]) => entry.copied !== true || Object.hasOwn(legacy, name)));
   for (const [name, { target, password }] of Object.entries(legacy)) {
     const existing = current[name];
     if (existing === undefined || existing.copied === true) merged[name] = { target, password, copied: true };
   }
   return merged;
 }
+
+const withoutCopied = (stored: Stored): Stored =>
+  Object.fromEntries(Object.entries(stored).map(([name, { target, password }]) => [name, { target, password }]));
 
 function parsePasswords(raw: string | null): Stored | null {
   if (raw === null) return {};
@@ -315,6 +322,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
           await orca.secrets.delete(LEGACY_PASSWORDS_KEY);
           vaultPending = false;
           log("예전 보관함 키의 운영 비밀번호를 erp-gg 키로 옮기고 예전 키를 지웠습니다.");
+          await clearCopiedMarks(key);
           return { block: null, notice: null };
         }
         if (again === null) {
@@ -327,6 +335,17 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     } catch (cause) {
       log(`예전 보관함 키를 erp-gg 키로 옮기지 못했습니다(${codeOf(cause)}).`);
       return { block: failed, notice: failed };
+    }
+  }
+
+  /** 이전을 마친 뒤 복사본 표시를 걷어 낸다. 실패해도 예전 키가 없으면 표시는 쓰이지 않는다(다음 이전 때만 읽는다). */
+  async function clearCopiedMarks(key: string): Promise<void> {
+    try {
+      const current = parsePasswords(await orca.secrets.get(key));
+      if (current === null || !Object.values(current).some(({ copied }) => copied === true)) return;
+      await orca.secrets.set(key, JSON.stringify(withoutCopied(current)));
+    } catch (cause) {
+      log(`erp-gg 보관함 키의 복사본 표시를 걷어 내지 못했습니다(${codeOf(cause)}).`);
     }
   }
 
