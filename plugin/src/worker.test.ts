@@ -29,7 +29,7 @@ import { LEGACY_PASSWORDS_KEY, passwordsKey } from "./projects.ts";
 
 const PASSWORDS_KEY = passwordsKey("erp-gg");
 import { prodTargets, stripProdPasswords } from "./settings-format.ts";
-import { buildExport } from "./settings-transfer.ts";
+import { buildExport, importBase } from "./settings-transfer.ts";
 
 const codeOfReply = (reply: SettingsReply) => (reply.ok ? null : reply.code);
 import { fitSnapshot } from "./budget.ts";
@@ -427,6 +427,8 @@ class Harness {
   /** secrets.set이 끝난 직후 한 번 부르는 갈고리(쓴 뒤 확인하기 전에 다른 쪽이 같은 키를 바꾸는 경우) */
   afterSecretSet: ((key: string) => void) | null = null;
   failingSettingSets = 0;
+  /** 다음 settings.get 한 번만 실패시킨다(설정을 읽는 도중 실패하는 경우) */
+  failNextSettingsGet = false;
   /** 이 키의 settings.set은 실패시킨다(그 칸만 못 쓰는 경우) */
   failSettingKey: string | null = null;
   /** settings.set이 끝난 직후 한 번 부르는 갈고리(다른 화면이 그사이 다른 칸을 바꾸는 경우 등) */
@@ -647,7 +649,13 @@ class Harness {
         return main.default({
           ...orca,
           settings: {
-            get: ((key?: string) => (key === undefined ? orca.settings.get() : orca.settings.get(key))) as typeof orca.settings.get,
+            get: ((key?: string) => {
+              if (this.failNextSettingsGet) {
+                this.failNextSettingsGet = false;
+                return Promise.reject(hostError("unavailable", "settings read refused"));
+              }
+              return key === undefined ? orca.settings.get() : orca.settings.get(key);
+            }) as typeof orca.settings.get,
             set: async (key: string, value: JsonValue) => {
               if (this.failingSettingSets-- > 0 || key === this.failSettingKey) throw hostError("action_failed", "settings refused");
               await orca.settings.set(key, value);
@@ -5236,7 +5244,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
 
     async function basesOf(h: Harness, projects: readonly string[], base: Record<string, string> = {}) {
       const current = await h.orca.settings.get();
-      return Object.fromEntries(projects.map((project) => [project, base[project] ?? stripProdPasswords(String(current[`${project}.prodDatabases`] ?? ""))]));
+      return Object.fromEntries(projects.map((project) => [project, base[project] ?? importBase(String(current[`${project}.prodDatabases`] ?? ""))]));
     }
 
     async function importFile(h: Harness, text: string, projects: readonly string[], base: Record<string, string> = {}): Promise<SettingsReply> {
@@ -5353,6 +5361,69 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.match(reply.ok ? "" : reply.message, /erp-gg 운영 DB 접속은 저장했고 erp-ggfac에서 멈췄습니다.*일부 저장됐을 수 있으니/);
       assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
       assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
+    });
+
+    test("288-1 미리보기 기준은 주석 줄을 뺀 항목 글이라, 주석 줄이 든 설정도 그 기준으로 저장하고 원문 기준은 받지 않는다", async () => {
+      const h = importSetup();
+      h.settings["erp-gg.prodDatabases"] = `# 메모 fake-memo-marker | 담당\n${GG}`;
+      await h.start();
+      const stale = await importFile(h, GG_FILE, ["erp-gg"], { "erp-gg": `# 메모 fake-memo-marker | 담당\n${GG}` });
+      assert.equal(codeOfReply(stale), "SETTINGS_CONFLICT", "주석 줄이 든 원문은 기준이 아니다");
+      assert.deepEqual(await importFile(h, GG_FILE, ["erp-gg"]), { ok: true });
+      assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
+    });
+
+    test("288-2 지금 운영 접속에 형식이 틀린 줄이 있으면 지워질 비밀번호를 정할 수 없어 저장하지 않는다", async () => {
+      const h = importSetup();
+      h.settings["erp-gg.prodDatabases"] = `${GG}\nbroken line`;
+      await h.start();
+      const before = await everything(h);
+      const token = await tokenOf(h);
+      const reply = await h.worker.request("runner.importSettings", { token, text: GG_FILE, base: { "erp-gg": importBase(GG)! } }, PANEL);
+      assert.equal(codeOfReply(reply), "SETTINGS_INVALID");
+      assert.match(reply.ok ? "" : reply.message, /erp-gg 운영 DB 접속 4번째 줄의 형식이 .*설정 탭에서 먼저 고친 뒤/);
+      assert.equal(await everything(h), before, "보관함 비밀번호 3개가 그대로다");
+    });
+
+    test("288-3 예전 전역 운영 접속 이전이 충돌 중이면 erp-gg가 든 가져오기는 어느 프로젝트도 저장하지 않는다", async () => {
+      const h = importSetup();
+      h.settings.prodDatabases = "MAIN=prod-legacy.fake.example:1521:DEMO|fake-legacy-user";
+      await h.start();
+      assert.deepEqual((await settle(h)).legacy.conflicts, ["prodDatabases"]);
+      const before = await everything(h);
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "moved-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
+      assert.equal(codeOfReply(reply), "SETTINGS_INVALID");
+      assert.match(reply.ok ? "" : reply.message, /예전 설정을 erp-gg로 옮기는 일이 끝나지 않아 아무것도 저장하지 않았습니다.*설정 탭 위쪽 안내/);
+      assert.equal(await everything(h), before);
+      assert.deepEqual(await importFile(h, fileOf({ "erp-ggfac": JSON.parse(both).projects["erp-ggfac"] }), ["erp-ggfac"]), { ok: true }, "erp-gg가 없는 가져오기는 된다");
+    });
+
+    test("288-3 예전 보관함 키 이전이 끝나지 않았으면 erp-gg가 든 가져오기를 저장하지 않는다", async () => {
+      const h = importSetup();
+      h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ EXTRA: { target: "extra.fake.example:1521:x|fake-x", password: "fake-old-pass" } });
+      h.failingSecretSets = 100;
+      await h.start();
+      assert.match((await settle(h)).legacy.error ?? "", /옮기지 못해/);
+      const before = await everything(h);
+      const reply = await importFile(h, GG_FILE, ["erp-gg"]);
+      assert.match(reply.ok ? "" : reply.message, /예전 설정을 erp-gg로 옮기는 일이 끝나지 않아/);
+      assert.equal(await everything(h), before);
+    });
+
+    test("288-8 두 번째 프로젝트를 쓰기 전 설정 읽기가 실패해도 일부 저장 안내를 돌려주고 설정을 다시 읽는다", async () => {
+      const h = importSetup();
+      await h.start();
+      h.afterSettingSet = async (key) => {
+        if (key === "erp-gg.prodDatabases") h.failNextSettingsGet = true;
+      };
+      const both = fileOf({ ...JSON.parse(GG_FILE).projects, "erp-ggfac": { prodDatabases: [item("CONTROL", "moved-fac.fake.example", 1521, "PROD3", "fake-f")] } });
+      const reply = await importFile(h, both, ["erp-gg", "erp-ggfac"]);
+      assert.equal(codeOfReply(reply), "SETTINGS_WRITE_FAILED");
+      assert.match(reply.ok ? "" : reply.message, /erp-gg 운영 DB 접속은 저장했고 erp-ggfac에서 멈췄습니다.*일부 저장됐을 수 있으니/);
+      assert.equal(await settingOf(h, "prodDatabases"), GG_IMPORTED);
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
+      assert.deepEqual((await h.snapshot()).prodSecrets["erp-gg"].saved, [true, false, false], "저장 뒤 설정을 다시 읽었다");
     });
 
     test("왕복: 내보낸 내용을 그대로 가져오면 운영 접속 항목과 보관함 비밀번호가 그대로다", async () => {

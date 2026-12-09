@@ -34,7 +34,7 @@ import {
   type SettingsValues,
   TOOL_LABELS,
 } from "./settings-format.ts";
-import { parseImport, type ImportedProject } from "./settings-transfer.ts";
+import { importBase, parseImport, type ImportedProject } from "./settings-transfer.ts";
 import type {
   LegacyMigrationView,
   ProdSecretsView,
@@ -189,6 +189,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   const migrationPending = perProject(() => false);
   /** 예전 보관함 키를 erp-gg 키로 아직 옮기지 못했다. 그동안 erp-gg 비밀번호는 바꾸지 않는다. */
   let vaultPending = false;
+  /** 예전 전역 운영 접속 칸이 erp-gg 칸과 충돌하거나 아직 옮기지 못했다. */
+  let legacyProdOpen = false;
   /** 이 worker가 설정 글·보관함에서 본 적 있는 계정·비밀번호. 바꾸거나 지운 값도 남은 기록·로그에서 계속 가린다. */
   const seenSecrets = new Set<string>();
   const remember = (stored: Stored | null) => {
@@ -538,7 +540,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   async function read(): Promise<LoadedSettings> {
     protection = await readProtection();
     const legacySettings = await migrateLegacySettings(await orca.settings.get());
-    const legacyProdOpen = legacySettings.view.conflicts.includes("prodDatabases") || legacySettings.view.pending.includes("prodDatabases");
+    legacyProdOpen = legacySettings.view.conflicts.includes("prodDatabases") || legacySettings.view.pending.includes("prodDatabases");
     const vault = await migrateLegacyVault(legacyProdOpen);
     // 보관함을 쓸 수 없거나 상태를 모르면 읽지도 쓰지도 않는다(평문으로 되돌아가지 않는다).
     for (const project of PROJECTS) passwords[project] = protection === "os-keyring" ? await readPasswords(project) : {};
@@ -750,8 +752,19 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
 
   async function writeImport(projects: readonly ImportedProject[], base: Record<string, string>): Promise<SettingsReply> {
     const current = await orca.settings.get();
+    if (projects.some(({ project }) => project === LEGACY_PROJECT) && (legacyProdOpen || vaultPending)) {
+      return refuse("SETTINGS_INVALID", "예전 설정을 erp-gg로 옮기는 일이 끝나지 않아 아무것도 저장하지 않았습니다. 설정 탭 위쪽 안내를 먼저 해결하세요.");
+    }
     for (const { project, text } of projects) {
-      if (shownValue(project, "prodDatabases", current) !== base[project]) {
+      const raw = textOf(current[settingKey(project, "prodDatabases")]);
+      const currentBase = importBase(raw);
+      if (currentBase === null) {
+        return refuse(
+          "SETTINGS_INVALID",
+          `${project} 운영 DB 접속 ${parseProdSetting(raw).error} 가져오면 지워질 비밀번호를 정할 수 없어 아무것도 저장하지 않았습니다. 설정 탭에서 먼저 고친 뒤 다시 미리보기를 누르세요.`,
+        );
+      }
+      if (currentBase !== base[project]) {
         return refuse("SETTINGS_CONFLICT", `미리보기 뒤 다른 화면에서 ${project} 운영 DB 접속이 바뀌어 아무것도 저장하지 않았습니다. 미리보기를 다시 누르세요.`);
       }
       const problem = validate(project, { prodDatabases: text }, text, {}).prodDatabases;
@@ -759,7 +772,13 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     }
     const done: Project[] = [];
     for (const { project, text } of projects) {
-      const reply = await write({ project, changes: { prodDatabases: text }, base: { prodDatabases: base[project]! }, edits: {}, prodView: null });
+      let reply: SettingsReply;
+      try {
+        reply = await write({ project, changes: { prodDatabases: text }, base: { prodDatabases: shownValue(project, "prodDatabases", current) }, edits: {}, prodView: null });
+      } catch (cause) {
+        log(`${project} 운영 DB 접속을 가져오는 중 설정을 읽거나 쓰지 못했습니다(${codeOf(cause)}).`);
+        reply = refuse("SETTINGS_WRITE_FAILED", `${project} 운영 DB 접속을 저장하지 못했습니다. 일부 저장됐을 수 있으니 설정 탭에서 확인하세요.`);
+      }
       if (!reply.ok) {
         if (done.length === 0) return reply;
         return refuse(
