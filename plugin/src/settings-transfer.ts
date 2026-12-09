@@ -65,7 +65,6 @@ export function importBase(current: string): string | null {
   return parsed.error === null ? composeLines(parsed.entries) : null;
 }
 
-/** importBase를 만들 수 없을 때(지금 운영 접속 형식이 틀림) 알릴 문구. 만들 수 있으면 null이다. */
 export function importBaseProblem(project: Project, current: string): string | null {
   const { error } = parseProdSetting(current);
   return error === null
@@ -121,7 +120,6 @@ function unknownKey(record: Record<string, unknown>, allowed: readonly string[],
   return extra === undefined ? null : `${where(path)}: 알 수 없는 필드(${clip(extra)})가 있습니다.`;
 }
 
-/** 문자열 밖의 괄호 중첩 깊이. 한도를 넘으면 그 자리에서 멈춘다. */
 function nestingTooDeep(raw: string): boolean {
   let depth = 0;
   let inString = false;
@@ -189,7 +187,6 @@ function readProject(project: Project, value: unknown): ImportedProject | string
 
 /**
  * 붙여넣은 설정 파일 내용을 검사한다. 오류 문구에는 자리(프로젝트·칸 이름·항목 번호)만 싣고 값 원문은 싣지 않는다.
- * 검사 순서: 크기 → 중첩 깊이 → JSON → 비밀번호처럼 보이는 필드(이름은 NFKC로 정규화) → 모양·format·version → 프로젝트 → 항목.
  */
 export function parseImport(raw: string): ParsedImport {
   const fail = (error: string, secret = false): ParsedImport => ({ ok: false, error, secret });

@@ -427,7 +427,6 @@ class Harness {
   /** secrets.set이 끝난 직후 한 번 부르는 갈고리(쓴 뒤 확인하기 전에 다른 쪽이 같은 키를 바꾸는 경우) */
   afterSecretSet: ((key: string) => void) | null = null;
   failingSettingSets = 0;
-  /** 다음 settings.get 한 번만 실패시킨다(설정을 읽는 도중 실패하는 경우) */
   failNextSettingsGet = false;
   /** 이 키의 settings.set은 실패시킨다(그 칸만 못 쓰는 경우) */
   failSettingKey: string | null = null;

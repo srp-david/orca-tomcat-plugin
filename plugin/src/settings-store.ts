@@ -189,7 +189,6 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   const migrationPending = perProject(() => false);
   /** 예전 보관함 키를 erp-gg 키로 아직 옮기지 못했다. 그동안 erp-gg 비밀번호는 바꾸지 않는다. */
   let vaultPending = false;
-  /** 예전 전역 운영 접속 칸이 erp-gg 칸과 충돌하거나 아직 옮기지 못했다. */
   let legacyProdOpen = false;
   /** 이 worker가 설정 글·보관함에서 본 적 있는 계정·비밀번호. 바꾸거나 지운 값도 남은 기록·로그에서 계속 가린다. */
   const seenSecrets = new Set<string>();
