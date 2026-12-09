@@ -81,7 +81,7 @@ type Path = readonly (string | number)[];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 const clip = (key: string): string => {
-  const plain = key.replace(/[\u0000-\u001f\u007f]/g, "?");
+  const plain = key.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "?");
   return plain.length > 40 ? `${plain.slice(0, 40)}…` : plain;
 };
 

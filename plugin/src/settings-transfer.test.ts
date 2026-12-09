@@ -327,6 +327,20 @@ describe("검토 지적 수정(288)", () => {
     assert.equal(nested.includes(long), false);
   });
 
+  test("오류 문구에 싣는 이름에서 유니코드 제어·서식·줄 구분 문자를 없앤다", () => {
+    const marks = ["\u0085", "\u200b", "\u202e", "\u2028"];
+    const name = `x${marks.join("y")}z`;
+    const errors = [
+      errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ [name]: "x" })] } })),
+      errorOf(JSON.stringify({ [name]: { password: "fake-secret-value" }, format: "orca-tomcat-runner.settings", version: 1, projects: {} })),
+      errorOf(fileOf({ [name]: { prodDatabases: [entry()] } })),
+    ];
+    assert.match(errors[0], /알 수 없는 필드/);
+    assert.match(errors[1], /비밀번호처럼 보이는 필드/);
+    assert.match(errors[2], /알 수 없는 프로젝트/);
+    for (const error of errors) for (const mark of marks) assert.equal(error.includes(mark), false, `U+${mark.codePointAt(0)!.toString(16)}: ${error}`);
+  });
+
   test("288-7 전각 영문·분해형 한글 비밀번호 필드 이름도 비밀번호 전용 안내를 받는다", () => {
     for (const key of ["ｐａｓｓｗｏｒｄ", "비밀번호".normalize("NFD"), "ＰＷ"]) {
       const error = errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ [key]: "fake-secret-value" })] } }));
