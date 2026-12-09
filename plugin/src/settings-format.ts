@@ -11,8 +11,23 @@ const PROD_LINE = /^([^=]+)=([^:=\s]+):(\d{1,5}):([^:=\s|]+)\|([^|\s]+)(?:\|(.+)
 const HOST = /^[A-Za-z0-9._-]+$/;
 const SID = /^[A-Za-z0-9_$#]+$/;
 const JNDI_NAME = /^[A-Za-z][\w/-]{0,63}$/;
+const USERNAME = /^[^|\s]+$/;
 
 export const PROD_FORMAT = "JNDI이름=host:port:SID|계정";
+
+/** 운영 접속 한 건의 칸(비밀번호 없음). 설정 내보내기 파일의 항목 모양이기도 하다. */
+export type ProdEntry = { name: string; host: string; port: number; sid: string; username: string };
+export type ProdField = keyof ProdEntry;
+
+/** 형식이 틀린 첫 칸. 운영 줄 검사(parseProdSetting)와 같은 규칙이다. */
+export function prodFieldProblem({ name, host, port, sid, username }: ProdEntry): ProdField | null {
+  if (!JNDI_NAME.test(name)) return "name";
+  if (!HOST.test(host)) return "host";
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return "port";
+  if (!SID.test(sid)) return "sid";
+  if (!USERNAME.test(username)) return "username";
+  return null;
+}
 
 export type ProdLine = {
   name: string;
@@ -41,18 +56,10 @@ function prodLines(text: string): Numbered[] {
 function parseProdLine(line: string, number: number): ProdLine | null {
   // 새 형식은 계정에서 끝나므로, 줄 끝 공백이 붙은 새 형식도 받는다. 예전 형식은 줄 끝 공백까지 비밀번호다.
   const [, rawName, host, port, sid, username, password] = PROD_LINE.exec(line) ?? PROD_LINE.exec(line.trimEnd()) ?? [];
-  const name = rawName?.trim() ?? "";
-  const valid =
-    JNDI_NAME.test(name) &&
-    host !== undefined &&
-    HOST.test(host) &&
-    Number(port) >= 1 &&
-    Number(port) <= 65535 &&
-    sid !== undefined &&
-    SID.test(sid) &&
-    username !== undefined;
-  if (!valid) return null;
-  return { name, host: host!, port: Number(port), sid: sid!, username: username!, password: password ?? null, line: number };
+  if (rawName === undefined || host === undefined || sid === undefined || username === undefined) return null;
+  const entry = { name: rawName.trim(), host, port: Number(port), sid, username };
+  if (prodFieldProblem(entry) !== null) return null;
+  return { ...entry, password: password ?? null, line: number };
 }
 
 /** 오류 문구에는 줄 번호만 싣고 줄 내용(호스트·계정)은 옮기지 않는다. */
