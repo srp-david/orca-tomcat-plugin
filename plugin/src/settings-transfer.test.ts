@@ -288,6 +288,45 @@ describe("검토 지적 수정(288)", () => {
     assert.match(errorOf(`{"a":"[[[[[[[[[[","format":"orca-tomcat-runner.settings"}`), /^지원하지 않는 version/, "문자열 안의 괄호는 세지 않는다");
   });
 
+  test("재검토 288-4 원문은 한도 안이어도 정리한 글이 한도를 넘으면 거절한다", () => {
+    const entries = (count: number) => Array.from({ length: count }, (_, index) => entry({ name: `N${index}`, port: 10000 }));
+    let count = 1;
+    while (fileOf({ "erp-gg": { prodDatabases: entries(count) } }).length <= IMPORT_LIMIT_BYTES) count++;
+    const raw = fileOf({ "erp-gg": { prodDatabases: entries(count) } }).replaceAll('"port":10000', '"port":1e4');
+    assert.ok(raw.length <= IMPORT_LIMIT_BYTES, "포트를 지수 표기로 적어 원문은 한도 안이다");
+    assert.match(errorOf(raw), /^붙여넣은 내용을 정리하면 64 KiB를 넘어 읽지 않았습니다/);
+  });
+
+  test("재검토 288-4 parseImport가 돌려준 정규 글은 다시 넣어도 통과하고 같은 글이 된다", () => {
+    const below = (count: number) => fileOf({ "erp-gg": { prodDatabases: Array.from({ length: count }, (_, index) => entry({ name: `N${index}` })) } });
+    let count = 1;
+    while (below(count + 1).length <= IMPORT_LIMIT_BYTES) count++;
+    const inputs = [
+      JSON.stringify(JSON.parse(fileOf({ "erp-gg": { prodDatabases: [entry()] }, "erp-ggfac": { prodDatabases: [entry({ name: "CONTROL" })] } })), null, 2),
+      `{"format":"orca-tomcat-runner.settings","version":1,"projects":{"erp-gg":{"prodDatabases":[]}},"projects":{"erp-gg":{"prodDatabases":[${JSON.stringify(entry())}]}}}`,
+      fileOf({ "erp-gg": { prodDatabases: [entry({ port: 10000 })] } }).replace('"port":10000', '"port":1e4'),
+      below(count),
+    ];
+    for (const input of inputs) {
+      const first = parseImport(input);
+      assert.ok(first.ok, input.slice(0, 60));
+      const again = parseImport(first.ok ? first.text : "");
+      assert.ok(again.ok && first.ok && again.text === first.text, input.slice(0, 60));
+    }
+  });
+
+  test("재검토 288-5 위치로 쓰이는 알 수 없는 이름도 40자로 자른다", () => {
+    const long = `x${"unknown-top-field-".repeat(4)}`.padEnd(73, "y");
+    assert.equal(long.length, 73);
+    const error = errorOf(JSON.stringify({ [long]: { password: "fake-secret-value" }, format: "orca-tomcat-runner.settings", version: 1, projects: {} }));
+    assert.match(error, /비밀번호처럼 보이는 필드/);
+    assert.equal(error.includes(long), false, "73자 이름 전체를 싣지 않는다");
+    assert.ok(error.includes(`${long.slice(0, 40)}…`));
+    assert.equal(error.includes("fake-secret-value"), false);
+    const nested = errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ [long]: "x" })] } }));
+    assert.equal(nested.includes(long), false);
+  });
+
   test("288-7 전각 영문·분해형 한글 비밀번호 필드 이름도 비밀번호 전용 안내를 받는다", () => {
     for (const key of ["ｐａｓｓｗｏｒｄ", "비밀번호".normalize("NFD"), "ＰＷ"]) {
       const error = errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ [key]: "fake-secret-value" })] } }));

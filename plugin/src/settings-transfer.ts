@@ -86,15 +86,15 @@ const clip = (key: string): string => {
 };
 
 function where(path: Path): string {
-  const [top, project, list, index, ...rest] = path;
+  const [top, project, list, index, ...rest] = path.map((part) => (typeof part === "number" ? part : clip(part)));
   if (top === undefined) return "파일 맨 위";
   if (project === undefined) return String(top);
-  const head = top === "projects" ? clip(String(project)) : [top, project].map(String).join(".");
+  const head = top === "projects" ? String(project) : `${top}.${project}`;
   if (list === undefined) return head;
-  const listed = list === "prodDatabases" ? `${head} 운영 DB 접속` : `${head} ${clip(String(list))}`;
+  const listed = list === "prodDatabases" ? `${head} 운영 DB 접속` : `${head} ${list}`;
   if (index === undefined) return listed;
-  const item = typeof index === "number" ? `${listed} ${index + 1}번째 항목` : `${listed} ${clip(String(index))}`;
-  return [item, ...rest.map((part) => clip(String(part)))].join(" ");
+  const item = typeof index === "number" ? `${listed} ${index + 1}번째 항목` : `${listed} ${index}`;
+  return [item, ...rest].join(" ");
 }
 
 function secretKey(value: unknown, path: Path): string | null {
@@ -219,6 +219,8 @@ export function parseImport(raw: string): ParsedImport {
     projects.push(read);
   }
   const text = fileJson(Object.fromEntries(projects.map(({ project, entries }) => [project, { prodDatabases: entries }])));
+  // 숫자 표기를 고쳐 쓰면 원문보다 길어질 수 있다. 정규 글도 이 검사를 다시 통과해야 기억하고 보낼 수 있다.
+  if (utf8Bytes(text) > IMPORT_LIMIT_BYTES) return fail("붙여넣은 내용을 정리하면 64 KiB를 넘어 읽지 않았습니다. 프로젝트를 하나씩 골라 나눠 내보낸 파일을 붙여넣으세요.");
   return { ok: true, projects, text };
 }
 
