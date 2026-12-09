@@ -561,7 +561,7 @@ async function confirmImport(shown: Project): Promise<void> {
   if (pending === null || read(saving)) return;
   set(saving, true);
   await armSettings(
-    "import",
+    "transfer",
     (token) => submitImport(token, pending, shown),
     (message) => {
       set(saving, false);

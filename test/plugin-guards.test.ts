@@ -29,7 +29,8 @@ const manifest = JSON.parse(
 ) as Record<string, any>;
 
 const WORKER_METHODS = new Set(["workspace.readContext", "workspace.list", "statusBar.update", "secrets.protection"]);
-const PANEL_METHODS = new Set(["shell.openExternal"]);
+/** files.saveAs는 설정 내보내기 파일을 Orca 저장 창에 넘길 때만 쓴다(플러그인은 저장 경로를 모른다). */
+const PANEL_METHODS = new Set(["shell.openExternal", "files.saveAs"]);
 
 function refusedHostCalls(text: string, allowed: ReadonlySet<string>): string[] {
   const calls = [...text.matchAll(/\bhost\s*(?:\?\.|\.)\s*call\s*(?:<[^>]*>)?\s*\(\s*(?:(["'`])([^"'`]*)\1)?/g)];
@@ -168,7 +169,7 @@ test("DB 설정은 프로젝트마다 운영 접속 하나(여러 줄)이고 개
 
 test("worker와 패널은 허용 목록의 host 메서드만 부른다", () => {
   assert.deepEqual(refusedHostCalls('orca.host.call("workspace.open", {})', WORKER_METHODS), ["workspace.open"]);
-  assert.deepEqual(refusedHostCalls("host.call('files.saveAs', {})", PANEL_METHODS), ["files.saveAs"]);
+  assert.deepEqual(refusedHostCalls("host.call('notifications.show', {})", PANEL_METHODS), ["notifications.show"]);
   assert.equal(refusedHostCalls("host.call(method)", WORKER_METHODS).length, 1);
   assert.equal(refusedHostCalls('host["call"]("workspace.open")', WORKER_METHODS).length, 1);
   assert.equal(refusedHostCalls("const call = orca.host.call;", WORKER_METHODS).length, 1);

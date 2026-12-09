@@ -19,8 +19,15 @@ export const SETTINGS_FILE_VERSION = 1;
 /** 붙여넣은 내용은 신뢰하지 않는다. 이보다 크면(UTF-8 바이트) 읽지 않는다. */
 export const IMPORT_LIMIT_BYTES = 64 * 1024;
 
-const ENTRY_FIELDS: readonly ProdField[] = ["name", "host", "port", "sid", "username"];
-const FIELD_NAMES: Record<ProdField, string> = { name: "JNDI 이름", host: "호스트", port: "포트", sid: "SID", username: "계정" };
+/** 항목의 칸(이 순서로 검사한다)과 오류 문구에 쓰는 이름 */
+const FIELD_NAMES = new Map<ProdField, string>([
+  ["name", "JNDI 이름"],
+  ["host", "호스트"],
+  ["port", "포트"],
+  ["sid", "SID"],
+  ["username", "계정"],
+]);
+const ENTRY_FIELDS: readonly ProdField[] = [...FIELD_NAMES.keys()];
 const SECRET_KEY = /password|passwd|passphrase|pwd|secret|token|credential|비밀번호|암호/i;
 const SECRET_WORD = /(^|[^a-z])pw([^a-z]|$)/i;
 const NO_PASSWORDS = "비밀번호는 파일에 넣지 않습니다. 각자 설정 탭에서 입력하세요.";
@@ -110,7 +117,7 @@ function readEntry(item: unknown, path: Path): ProdEntry | string {
   const unknown = unknownKey(item, ENTRY_FIELDS, path);
   if (unknown !== null) return unknown;
   for (const field of ENTRY_FIELDS) {
-    const label = `${FIELD_NAMES[field]}(${field})`;
+    const label = `${FIELD_NAMES.get(field)}(${field})`;
     if (!(field in item)) return `${at}에 ${label} 칸이 없습니다.`;
     if (field === "port" ? typeof item[field] !== "number" : typeof item[field] !== "string") {
       return field === "port" ? `${at}의 ${label}는 정수여야 합니다.` : `${at}의 ${label}은(는) 문자열이어야 합니다.`;
@@ -120,7 +127,7 @@ function readEntry(item: unknown, path: Path): ProdEntry | string {
   // 기존 줄 검사로 거른다: 칸에 끼워 넣은 `|` 뒤 값은 예전 형식 비밀번호로 본다.
   if (inlinePasswordLine(composeLines([entry])) !== null) return `${at}: 비밀번호처럼 보이는 값(| 뒤 값)이 있어 읽지 않았습니다. ${NO_PASSWORDS}`;
   const bad = prodFieldProblem(entry);
-  if (bad !== null) return `${at}의 ${FIELD_NAMES[bad]}(${bad}) 형식이 틀렸습니다.`;
+  if (bad !== null) return `${at}의 ${FIELD_NAMES.get(bad)}(${bad}) 형식이 틀렸습니다.`;
   return { name: entry.name, host: entry.host, port: entry.port, sid: entry.sid, username: entry.username };
 }
 

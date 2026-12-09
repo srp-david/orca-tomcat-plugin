@@ -137,7 +137,7 @@ describe("설정 가져오기 내용 검사", () => {
       assert.match(error, /^erp-gg 운영 DB 접속 1번째 항목: 비밀번호처럼 보이는 필드\(.+\)가 있어 읽지 않았습니다\. 비밀번호는 파일에 넣지 않습니다\. 각자 설정 탭에서 입력하세요\.$/, key);
       assert.equal(error.includes("fake-secret-value"), false, key);
     }
-    assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry()] } }, { password: "x" })), /^파일 맨 위: 비밀번호처럼 보이는 필드\(password\)/);
+    assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry()] } }, { password: "fake-x" })), /^파일 맨 위: 비밀번호처럼 보이는 필드\(password\)/);
     assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry({ host: { secret: "x" } })] } })), /^erp-gg 운영 DB 접속 1번째 항목 host: 비밀번호처럼 보이는 필드\(secret\)/);
     assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry()] }, "erp-x": { token: "x" } })), /비밀번호처럼 보이는 필드\(token\)/, "알 수 없는 프로젝트 안도 먼저 본다");
   });
