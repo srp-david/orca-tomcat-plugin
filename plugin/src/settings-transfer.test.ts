@@ -160,8 +160,8 @@ describe("설정 가져오기 내용 검사", () => {
     const cases: [Record<string, unknown>, RegExp][] = [
       [{ name: "1BAD" }, /2번째 항목의 JNDI 이름\(name\) 형식이 틀렸습니다/],
       [{ name: " HYPERTEXERP" }, /2번째 항목의 JNDI 이름\(name\) 형식이 틀렸습니다/],
-      [{ host: "fake db.example" }, /2번째 항목의 호스트\(host\) 형식이 틀렸습니다/],
-      [{ host: "fake-db.example:1521" }, /2번째 항목의 호스트\(host\) 형식이 틀렸습니다/],
+      [{ host: "fake db.fake.example" }, /2번째 항목의 호스트\(host\) 형식이 틀렸습니다/],
+      [{ host: "fake-db.fake.example:1521" }, /2번째 항목의 호스트\(host\) 형식이 틀렸습니다/],
       [{ port: 70000 }, /2번째 항목의 포트\(port\) 형식이 틀렸습니다/],
       [{ port: 1521.5 }, /2번째 항목의 포트\(port\) 형식이 틀렸습니다/],
       [{ port: "1521" }, /2번째 항목의 포트\(port\)는 정수여야 합니다/],
