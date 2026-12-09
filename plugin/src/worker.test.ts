@@ -5478,7 +5478,6 @@ describe("예전 개발 DB 허용 목록 설정 비우기", () => {
     h.focused = h.addWorkspace(dir);
     h.settings["erp-gg.prodDatabases"] = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
     for (const key of DEV_KEYS) h.settings[key] = LEFTOVER;
-    // 지난 오류 문장에 예전 개발 목록의 호스트가 남아 있다.
     h.writeState(h.state(dir, { status: "failed", lastError: { code: "CONTEXT_FAILED", message: "connect legacy-dev.fake.example failed" } }));
     return { h, dir };
   }

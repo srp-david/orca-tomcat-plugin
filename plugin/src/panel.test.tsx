@@ -402,7 +402,6 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
   });
 
   test("예전 개발 DB 허용 목록 안내는 어느 상태에서도 뜨지 않는다", async () => {
-    // 예전 worker가 보내던 표시 데이터(남은 설정 키·파일)가 와도 안내를 그리지 않는다.
     const leftover = scenarios["db-unverified"];
     const old = {
       ...leftover,

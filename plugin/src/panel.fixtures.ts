@@ -372,7 +372,6 @@ export const scenarios = {
     selected: selectedOf(erp(null), preflightOf({ warnings: [PROD_LIST_EMPTY_WARNING] }), ENV_READY),
     dbGuard: { prodListEmpty: true },
   }),
-  /** 판정할 수 없는 접속이 하나 있다. */
   "db-unverified": snapshot({
     active: erp(null),
     selected: selectedOf(

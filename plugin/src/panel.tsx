@@ -1577,7 +1577,6 @@ function toggle(project: Project, section: string, open: boolean): void {
   set(sectionOpen, { ...read(sectionOpen), [`${project}:${section}`]: open });
 }
 
-/** 설정 탭 위쪽의 DB 가드 안내. 모든 프로젝트 운영 접속이 비었으면 운영 DB 차단을 할 수 없다는 경고를 보인다. */
 function DbGuardNotice({ state }: { state: RunnerSnapshot }) {
   if (!state.dbGuard.prodListEmpty) return null;
   return (

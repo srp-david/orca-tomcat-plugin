@@ -310,7 +310,6 @@ test("worker 가림은 운영 설정과 남은 예전 개발 목록(설정·팀 
       // 탭이 든 비밀번호: 탭을 공백으로 바꾸기 전에 가린다. 잘리는 경계에 걸려도 원문이 이미 가려져 있다.
       assert.equal(clampText("rejected fake\tpass", 1024), "rejected ***");
       assert.equal(clampText(`${"x".repeat(20)}acctprod`, 24).includes("acct"), false);
-      // 남은 예전 개발 목록 파일은 패널에 싣지 않는다.
       const env = { paths: [], ignoredDevLists: ["allowed-dev-databases.json" as const], prodCount: null, prodFingerprints: 0 };
       assert.equal("ignored" in environmentView(env), false);
     } finally {
