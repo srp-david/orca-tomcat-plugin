@@ -16,7 +16,10 @@ import {
   type PendingAction,
   type ProdArmed,
   type ProdConfirmation,
+  type RemoveArmed,
+  type RemoveConfirmation,
   type RunnerSnapshot,
+  formatBytes,
 } from "./protocol.ts";
 import type { TrackedInstance } from "./state-reader.ts";
 
@@ -24,6 +27,9 @@ export interface Actions {
   start(input: unknown): Promise<ActionReply>;
   restart(input: unknown): Promise<ActionReply>;
   armProd(input: unknown): Promise<ProdConfirmation | ActionReply>;
+  /** panelId는 요청한 패널(요청 context의 panel.id)이다. 확인 토큰은 그 패널에만 보내고 그 패널의 요청에만 쓴다. */
+  armRemove(input: unknown, panelId: string): Promise<RemoveConfirmation | ActionReply>;
+  remove(input: unknown, panelId: string): Promise<ActionReply>;
   sync(input: unknown): Promise<ActionReply>;
   stop(input: unknown): Promise<ActionReply>;
   selectWorkspace(input: unknown): Promise<ActionReply | RunnerSnapshot>;
@@ -38,6 +44,10 @@ export interface ActionsInput {
   refreshWorkspaceAndStates(): Promise<RunnerSnapshot>;
   inspectOnDisk(id: string): Promise<Inspection>;
   find(workspaceKey: string): TrackedInstance | null;
+  /** 정리 대상으로 잰 인스턴스 폴더 용량. 아직 재지 못했으면 null이다. */
+  sizeOf(view: TrackedInstance): number | null;
+  /** 정리 대상인데 폴더를 재지 못했다. */
+  sizeUnknownOf(view: TrackedInstance): boolean;
   workspaceOf(scope: Scope): Workspace | null;
   takeTicket(scope: Scope): Ticket;
   selectWorkspace(workspaceKey: string): Promise<RunnerSnapshot | null>;
@@ -48,6 +58,22 @@ export interface ActionsInput {
   knownHosts?(): readonly string[];
   /** 운영 기동 확인 토큰을 열린 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
   announceProd(armed: ProdArmed): void;
+  /** 인스턴스 폴더 정리 확인 토큰을 1단계를 요청한 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
+  announceRemove(armed: RemoveArmed, panelId: string): void;
+}
+
+/** 인스턴스 폴더 정리 확인은 1단계 뒤 이 시간 안에, 한 번만 쓸 수 있다. */
+export const REMOVE_CONFIRM_SECONDS = 60;
+
+interface RemoveTicket {
+  token: string;
+  /** 1단계를 요청하고 토큰을 받은 패널. 다른 패널의 요청에는 쓰지 못한다. */
+  panelId: string;
+  workspaceKey: string;
+  instanceUuid: string;
+  expiresAt: number;
+  /** 성공 알림에 쓸 이름과 용량. 지운 뒤에는 기록이 없어 확인할 때 정해 둔다. */
+  label: string;
 }
 
 /** 운영 기동 확인은 1단계 뒤 이 시간 안에, 한 번만 쓸 수 있다. */
@@ -69,8 +95,9 @@ const ALLOWED: Record<ActionKind, readonly Control[]> = {
   stop: ["serve", "stop-only"],
   restart: ["serve", "stop-only"],
   sync: ["serve"],
+  remove: ["start"],
 };
-const LABELS: Record<ActionKind, string> = { start: "기동", stop: "중지", restart: "재시작", sync: "동기화" };
+const LABELS: Record<ActionKind, string> = { start: "기동", stop: "중지", restart: "재시작", sync: "동기화", remove: "정리" };
 
 const refuse = (code: string, message: string): ActionReply => ({ ok: false, code, message });
 const INVALID = refuse("INVALID_INPUT", "요청 형식이 올바르지 않습니다.");
@@ -86,6 +113,17 @@ const PROD_LIST_CHANGED = refuse(
   "PROD_LIST_CHANGED",
   "확인한 뒤 운영 DB 접속 설정이 바뀌어 실행하지 않았습니다. 패널에서 운영 DB 기동을 다시 눌러 확인하세요.",
 );
+const NOT_CLEANABLE = refuse(
+  "NOT_CLEANABLE",
+  "작업트리가 없고 중지된 인스턴스만 정리할 수 있습니다. 새 상태를 확인한 뒤 다시 누르세요.",
+);
+const REMOVE_UNCONFIRMED = refuse(
+  "REMOVE_UNCONFIRMED",
+  "정리 확인이 없거나 시간이 지났습니다. 목록의 정리 버튼을 다시 눌러 확인하세요.",
+);
+/** 정리를 모르는 이전 CLI는 remove를 INVALID_ARGUMENT로 거절한다. 플러그인은 그 밖의 인자 오류를 만들지 않는다. */
+const REMOVE_CLI_MISMATCH =
+  "설정의 CLI가 인스턴스 정리(remove)를 모르는 이전 버전이라 지우지 않았습니다. 설정의 CLI 경로(cliPath)를 이 저장소의 최신 CLI로 바꾸세요.";
 const PROD_INSTANCE = refuse(
   "PROD_INSTANCE",
   "운영 DB로 뜬 인스턴스입니다. 동기화할 수 없고, 재시작은 패널의 운영 DB 재시작 확인으로만 됩니다.",
@@ -106,6 +144,7 @@ export function createActions(input: ActionsInput): Actions {
   const { client, refreshStates, refreshWorkspaceAndStates, inspectOnDisk, find, workspaceOf, takeTicket } = input;
   const pending = new Map<string, PendingAction>();
   const prodTickets = new Map<string, ProdTicket>();
+  const removeTickets = new Map<string, RemoveTicket>();
 
   /** 확인은 한 번만 쓴다. 맞지 않거나 지났으면 지우고 거절한다. 맞으면 확인한 운영 목록을 돌려준다. */
   function consumeProd(token: unknown, workspaceKey: string, kind: ProdKind, instanceUuid: string | null): ActionReply | string {
@@ -130,6 +169,7 @@ export function createActions(input: ActionsInput): Actions {
     instance: TrackedInstance | null,
     command: RunnerCommand,
     prodDatabases: string | null = null,
+    successNotice: string | null = null,
   ): ActionReply {
     const control = controlOf(instance, pending.has(workspaceKey));
     if (control === "busy") return refuse("BUSY", "이 워크트리의 다른 명령이 아직 끝나지 않았습니다.");
@@ -143,7 +183,7 @@ export function createActions(input: ActionsInput): Actions {
     const action: PendingAction = { actionId: randomUUID(), kind, workspaceKey };
     pending.set(workspaceKey, action);
     notices.delete(workspaceKey);
-    void launched.exit.then((exit) => finish(action, workspacePath, instance?.updatedAt ?? null, exit));
+    void launched.exit.then((exit) => finish(action, workspacePath, instance?.updatedAt ?? null, exit, successNotice));
     void refreshStates();
     return { ok: true, accepted: true, actionId: action.actionId };
   }
@@ -153,13 +193,14 @@ export function createActions(input: ActionsInput): Actions {
     workspacePath: string,
     updatedAtBefore: string | null,
     exit: RunnerExit,
+    successNotice: string | null,
   ): Promise<void> {
     if (disposed) return;
     await refreshStates();
     if (disposed) return;
     const instance = find(action.workspaceKey);
     const recorded = instance !== null && instance.lastError !== null && instance.updatedAt !== updatedAtBefore;
-    const result = describeExit(action.kind, workspacePath, exit, recorded);
+    const result = describeExit(action.kind, workspacePath, exit, recorded, successNotice);
     pending.delete(action.workspaceKey);
     if (result !== null) notices.set(action.workspaceKey, { ...action, ...result });
     await refreshStates();
@@ -221,6 +262,71 @@ export function createActions(input: ActionsInput): Actions {
       },
       prod?.databases ?? null,
     );
+  }
+
+  type Removable = Extract<Inspection, { kind: "ok" }>;
+
+  /** 디스크의 지금 기록이 패널이 본 인스턴스이고 정리 대상인지 본다. 아니면 거절할 답을 준다. */
+  async function removable(target: ActionTarget): Promise<Removable | ActionReply> {
+    await refreshWorkspaceAndStates();
+    const inspection = await inspectOnDisk(target.instanceId);
+    if (inspection.kind === "unreadable") return UNREADABLE;
+    if (inspection.kind !== "ok") return STALE;
+    const { view } = inspection;
+    if (view.instanceUuid !== target.instanceUuid || view.workspaceKey !== target.workspaceKey) return STALE;
+    if (!view.cleanupCandidate || controlOf(view, pending.has(view.workspaceKey)) !== "start") return NOT_CLEANABLE;
+    return inspection;
+  }
+
+  async function armRemove(request: unknown, panelId: string): Promise<RemoveConfirmation | ActionReply> {
+    const target = parseTarget(request);
+    if (target === null || !isRecord(request) || typeof request.requestId !== "string" || !/^[\w-]{1,64}$/.test(request.requestId)) {
+      return INVALID;
+    }
+    // 패널을 알 수 없으면 토큰을 모든 패널에 보내게 되므로 만들지 않는다.
+    if (typeof panelId !== "string" || panelId === "") return INVALID;
+    const { requestId } = request;
+    const checked = await removable(target);
+    if (!("view" in checked)) return checked;
+    const { view } = checked;
+    const sizeBytes = input.sizeOf(view);
+    const token = randomUUID();
+    const label = `${view.workspaceName}${sizeBytes === null ? "" : `(${formatBytes(sizeBytes)})`}`;
+    removeTickets.set(target.instanceId, {
+      token,
+      panelId,
+      workspaceKey: target.workspaceKey,
+      instanceUuid: target.instanceUuid,
+      expiresAt: input.now() + REMOVE_CONFIRM_SECONDS * 1_000,
+      label,
+    });
+    input.announceRemove({
+      ...target,
+      requestId,
+      token,
+      workspaceName: view.workspaceName,
+      displayPath: view.displayPath,
+      sizeBytes,
+      sizeUnknown: input.sizeUnknownOf(view),
+      prodDatabase: view.prodDatabase,
+      expiresInSeconds: REMOVE_CONFIRM_SECONDS,
+    }, panelId);
+    return { ok: true, expiresInSeconds: REMOVE_CONFIRM_SECONDS };
+  }
+
+  /** 확인은 한 번만 쓴다. 맞지 않거나 지났으면 지우고 거절한다. 맞으면 성공 알림에 쓸 이름을 돌려준다. */
+  function consumeRemove(token: unknown, target: ActionTarget, panelId: string): string | null {
+    const ticket = removeTickets.get(target.instanceId);
+    removeTickets.delete(target.instanceId);
+    const valid =
+      ticket !== undefined &&
+      typeof token === "string" &&
+      ticket.token === token &&
+      ticket.panelId === panelId &&
+      ticket.workspaceKey === target.workspaceKey &&
+      ticket.instanceUuid === target.instanceUuid &&
+      input.now() <= ticket.expiresAt;
+    return valid ? ticket.label : null;
   }
 
   async function armProd(request: unknown): Promise<ProdConfirmation | ActionReply> {
@@ -286,6 +392,19 @@ export function createActions(input: ActionsInput): Actions {
       return onInstance("restart", target, "selected", ticket, confirmed);
     },
     armProd,
+    armRemove,
+    async remove(request, panelId) {
+      const target = parseTarget(request);
+      if (target === null) return INVALID;
+      const label = consumeRemove(isRecord(request) ? request.removeToken : undefined, target, panelId);
+      if (label === null) return REMOVE_UNCONFIRMED;
+      const checked = await removable(target);
+      if (!("view" in checked)) return checked;
+      if (!checked.isUnchanged()) return STALE;
+      const { view } = checked;
+      const command: RunnerCommand = { kind: "remove", instanceId: view.id, instanceUuid: view.instanceUuid };
+      return launch("remove", view, view, command, null, `${label} 인스턴스 폴더를 지웠습니다.`);
+    },
     async sync(request) {
       const ticket = takeTicket("selected");
       const target = parseTarget(request);
@@ -337,6 +456,7 @@ function describeExit(
   workspacePath: string,
   { code, stdout, spawnError }: RunnerExit,
   recorded: boolean,
+  successNotice: string | null,
 ): Pick<ActionNotice, "tone" | "message"> | null {
   if (spawnError !== null) return { tone: "danger", message: `${LABELS[kind]} 명령을 실행하지 못했습니다: ${clampText(spawnError, MAX_MESSAGE_BYTES)}` };
   if (kind === "start" || kind === "restart") {
@@ -354,8 +474,11 @@ function describeExit(
   }
   const envelope = parseEnvelope(stdout);
   if (envelope === null) return { tone: "danger", message: `${LABELS[kind]} 결과를 읽지 못했습니다(종료 코드 ${code ?? "없음"}).` };
-  if (!envelope.ok && envelope.error.code === "INVALID_ARGUMENT") return { tone: "danger", message: CLI_MISMATCH };
+  if (!envelope.ok && envelope.error.code === "INVALID_ARGUMENT") {
+    return { tone: "danger", message: kind === "remove" ? REMOVE_CLI_MISMATCH : CLI_MISMATCH };
+  }
   if (!envelope.ok) return { tone: "danger", message: `${clampText(envelope.error.message, MAX_MESSAGE_BYTES)} (${envelope.error.code})` };
+  if (successNotice !== null) return { tone: "success", message: successNotice };
   if (!("copied" in envelope.data)) return null;
   const { copied, skipped, removed } = envelope.data;
   return { tone: "success", message: `복사 ${copied} · 건너뜀 ${skipped} · 정리 ${removed}` };

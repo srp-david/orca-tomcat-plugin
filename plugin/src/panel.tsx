@@ -27,6 +27,7 @@ import {
 import type { Phase } from "./contract.ts";
 import {
   controlOf,
+  formatBytes,
   isActive,
   openableUrlOf,
   type ActionNotice,
@@ -35,11 +36,13 @@ import {
   type ActiveWorkspace,
   type DbPreflightStatus,
   type CardInstance,
+  type CleanupTotals,
   type EnvironmentView,
   type InstanceCore,
   type InstanceSummary,
   type PendingAction,
   type ProdAllowlistView,
+  type RemoveArmed,
   type RunnerSnapshot,
   type SelectedWorkspace,
 } from "./protocol.ts";
@@ -58,6 +61,11 @@ const armedProd = atom<ArmedProd | null>(null);
 /** 이 패널이 1단계를 눌러 기다리는 요청. 다른 패널·외부 요청이 만든 확인은 보이지 않는다. */
 let awaitingArm: string | null = null;
 let armCounter = 0;
+
+type ArmedRemove = Omit<RemoveArmed, "requestId" | "expiresInSeconds">;
+/** 인스턴스 폴더 정리의 확인 단계. worker가 이 패널이 기다리는 요청에만 보낸 토큰이 들어 있다. */
+const armedRemove = atom<ArmedRemove | null>(null);
+let awaitingRemove: string | null = null;
 
 let visible: ReadonlyAtom<boolean>;
 let visibility = createVisibilityReporter();
@@ -171,6 +179,12 @@ export function setup(ctx: PanelContext): () => void {
       if (awaitingArm === null || requestId !== awaitingArm) return;
       awaitingArm = null;
       set(armedProd, { workspaceKey, kind, instanceUuid, token, targets });
+    }),
+    plugin.on("runner.removeArmed", ({ requestId, expiresInSeconds: _expires, ...armed }) => {
+      if (awaitingRemove === null || requestId !== awaitingRemove) return;
+      awaitingRemove = null;
+      disarm();
+      set(armedRemove, armed);
     }),
   );
   void load("runner.snapshot");
@@ -425,6 +439,7 @@ const PENDING_LABELS: Record<PendingAction["kind"], string> = {
   restart: "재시작하는 중",
   stop: "중지하는 중",
   sync: "동기화하는 중",
+  remove: "정리하는 중",
 };
 
 function Progress({ instance, action }: { instance: InstanceCore | null; action: PendingAction | undefined }) {
@@ -654,9 +669,38 @@ function Current({ state }: { state: RunnerSnapshot }): OrcaNode {
   );
 }
 
-function InstanceRow({ instance, busy }: { instance: InstanceSummary; busy: boolean }) {
-  const control = controlOf(instance, busy);
+function sizeText({ sizeBytes, sizeUnknown }: { sizeBytes: number | null; sizeUnknown: boolean }): string {
+  if (sizeBytes !== null) return formatBytes(sizeBytes);
+  return sizeUnknown ? "용량 확인 불가" : "용량 확인 중";
+}
+
+async function armRemove(instance: InstanceSummary): Promise<void> {
+  set(failure, null);
+  set(armedRemove, null);
+  disarm();
+  const requestId = `remove-${Date.now().toString(36)}-${(armCounter += 1)}`;
+  awaitingRemove = requestId;
+  try {
+    const reply = await plugin.request("runner.armRemove", { ...targetOf(instance), requestId });
+    if (!reply.ok) {
+      if (awaitingRemove === requestId) awaitingRemove = null;
+      set(failure, reply.message);
+    }
+  } catch (error) {
+    if (awaitingRemove === requestId) awaitingRemove = null;
+    set(failure, messageOf(error));
+  }
+}
+
+function cancelRemove(): void {
+  disarm();
+  set(armedRemove, null);
+}
+
+function InstanceRow({ instance, action }: { instance: InstanceSummary; action: PendingAction | undefined }) {
+  const control = controlOf(instance, action !== undefined);
   const stoppable = control === "serve" || control === "stop-only";
+  const cleanable = instance.cleanupCandidate && control === "start";
   return (
     <ListItem title={instance.workspaceName} description={`:${instance.httpPort} · ${instance.displayPath}`}>
       <Row gap="xs" align="center" wrap>
@@ -664,10 +708,85 @@ function InstanceRow({ instance, busy }: { instance: InstanceSummary; busy: bool
         {prodLive(instance) ? <Badge tone="danger">운영 DB</Badge> : null}
         {instance.stateReadable ? null : <Badge tone="warning">조회 실패</Badge>}
         {instance.workspaceMissing ? <Badge tone="warning">워크트리 없음</Badge> : null}
+        {instance.cleanupCandidate ? <Badge tone="accent">정리 대상</Badge> : null}
+        {instance.cleanupCandidate ? (
+          <Text muted size="sm">
+            {sizeText(instance)}
+          </Text>
+        ) : null}
+        {action?.kind === "remove" ? <Spinner label="정리하는 중" /> : null}
         {control === "serve" ? <OpenButton instance={instance} from="list" /> : null}
         {stoppable ? <StopButton instance={instance} from="list" /> : null}
+        {cleanable ? (
+          <Button size="sm" variant="outline" tone="danger" icon="delete" disabled={read(sending)} onPress={() => armRemove(instance)}>
+            정리
+          </Button>
+        ) : null}
       </Row>
     </ListItem>
+  );
+}
+
+/**
+ * 정리의 확인 단계. 정리 버튼(1) 뒤에 대상과 용량을 보이고, 폴더 지우기(2)와 정말 지우기(3)를 모두 눌러야 worker에 보낸다.
+ * 확인한 인스턴스가 목록에서 정리 대상이 아니게 되면 닫힌다.
+ */
+function RemoveConfirm({ instances }: { instances: InstanceSummary[] }) {
+  const armed = read(armedRemove);
+  if (armed === null) return null;
+  const row = instances.find((instance) => instance.id === armed.instanceId && instance.instanceUuid === armed.instanceUuid);
+  if (row === undefined || !row.cleanupCandidate) return null;
+  const key = `remove:${armed.token}`;
+  const final = read(armedStop) === key;
+  const press = () => {
+    if (!final) return arm(key);
+    cancelRemove();
+    const { workspaceKey, instanceId, instanceUuid, token } = armed;
+    return send(() => plugin.request("runner.remove", { workspaceKey, instanceId, instanceUuid, removeToken: token }));
+  };
+  return (
+    <Callout tone="danger" title="인스턴스 폴더를 지울까요?">
+      <Stack gap="xs">
+        <Text size="sm" weight="medium">
+          {`${armed.workspaceName} · ${sizeText(row)}`}
+        </Text>
+        <Text muted size="sm">
+          {`작업트리(없음): ${armed.displayPath}`}
+        </Text>
+        <Text size="sm">
+          이 인스턴스의 폴더(배포 사본, Tomcat 설정, 로그)만 지웁니다. 작업트리와 다른 인스턴스는 건드리지 않고, 지운 폴더는 되돌릴 수 없습니다.
+        </Text>
+        {armed.prodDatabase ? (
+          <Text size="sm">운영 DB로 떴던 기록입니다. 폴더 안에 남은 운영 접속 설정도 함께 지워집니다.</Text>
+        ) : null}
+        <Row gap="xs" wrap>
+          <Button size="sm" tone="danger" icon="delete" variant={final ? "solid" : "outline"} disabled={read(sending)} onPress={press}>
+            {final ? "정말 지우기" : "폴더 지우기"}
+          </Button>
+          <Button size="sm" variant="ghost" onPress={cancelRemove}>
+            취소
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  );
+}
+
+/** 패널 위쪽의 정리 대상 합계. 행을 자르기 전 전체에서 센 값이다. */
+function CleanupSummary({ cleanup }: { cleanup: CleanupTotals }) {
+  if (cleanup.count === 0) return null;
+  const { count, bytes, measuring, unknown } = cleanup;
+  const excluded = [...(measuring === 0 ? [] : [`확인 중 ${measuring}개`]), ...(unknown === 0 ? [] : [`확인 불가 ${unknown}개`])];
+  const size =
+    measuring + unknown === count
+      ? measuring > 0
+        ? "용량 확인 중"
+        : "용량 확인 불가"
+      : `${formatBytes(bytes)}${excluded.length === 0 ? "" : ` (${excluded.join("·")} 제외)`}`;
+  return (
+    <Callout tone="neutral" title={`정리 대상 ${cleanup.count}개 · ${size}`}>
+      <Text size="sm">작업트리가 삭제되고 Tomcat이 중지된 인스턴스의 폴더입니다. 아래 인스턴스 목록의 정리 버튼으로 하나씩 지울 수 있습니다.</Text>
+    </Callout>
   );
 }
 
@@ -691,6 +810,7 @@ function Instances({ state }: { state: RunnerSnapshot }) {
       {elsewhere.map((notice) => (
         <Notice key={notice.actionId} notice={notice} />
       ))}
+      <RemoveConfirm instances={instances} />
       {instances.length === 0 ? (
         <Text muted size="sm">
           기동한 인스턴스가 없습니다.
@@ -701,7 +821,7 @@ function Instances({ state }: { state: RunnerSnapshot }) {
             <InstanceRow
               key={instance.id}
               instance={instance}
-              busy={pending.some(({ workspaceKey }) => workspaceKey === instance.workspaceKey)}
+              action={pending.find(({ workspaceKey }) => workspaceKey === instance.workspaceKey)}
             />
           ))}
         </List>
@@ -731,6 +851,7 @@ export default function Panel() {
           <Text size="sm">{problem}</Text>
         </Callout>
       )}
+      {state === null ? null : <CleanupSummary cleanup={state.cleanup} />}
       {state === null ? <Skeleton lines={4} label="Tomcat 상태를 읽는 중" /> : <Current state={state} />}
       {state === null ? null : <Instances state={state} />}
     </Stack>

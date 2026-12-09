@@ -9,6 +9,8 @@ export type RunnerCommand =
   | { kind: "restart"; workspacePath: string; instanceUuid: string; prod: boolean }
   | { kind: "sync"; workspacePath: string }
   | { kind: "stop"; instanceId: string }
+  /** 패널에서 사람이 두 번 확인한 정리 대상 하나. CLI가 잠금 안에서 UUID·작업트리·JVM을 다시 대조한다. */
+  | { kind: "remove"; instanceId: string; instanceUuid: string }
   | { kind: "doctor"; workspacePath: string };
 
 export type OrcaCommand = { kind: "plugin.list" } | { kind: "plugin.open"; key: string };
@@ -74,6 +76,10 @@ const RUNNER: Shapes<RunnerCommand> = {
   stop: {
     fields: { instanceId: matches(/^[0-9a-f]{12}$/) },
     args: ({ instanceId }) => ["stop", "--id", instanceId, "--json"],
+  },
+  remove: {
+    fields: { instanceId: matches(/^[0-9a-f]{12}$/), instanceUuid: matches(UUID) },
+    args: ({ instanceId, instanceUuid }) => ["remove", "--id", instanceId, `--${EXPECT_INSTANCE_FLAG}`, instanceUuid, "--json"],
   },
   doctor: {
     fields: { workspacePath: isLocalPath },

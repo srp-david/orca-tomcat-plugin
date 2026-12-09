@@ -3,6 +3,7 @@ import { afterEach, assert, describe, hostError, mockHost, mount, test, type Moc
 import { clampList } from "./budget.ts";
 import {
   botChatSelecting,
+  cleanupInstance,
   DEV_READY,
   ENV_READY,
   erp,
@@ -841,5 +842,134 @@ describe("운영 DB 조회 모드", () => {
     const items = view.find({ type: "KeyValue", label: "실행 환경 (읽기 전용)" })?.props.items as { label: string; value: string }[];
     assert.equal(items.at(-1)?.value, "1건 · 플러그인 설정 · 운영 기동을 확인할 때만 CLI에 넘김");
     assert.ok(view.find({ type: "Text", text: /Tomcat Runner 플러그인 설정에서 고칩니다/ }));
+  });
+});
+
+describe("삭제된 작업트리 인스턴스 정리", () => {
+  const GONE = cleanupInstance();
+  const GONE_TARGET = { workspaceKey: GONE.workspaceKey, instanceId: GONE.id, instanceUuid: GONE.instanceUuid };
+  const ARMED = { ok: true, expiresInSeconds: 60 };
+  const lastArm = (host: MockHost) => requestsOf(host, "runner.armRemove").at(-1) as { requestId: string } & typeof GONE_TARGET;
+  const announce = (view: TestPanel, requestId: string, patch: Record<string, unknown> = {}) =>
+    view.post("runner.removeArmed", {
+      ...GONE_TARGET,
+      requestId,
+      token: "remove-token-1",
+      workspaceName: GONE.workspaceName,
+      displayPath: GONE.displayPath,
+      sizeBytes: GONE.sizeBytes,
+      sizeUnknown: false,
+      prodDatabase: false,
+      expiresInSeconds: 60,
+      ...patch,
+    });
+  const confirmBox = (view: TestPanel) => view.find({ type: "Callout", label: "인스턴스 폴더를 지울까요?" });
+
+  test("정리 대상에만 배지·용량·정리 버튼을 두고, 패널 위쪽에 개수와 합계 용량을 보인다", async () => {
+    const { view } = await show(scenarios.cleanup);
+    const badges = view.findAll({ type: "Badge", text: "정리 대상" });
+    assert.equal(badges.length, 2);
+    assert.ok(badges.every(({ props }) => props.tone === "accent"));
+    assert.ok(inRow(view, GONE.id, /^정리$/));
+    assert.ok(inRow(view, "dddddddddddd", /^정리$/));
+    assert.equal(view.findAll({ role: "button", text: /^정리$/ }).length, 2, "실행 중인 행에는 정리 버튼이 없다");
+    assert.ok(view.find({ type: "Text", text: "240 MB" }));
+    assert.ok(view.find({ type: "Text", text: "용량 확인 중" }));
+    const summary = only(view.findAll({ type: "Callout", label: /^정리 대상/ }));
+    assert.equal(summary.props.title, "정리 대상 2개 · 240 MB (확인 중 1개 제외)");
+    const heading = view.find({ type: "Heading" });
+    assert.ok(summary.path < (heading?.path ?? ""), "합계는 인스턴스 목록보다 위에 있다");
+    assertClean(view);
+  });
+
+  test("정리 대상이 없으면 합계와 정리 버튼을 보이지 않는다", async () => {
+    const { view } = await show(scenarios.running);
+    assert.equal(view.find({ type: "Callout", label: /^정리 대상/ }), null);
+    assert.equal(view.find({ role: "button", text: /^정리$/ }), null);
+    assert.equal(view.find({ text: "정리 대상" }), null);
+  });
+
+  test("정리 버튼, 폴더 지우기, 정말 지우기를 모두 눌러야 확인 토큰과 함께 삭제를 요청한다", async () => {
+    const { view, host } = await show(scenarios.cleanup, { "runner.armRemove": ARMED, "runner.remove": ACCEPTED });
+    await view.press(inRow(view, GONE.id, /^정리$/));
+    const { requestId, ...target } = lastArm(host);
+    assert.deepEqual(target, GONE_TARGET);
+    assert.equal(confirmBox(view), null, "토큰이 오기 전에는 확인 단계를 열지 않는다");
+    await announce(view, "someone-else", { token: "other-token" });
+    assert.equal(confirmBox(view), null, "이 패널이 기다리지 않는 확인은 보이지 않는다");
+
+    await announce(view, requestId);
+    const box = confirmBox(view);
+    assert.equal(box?.props.tone, "danger");
+    assert.match(box?.text ?? "", /gone · 240 MB/);
+    assert.ok((box?.text ?? "").includes(GONE.displayPath));
+    assert.match(box?.text ?? "", /이 인스턴스의 폴더\(배포 사본, Tomcat 설정, 로그\)만 지웁니다/);
+    assert.doesNotMatch(box?.text ?? "", /운영 접속 설정/);
+    await view.press({ role: "button", text: "폴더 지우기" });
+    assert.deepEqual(requestsOf(host, "runner.remove"), [], "두 번째 누름으로는 지우지 않는다");
+    await view.press({ role: "button", text: "정말 지우기" });
+    assert.deepEqual(requestsOf(host, "runner.remove"), [{ ...GONE_TARGET, removeToken: "remove-token-1" }]);
+    assert.equal(confirmBox(view), null);
+    assertClean(view);
+  });
+
+  test("마지막 확인은 3초가 지나면 풀리고, 취소하면 아무것도 보내지 않는다", async () => {
+    const { view, host } = await show(scenarios.cleanup, { "runner.armRemove": ARMED });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    await view.press(inRow(view, GONE.id, /^정리$/));
+    await announce(view, lastArm(host).requestId);
+    await view.press({ role: "button", text: "폴더 지우기" });
+    mock.timers.tick(2_999);
+    await view.settled();
+    assert.ok(view.find({ role: "button", text: "정말 지우기" }));
+    mock.timers.tick(1);
+    await view.settled();
+    assert.ok(view.find({ role: "button", text: "폴더 지우기" }));
+    await view.press({ role: "button", text: "취소" });
+    assert.equal(confirmBox(view), null);
+    assert.deepEqual(requestsOf(host, "runner.remove"), []);
+  });
+
+  test("운영 DB로 떴던 기록이면 운영 접속 설정도 지워진다고 알린다", async () => {
+    const { view, host } = await show(scenarios.cleanup, { "runner.armRemove": ARMED });
+    await view.press(inRow(view, GONE.id, /^정리$/));
+    await announce(view, lastArm(host).requestId, { prodDatabase: true });
+    assert.match(confirmBox(view)?.text ?? "", /운영 접속 설정도 함께 지워집니다/);
+  });
+
+  test("확인 상자는 목록의 최신 용량을 보이고, 재지 못한 폴더는 확인 불가로 보이며 합계에서 뺀다", async () => {
+    const measuring = cleanupInstance({ sizeBytes: null });
+    const { view, host } = await show(snapshot({ instances: [measuring] }), { "runner.armRemove": ARMED });
+    await view.press(inRow(view, GONE.id, /^정리$/));
+    await announce(view, lastArm(host).requestId, { sizeBytes: null });
+    assert.match(confirmBox(view)?.text ?? "", /gone · 용량 확인 중/);
+    await view.post("runner.changed", snapshot({ instances: [cleanupInstance()] }));
+    assert.match(confirmBox(view)?.text ?? "", /gone · 240 MB/);
+
+    const failed = cleanupInstance({ id: "eeeeeeeeeeee", workspaceKey: "key-failed", sizeBytes: null, sizeUnknown: true });
+    await view.post("runner.changed", snapshot({ instances: [cleanupInstance(), failed] }));
+    assert.ok(view.find({ type: "Text", text: "용량 확인 불가" }));
+    assert.equal(only(view.findAll({ type: "Callout", label: /^정리 대상/ })).props.title, "정리 대상 2개 · 240 MB (확인 불가 1개 제외)");
+    await view.post("runner.changed", snapshot({ instances: [failed] }));
+    assert.equal(only(view.findAll({ type: "Callout", label: /^정리 대상/ })).props.title, "정리 대상 1개 · 용량 확인 불가");
+  });
+
+  test("worker가 정리 확인을 거절하면 이유를 보이고 확인 단계를 열지 않는다", async () => {
+    const refused: ActionReply = { ok: false, code: "NOT_CLEANABLE", message: "작업트리가 없고 중지된 인스턴스만 정리할 수 있습니다." };
+    const { view, host } = await show(scenarios.cleanup, { "runner.armRemove": refused });
+    await view.press(inRow(view, GONE.id, /^정리$/));
+    await announce(view, lastArm(host).requestId);
+    assert.equal(confirmBox(view), null);
+    assert.match(view.find({ type: "Callout", label: "요청을 처리하지 못했습니다" })?.text ?? "", /중지된 인스턴스만/);
+  });
+
+  test("확인을 기다리는 동안 그 인스턴스가 정리 대상이 아니게 되면 확인 단계가 닫힌다", async () => {
+    const { view, host } = await show(scenarios.cleanup, { "runner.armRemove": ARMED });
+    await view.press(inRow(view, GONE.id, /^정리$/));
+    await announce(view, lastArm(host).requestId);
+    assert.ok(confirmBox(view));
+    await view.post("runner.changed", snapshot({ ...scenarios.cleanup, instances: [cleanupInstance({ workspaceMissing: false, cleanupCandidate: false })] }));
+    assert.equal(confirmBox(view), null);
+    assert.equal(view.find({ role: "button", text: "폴더 지우기" }), null);
   });
 });

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import type {
   DoctorCheck,
   DoctorData,
@@ -13,6 +13,7 @@ import type {
   InstanceState,
   InstanceStatus,
   Phase,
+  RemoveData,
   StatusAllData,
   StatusData,
   SyncData,
@@ -51,16 +52,26 @@ import {
   judgeOwnership,
   jvmArguments,
   launchJvm,
+  splitCommandLine,
   stopProcess,
   takeSnapshot,
   type ExpectedProcess,
   type Snapshot,
 } from "./process.ts";
 import { redact } from "./redact.ts";
-import { assertManagedRoots, forceRealDirectory, removeLink, removeLinksIn, resolveUnlinkedPath } from "./managed-path.ts";
+import {
+  assertManagedRoots,
+  forceRealDirectory,
+  removeLink,
+  removeLinksIn,
+  removeTreeWithoutFollowing,
+  resolveUnlinkedPath,
+  verifiedInstanceDir,
+} from "./managed-path.ts";
 import { prodContextXml } from "./prod-context.ts";
 import { deploySfwConf, replaceClasses, stageWebsquareHome, syncLibs, syncWebapp } from "./staging.ts";
 import {
+  acquireLock,
   instancePaths,
   isLockHeld,
   isProcessAlive,
@@ -707,6 +718,179 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
       warnings: allowlist.warnings,
     };
   });
+}
+
+/** remove가 다른 명령(기동·중지)이 끝나기를 기다리는 최대 시간. 빌드가 낀 기동은 기다리지 않고 INSTANCE_BUSY로 끝난다. */
+const REMOVE_LOCK_WAIT_MS = 10_000;
+const RENAME_ATTEMPTS = 10;
+
+/** 작업트리 폴더가 없다고 확인될 때만 true다. 권한·장치 오류처럼 확인하지 못한 경우는 남아 있는 것으로 본다. */
+function workspaceGone(workspacePath: string): boolean {
+  if (!path.isAbsolute(workspacePath)) return false;
+  try {
+    fs.lstatSync(workspacePath);
+    return false;
+  } catch (error) {
+    return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+  }
+}
+
+function assertWorkspaceGone(state: InstanceState): void {
+  if (workspaceGone(state.workspacePath)) return;
+  throw new OtrError("WORKSPACE_PRESENT", "작업트리 폴더가 남아 있거나 확인하지 못해 지우지 않았습니다. 작업트리가 없는 인스턴스만 지웁니다.", {
+    id: state.id,
+    workspacePath: state.workspacePath,
+  });
+}
+
+type SnapshotQuery = (pids: number[]) => Promise<Snapshot | null>;
+
+/**
+ * 이 인스턴스의 JVM이 없다고 확인될 때만 지나간다. 기록의 상태·PID와 상관없이 매번 프로세스를 조회한다.
+ * 기록된 PID가 이 인스턴스의 JVM이거나, 어떤 프로세스든 이 기동의 -Dotr.instance를 달고 있거나(PID를 기록하기 전에 뜬 JVM),
+ * 조회하지 못했거나, 명령행을 읽지 못해 이 기동의 JVM이 아니라고 말할 수 없는 프로세스가 있으면 지우지 않는다.
+ */
+async function assertNoJvm(home: string, state: InstanceState, query: SnapshotQuery): Promise<void> {
+  const snapshot = await query(state.pid === null ? [] : [state.pid]);
+  if (snapshot === null) {
+    throw new OtrError("OWNERSHIP_UNKNOWN", "프로세스를 조회하지 못해 이 인스턴스의 Tomcat이 끝났는지 모릅니다. 지우지 않았습니다.", { id: state.id });
+  }
+  const marker = `-Dotr.instance=${state.instanceUuid}`;
+  const carrying = snapshot.processes.find(
+    (entry) => entry.commandLine !== null && splitCommandLine(entry.commandLine).includes(marker),
+  );
+  if (carrying !== undefined) {
+    throw new OtrError("ALREADY_RUNNING", "이 인스턴스의 Tomcat이 실행 중이라 지우지 않았습니다. 먼저 중지하세요.", { id: state.id, pid: carrying.pid });
+  }
+  const unreadable = snapshot.processes.find((entry) => entry.commandLine === null);
+  if (unreadable !== undefined) {
+    throw new OtrError(
+      "OWNERSHIP_UNKNOWN",
+      "명령행을 읽을 수 없는 Java 프로세스가 있어 이 인스턴스의 Tomcat이 끝났는지 모릅니다. 지우지 않았습니다.",
+      { id: state.id, pid: unreadable.pid },
+    );
+  }
+  if (state.pid === null) return;
+  const { verdict, pid } = judgeOwnership(snapshot, expectedProcess(home, state));
+  if (verdict === "owned") {
+    throw new OtrError("ALREADY_RUNNING", "이 인스턴스의 Tomcat이 실행 중이라 지우지 않았습니다. 먼저 중지하세요.", { id: state.id, pid });
+  }
+  if (verdict === "unknown") {
+    throw new OtrError("OWNERSHIP_UNKNOWN", "이 인스턴스의 Tomcat이 끝났는지 확인하지 못해 지우지 않았습니다.", { id: state.id, pid: state.pid });
+  }
+}
+
+/**
+ * 인스턴스 폴더를 같은 instances 폴더 안의 숨은 이름으로 옮긴다. 다른 프로그램이 폴더 안의 파일을 열고 있으면 옮기지 못하고,
+ * 그때는 아무것도 지우지 않는다. 다시 시도할 때마다 지울 조건(recheck)을 먼저 다시 본다.
+ * 옮긴 뒤에는 새 기동이 같은 id로 새 폴더를 만들어도 지우는 중인 파일과 섞이지 않는다.
+ */
+function moveAside(dir: string, id: string, recheck: () => void): string {
+  const aside = path.join(path.dirname(dir), `.removing-${id}-${randomUUID()}`);
+  for (let attempt = 1; ; attempt++) {
+    recheck();
+    try {
+      fs.renameSync(dir, aside);
+      return aside;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "";
+      if (attempt < RENAME_ATTEMPTS && ["EPERM", "EBUSY", "EACCES"].includes(code)) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * attempt);
+        continue;
+      }
+      throw new OtrError("REMOVE_FAILED", `인스턴스 폴더를 다른 프로그램이 쓰고 있어 지우지 않았습니다(${code || errorMessage(error)}).`, {
+        path: dir,
+      });
+    }
+  }
+}
+
+async function removeLocked(
+  runtime: Runtime,
+  id: string,
+  expectInstance: string | null,
+  query: SnapshotQuery,
+): Promise<Result<RemoveData>> {
+  const { home } = runtime;
+  const state = readState(home, id);
+  if (state === null) throw new OtrError("INSTANCE_NOT_FOUND", "기동한 적 없는 인스턴스입니다.", { id });
+  if (expectInstance !== null && state.instanceUuid !== expectInstance) {
+    throw new OtrError("INSTANCE_CHANGED", "확인한 뒤 인스턴스 기록이 바뀌어 지우지 않았습니다. 상태를 다시 확인하세요.", { id });
+  }
+  assertWorkspaceGone(state);
+  await assertNoJvm(home, state, query);
+  const recheck = () => {
+    assertWorkspaceGone(state);
+    verifiedInstanceDir(home, id, state.instanceDir);
+  };
+  const dir = verifiedInstanceDir(home, id, state.instanceDir);
+  runtime.progress("인스턴스 폴더 삭제");
+  const aside = moveAside(dir, id, recheck);
+  // 옮기는 사이 작업트리가 다시 생겼으면 지우지 않고 제자리로 돌린 뒤, 그 뒤의 파일 상태와 상관없이 정리를 취소한다.
+  if (!workspaceGone(state.workspacePath)) {
+    try {
+      fs.renameSync(aside, dir);
+    } catch (error) {
+      throw new OtrError("REMOVE_FAILED", `작업트리가 다시 생겨 지우지 않았지만 옮긴 폴더를 되돌리지 못했습니다(${errorMessage(error)}).`, {
+        path: aside,
+      });
+    }
+    throw new OtrError("WORKSPACE_PRESENT", "정리하는 사이 작업트리 폴더가 다시 생겨 지우지 않고 제자리로 되돌렸습니다.", {
+      id,
+      workspacePath: state.workspacePath,
+    });
+  }
+  try {
+    removeTreeWithoutFollowing(aside);
+  } catch (error) {
+    throw new OtrError("REMOVE_FAILED", `인스턴스 폴더 일부를 지우지 못했습니다(${errorMessage(error)}). 남은 폴더를 직접 지우세요.`, {
+      path: aside,
+    });
+  }
+  return { data: { id, instanceUuid: state.instanceUuid, instanceDir: dir }, warnings: [] };
+}
+
+/** remove가 다른 명령이 잠금을 쥐고 있어 기다리기 시작할 때 알리는 진행 문구 */
+export const REMOVE_WAIT_PROGRESS = "다른 명령이 이 인스턴스를 처리 중이라 끝나기를 기다립니다";
+
+/**
+ * 있는 인스턴스 폴더의 잠금만 잡는다. 시도마다 경로를 먼저 보고(링크된 폴더에 잠금을 쓰면 밖의 폴더가 바뀐다),
+ * 폴더를 만들지 않는다. 앞선 remove가 폴더를 치웠으면 빈 폴더를 되살리지 않고 INSTANCE_NOT_FOUND로 끝난다.
+ */
+async function lockExistingInstance(runtime: Runtime, id: string): Promise<() => void> {
+  const { lockFile } = instancePaths(runtime.home, id);
+  const deadline = Date.now() + REMOVE_LOCK_WAIT_MS;
+  let waiting = false;
+  for (;;) {
+    verifiedInstanceDir(runtime.home, id, null);
+    try {
+      return acquireLock(lockFile, "INSTANCE_BUSY", false);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new OtrError("INSTANCE_NOT_FOUND", "인스턴스 폴더가 없습니다.", { id });
+      }
+      if (!(error instanceof OtrError) || Date.now() >= deadline) throw error;
+      if (!waiting) runtime.progress(REMOVE_WAIT_PROGRESS);
+      waiting = true;
+      await sleep(100);
+    }
+  }
+}
+
+/**
+ * 작업트리가 없고 JVM이 없는 인스턴스의 폴더(OTR_HOME/instances/<id>)만 지운다. 조건은 모두 인스턴스 잠금 안에서 다시 본다.
+ * expectInstance는 플러그인이 확인한 기록의 UUID다. 그사이 다른 기동이 끼었으면 지우지 않는다.
+ */
+export async function remove(
+  runtime: Runtime,
+  options: { id: string; expectInstance: string | null; takeSnapshot?: SnapshotQuery },
+): Promise<Result<RemoveData>> {
+  const release = await lockExistingInstance(runtime, options.id);
+  try {
+    return await removeLocked(runtime, options.id, options.expectInstance, options.takeSnapshot ?? takeSnapshot);
+  } finally {
+    release();
+  }
 }
 
 const SOURCE_LABELS: Record<PathSource, string> = {

@@ -245,6 +245,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     refreshWorkspaceAndStates: () => monitor.refreshWorkspaceAndStates(),
     inspectOnDisk: (id) => monitor.inspectOnDisk(id),
     find: (workspaceKey) => monitor.find(workspaceKey),
+    sizeOf: (view) => monitor.sizeOf(view),
+    sizeUnknownOf: (view) => monitor.sizeUnknownOf(view),
     workspaceOf: (scope) => monitor.workspaceOf(scope),
     takeTicket: (scope) => monitor.takeTicket(scope),
     selectWorkspace: (workspaceKey) => monitor.selectWorkspace(workspaceKey),
@@ -256,6 +258,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         orca.panels.post("runner.prodArmed", shown(armed));
       } catch (error) {
         log(`패널에 운영 기동 확인을 보내지 못했습니다: ${String(error)}`);
+      }
+    },
+    announceRemove: (armed, panelId) => {
+      try {
+        orca.panels.post("runner.removeArmed", shown(armed), { panel: panelId });
+      } catch (error) {
+        log(`패널에 인스턴스 정리 확인을 보내지 못했습니다: ${String(error)}`);
       }
     },
   });
@@ -303,6 +312,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       handle("runner.armProd", (input) => actions.armProd(input)),
       handle("runner.sync", (input) => actions.sync(input)),
       handle("runner.stop", (input) => actions.stop(input)),
+      handle("runner.armRemove", (input, { panel }) => actions.armRemove(input, panel.id)),
+      handle("runner.remove", (input, { panel }) => actions.remove(input, panel.id)),
       handle("runner.visibility", ({ visible }, { panel }) => {
         monitor.setVisible(panel.id, visible === true);
         return null;

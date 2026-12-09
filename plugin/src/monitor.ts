@@ -15,7 +15,18 @@ import {
   type SelectedWorkspace,
   type WorkspaceOption,
 } from "./protocol.ts";
-import { detailOf, instanceDir, readState, readStates, readStateSync, summaryOf, toView, type StateRead, type TrackedInstance } from "./state-reader.ts";
+import {
+  detailOf,
+  instanceDir,
+  measureInstance,
+  readState,
+  readStates,
+  readStateSync,
+  summaryOf,
+  toView,
+  type StateRead,
+  type TrackedInstance,
+} from "./state-reader.ts";
 import { locateWorkspaces, NO_WORKSPACE, readFocusedId, type LocalErp } from "./workspace-tracker.ts";
 
 export interface Clock {
@@ -74,6 +85,10 @@ export interface Monitor {
   settledSnapshot(): Promise<RunnerSnapshot>;
   inspectOnDisk(id: string): Promise<Inspection>;
   find(workspaceKey: string): TrackedInstance | null;
+  /** 정리 대상으로 잰 인스턴스 폴더 용량. 이 기록(UUID·갱신 시각)으로 잰 값이 없거나 재지 못했으면 null이다. */
+  sizeOf(view: TrackedInstance): number | null;
+  /** 정리 대상인데 이 기록으로는 폴더를 재지 못했다. */
+  sizeUnknownOf(view: TrackedInstance): boolean;
   selectWorkspace(workspaceKey: string): Promise<RunnerSnapshot | null>;
   workspaceOf(scope: Scope): Workspace | null;
   noteFocus(workspaceId: string | null): void;
@@ -125,6 +140,9 @@ export function createMonitor(input: MonitorInput): Monitor {
   let instances: TrackedInstance[] = [];
   let invalidStates = 0;
   let readError: string | null = null;
+  /** 정리 대상 폴더 용량. 기록이 바뀌면(키가 다르면) 다시 잰다. 한 번에 한 폴더만 잰다. */
+  const sizes = new Map<string, { key: string; bytes: number | null }>();
+  let measuring = false;
   let snapshot = compose();
   let running: Promise<RunnerSnapshot> = Promise.resolve(snapshot);
   let queued: Promise<RunnerSnapshot> | null = null;
@@ -147,10 +165,57 @@ export function createMonitor(input: MonitorInput): Monitor {
       ...input.activity(),
       cliError: input.cliError(),
       prodAllowlist: input.prodAllowlist(),
+      cleanup: cleanupTotals(),
       updatedAt: new Date(clock.now()).toISOString(),
     };
     const shown = input.shown ?? (<T>(value: T) => value);
     return fitSnapshot(shown(content), (own === null ? rest : [own, ...rest]).map(summaryOf).map(shown));
+  }
+
+  function sizeKey(view: TrackedInstance): string {
+    return `${view.instanceUuid}|${view.updatedAt}`;
+  }
+
+  function measured(view: TrackedInstance): { bytes: number | null } | null {
+    const entry = sizes.get(view.id);
+    return entry !== undefined && entry.key === sizeKey(view) ? entry : null;
+  }
+
+  function sizeOf(view: TrackedInstance): number | null {
+    return view.cleanupCandidate ? (measured(view)?.bytes ?? null) : null;
+  }
+
+  function sizeUnknownOf(view: TrackedInstance): boolean {
+    return view.cleanupCandidate && measured(view)?.bytes === null;
+  }
+
+  function cleanupTotals(): RunnerSnapshot["cleanup"] {
+    const candidates = instances.filter((view) => view.cleanupCandidate);
+    return {
+      count: candidates.length,
+      bytes: candidates.reduce((sum, view) => sum + (view.sizeBytes ?? 0), 0),
+      measuring: candidates.filter((view) => measured(view) === null).length,
+      unknown: candidates.filter(sizeUnknownOf).length,
+    };
+  }
+
+  /** 정리 대상만 잰다. 다 재면 상태를 다시 밀어 용량을 보인다. */
+  function measureNext(): void {
+    const candidates = instances.filter((view) => view.cleanupCandidate);
+    const ids = new Set(candidates.map(({ id }) => id));
+    for (const id of sizes.keys()) if (!ids.has(id)) sizes.delete(id);
+    const next = candidates.find((view) => measured(view) === null);
+    if (measuring || next === undefined || closing.signal.aborted) return;
+    measuring = true;
+    const key = sizeKey(next);
+    void measureInstance(otrRoot, next.id, closing.signal)
+      .catch(() => null)
+      .then((bytes) => {
+        measuring = false;
+        if (closing.signal.aborted) return;
+        sizes.set(next.id, { key, bytes });
+        void refreshStates();
+      });
   }
 
   function activeWorkspace(): ActiveWorkspace {
@@ -311,7 +376,7 @@ export function createMonitor(input: MonitorInput): Monitor {
   }
 
   function unverified(view: TrackedInstance): TrackedInstance {
-    return { ...view, stateReadable: false, transitioning: false, openableUrl: null };
+    return { ...view, stateReadable: false, transitioning: false, openableUrl: null, cleanupCandidate: false, sizeBytes: null, sizeUnknown: false };
   }
 
   function reportReadError(message: string | null): void {
@@ -336,6 +401,7 @@ export function createMonitor(input: MonitorInput): Monitor {
     const views = await Promise.all([...reads].map(([id, read]) => viewOf(id, read)));
     instances = views
       .filter((view) => view !== null)
+      .map((view) => ({ ...view, sizeBytes: sizeOf(view), sizeUnknown: sizeUnknownOf(view) }))
       .sort((a, b) => Number(isActive(b)) - Number(isActive(a)) || a.workspaceName.localeCompare(b.workspaceName));
     const results = [...reads.values()];
     invalidStates = results.filter(({ kind }) => kind === "invalid").length;
@@ -408,6 +474,7 @@ export function createMonitor(input: MonitorInput): Monitor {
     diagnoseIfWanted();
     snapshot = compose();
     watchTransitions();
+    measureNext();
     schedule();
     try {
       await input.publish(snapshot);
@@ -448,6 +515,8 @@ export function createMonitor(input: MonitorInput): Monitor {
     },
     inspectOnDisk,
     find,
+    sizeOf,
+    sizeUnknownOf,
     selectWorkspace,
     workspaceOf,
     noteFocus,

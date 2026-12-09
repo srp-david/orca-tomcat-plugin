@@ -35,8 +35,27 @@ export function instance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
     lastError: null,
     stateReadable: true,
     prodDatabase: false,
+    cleanupCandidate: false,
+    sizeBytes: null,
+    sizeUnknown: false,
     ...patch,
   };
+}
+
+/** 작업트리가 지워지고 중지된, 폴더를 지울 수 있는 인스턴스 */
+export function cleanupInstance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
+  return stoppedInstance({
+    id: "cccccccccccc",
+    instanceUuid: "00000000-0000-4000-8000-00000000000c",
+    workspaceKey: "key-gone",
+    displayPath: "C:\\work\\fake\\gone",
+    workspaceName: "gone",
+    workspaceMissing: true,
+    httpPort: 18082,
+    cleanupCandidate: true,
+    sizeBytes: 240 * 1024 * 1024,
+    ...patch,
+  });
 }
 
 export function stoppedInstance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
@@ -129,6 +148,12 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     selected,
     instances,
     totals: { instances: instances.length, active: instances.filter(isActive).length },
+    cleanup: {
+      count: instances.filter((row) => row.cleanupCandidate).length,
+      bytes: instances.reduce((sum, row) => sum + (row.cleanupCandidate ? (row.sizeBytes ?? 0) : 0), 0),
+      measuring: instances.filter((row) => row.cleanupCandidate && row.sizeBytes === null && !row.sizeUnknown).length,
+      unknown: instances.filter((row) => row.cleanupCandidate && row.sizeUnknown).length,
+    },
     invalidStates: 0,
     readError: null,
     pending: [],
@@ -213,6 +238,14 @@ export const scenarios = {
   "prod-running": snapshot({
     active: erp(instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" })),
     prodAllowlist: { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null },
+  }),
+  cleanup: snapshot({
+    active: erp(instance()),
+    instances: [
+      instance(),
+      cleanupInstance(),
+      cleanupInstance({ id: "dddddddddddd", workspaceKey: "key-gone-prod", workspaceName: "gone-prod", prodDatabase: true, status: "failed", sizeBytes: null }),
+    ],
   }),
   "non-erp": snapshot({
     active: {

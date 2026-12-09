@@ -15,7 +15,7 @@ import {
   MAX_URL_BYTES,
 } from "./budget.ts";
 import { isInstanceId, isInstanceState, type DbTarget, type InstanceState, type InstanceStatus } from "./contract.ts";
-import { openableUrlOf, type InstanceDetail, type InstanceSummary } from "./protocol.ts";
+import { cleanupCandidateOf, openableUrlOf, type InstanceDetail, type InstanceSummary } from "./protocol.ts";
 import { isMaskedName, maskDisplay, maskTarget } from "./output-mask.ts";
 import { workspaceKeyOf } from "./workspace-key.ts";
 
@@ -204,7 +204,7 @@ export function detailOf({ workspacePath: _path, updatedAt: _updatedAt, ...detai
 
 export function summaryOf(view: InstanceDetail): InstanceSummary {
   const { id, instanceUuid, workspaceKey, displayPath, workspaceName, workspaceMissing, status, phase } = view;
-  const { alive, transitioning, stateReadable, httpPort, openableUrl, prodDatabase } = view;
+  const { alive, transitioning, stateReadable, httpPort, openableUrl, prodDatabase, cleanupCandidate, sizeBytes, sizeUnknown } = view;
   return {
     id,
     instanceUuid,
@@ -220,6 +220,9 @@ export function summaryOf(view: InstanceDetail): InstanceSummary {
     httpPort,
     openableUrl,
     prodDatabase,
+    cleanupCandidate,
+    sizeBytes,
+    sizeUnknown,
   };
 }
 
@@ -233,7 +236,7 @@ export async function toView(
   const stopping =
     state.phase === "stopping" && alive && now - Date.parse(state.updatedAt) < STOPPING_LIMIT_MS;
   const fitsLink = Buffer.byteLength(state.url, "utf8") <= MAX_URL_BYTES;
-  return {
+  const view: Omit<TrackedInstance, "cleanupCandidate" | "sizeBytes" | "sizeUnknown"> = {
     id: state.id,
     instanceUuid: state.instanceUuid,
     erpType: state.erpType,
@@ -262,4 +265,73 @@ export async function toView(
     stateReadable: true,
     prodDatabase: state.dbMode === "prod",
   };
+  return { ...view, cleanupCandidate: cleanupCandidateOf(view), sizeBytes: null, sizeUnknown: false };
+}
+
+const LSTAT_BATCH = 256;
+const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+
+/** OTR_HOME·instances·인스턴스 폴더가 링크(정션 포함)가 아닌 실제 폴더이고, 실제 경로가 그 자리일 때만 그 폴더를 돌려준다. */
+async function managedInstanceDir(otrRoot: string, id: string): Promise<string | null> {
+  const instances = path.join(otrRoot, "instances");
+  const dir = path.join(instances, id);
+  try {
+    for (const target of [otrRoot, instances, dir]) {
+      const stat = await fs.promises.lstat(target);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    }
+    const [realRoot, realInstances, realDir] = await Promise.all([otrRoot, instances, dir].map((target) => fs.promises.realpath(target)));
+    return samePath(realInstances!, path.join(realRoot!, "instances")) && samePath(realDir!, path.join(realInstances!, id)) ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 정리 대상 인스턴스 폴더의 용량. 관리 경로가 링크이거나 밖을 가리키거나 읽지 못하면 null이다(CLI도 그 폴더는 지우지 않는다). */
+export async function measureInstance(otrRoot: string, id: string, signal: AbortSignal): Promise<number | null> {
+  const dir = await managedInstanceDir(otrRoot, id);
+  return dir === null ? null : measureDir(dir, signal);
+}
+
+const vanished = (error: unknown) => ["ENOENT", "ENOTDIR"].includes(errorCode(error));
+
+/**
+ * 인스턴스 폴더의 파일 크기 합. 링크(정션 포함)는 따라가지 않는다. 재는 사이 사라진 항목은 건너뛰고,
+ * 어느 항목이든 다른 이유(권한 등)로 읽지 못하면 전체 크기를 모르므로 null이다.
+ * 한 번에 한 폴더씩 비동기로 걸어 worker의 이벤트 루프를 오래 막지 않는다.
+ */
+export async function measureDir(directory: string, signal: AbortSignal): Promise<number | null> {
+  let total = 0;
+  const pending = [directory];
+  let first = true;
+  while (pending.length > 0) {
+    if (signal.aborted) return null;
+    const current = pending.pop()!;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(current, { withFileTypes: true });
+    } catch (error) {
+      if (first || !vanished(error)) return null;
+      continue;
+    }
+    first = false;
+    const files: string[] = [];
+    for (const entry of entries) {
+      const target = path.join(current, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) pending.push(target);
+      else files.push(target);
+    }
+    // 파일이 많은 폴더도 한 번에 정해진 수만큼만 묻는다. 재는 사이 사라진 파일은 0, 읽지 못한 파일은 null이다.
+    for (let at = 0; at < files.length; at += LSTAT_BATCH) {
+      if (signal.aborted) return null;
+      const batch = files.slice(at, at + LSTAT_BATCH);
+      const sizes = await Promise.all(
+        batch.map((file) => fs.promises.lstat(file).then(({ size }) => size, (error: unknown) => (vanished(error) ? 0 : null))),
+      );
+      if (sizes.includes(null)) return null;
+      total += (sizes as number[]).reduce((sum, size) => sum + size, 0);
+    }
+  }
+  return total;
 }

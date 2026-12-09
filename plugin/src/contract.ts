@@ -3,7 +3,7 @@
 
 export const SCHEMA_VERSION = 1;
 
-export const COMMANDS = ["doctor", "start", "stop", "restart", "status", "sync"] as const;
+export const COMMANDS = ["doctor", "start", "stop", "restart", "status", "sync", "remove"] as const;
 export type Command = (typeof COMMANDS)[number];
 
 export const ERROR_CODES = [
@@ -40,6 +40,9 @@ export const ERROR_CODES = [
   "OWNERSHIP_MISMATCH",
   "OWNERSHIP_UNKNOWN",
   "STOP_TIMEOUT",
+  "WORKSPACE_PRESENT",
+  "UNSAFE_PATH",
+  "REMOVE_FAILED",
   "INTERNAL",
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
@@ -241,6 +244,13 @@ export interface SyncData {
   removed: number;
 }
 
+/** remove가 지운 인스턴스. 지운 폴더는 OTR_HOME/instances/<id> 하나뿐이다. */
+export interface RemoveData {
+  id: string;
+  instanceUuid: string;
+  instanceDir: string;
+}
+
 export interface CommandData {
   doctor: DoctorData;
   start: InstanceState;
@@ -248,6 +258,7 @@ export interface CommandData {
   restart: InstanceState;
   status: StatusData | StatusAllData;
   sync: SyncData;
+  remove: RemoveData;
 }
 
 export interface Success<C extends Command = Command> {
@@ -465,6 +476,10 @@ function isSyncData(value: unknown): value is SyncData {
   );
 }
 
+function isRemoveData(value: unknown): value is RemoveData {
+  return hasExactStrings(value, ["id", "instanceUuid", "instanceDir"]) && isInstanceId((value as Record<string, unknown>).id);
+}
+
 const DATA_GUARDS: { [C in Command]: (value: unknown) => value is CommandData[C] } = {
   doctor: isDoctorData,
   start: isInstanceState,
@@ -472,6 +487,7 @@ const DATA_GUARDS: { [C in Command]: (value: unknown) => value is CommandData[C]
   restart: isInstanceState,
   status: isStatusData,
   sync: isSyncData,
+  remove: isRemoveData,
 };
 
 function isCommand(value: unknown): value is Command {

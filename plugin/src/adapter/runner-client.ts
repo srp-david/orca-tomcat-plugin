@@ -88,10 +88,10 @@ export function parseEnvelope(stdout: string | null): Envelope | null {
 
 /**
  * start·restart는 파이프를 잇지 않는다. worker가 먼저 끝나면 CLI가 진행 문구를 쓰다 EPIPE로 죽고 JVM만 남는다.
- * stop·sync·doctor는 일을 다 끝낸 뒤 결과 문서 하나만 stdout에 쓰므로 stdout만 잇는다.
+ * stop·sync·doctor·remove는 일을 다 끝낸 뒤 결과 문서 하나만 stdout에 쓰므로 stdout만 잇는다.
  */
 function pipesStdout({ kind }: RunnerCommand): boolean {
-  return kind === "stop" || kind === "sync" || kind === "doctor";
+  return kind === "stop" || kind === "sync" || kind === "doctor" || kind === "remove";
 }
 
 /** doctor는 읽기만 하는 진단이라 기다릴 시간을 정해 두고, 넘기면 그 자식만 끝낸다. */
@@ -119,7 +119,8 @@ export function createRunnerClient({
         return { ok: false, code: "PROD_LIST_EMPTY", message: "확인한 운영 DB 허용 목록이 없어 운영 DB로 기동하지 않았습니다." };
       }
       if (!prod && prodDatabases !== null) return { ok: false, code: "REJECTED", message: "운영 목록은 운영 기동에만 넘깁니다." };
-      const blocked = command.kind === "stop" ? null : policyBlocked();
+      // 중지와 정리는 DB 접속을 만들지 않으므로 운영 지문 게시 실패로 막지 않는다.
+      const blocked = command.kind === "stop" || command.kind === "remove" ? null : policyBlocked();
       if (blocked !== null) return { ok: false, code: "PROD_FINGERPRINTS_UNPUBLISHED", message: blocked };
       const fingerprints = prodFingerprints(current.prodDatabases);
       if (fingerprints === null && needsFingerprints(command)) {

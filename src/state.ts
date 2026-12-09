@@ -185,8 +185,9 @@ function reclaim(file: string): void {
   }
 }
 
-export function acquireLock(file: string, busyCode: ErrorCode = "INSTANCE_BUSY"): () => void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+/** createParent가 false면 잠금 파일의 폴더를 만들지 않는다. 폴더가 없으면 ENOENT로 실패한다(지운 인스턴스를 되살리지 않는다). */
+export function acquireLock(file: string, busyCode: ErrorCode = "INSTANCE_BUSY", createParent = true): () => void {
+  if (createParent) fs.mkdirSync(path.dirname(file), { recursive: true });
   let owner = tryCreate(file);
   if (owner === null) {
     const content = readLock(file);
@@ -210,13 +211,13 @@ export function isLockHeld(file: string): boolean {
 export async function withLock<T>(
   file: string,
   run: () => Promise<T>,
-  options: { busyCode?: ErrorCode; waitMs?: number } = {},
+  options: { busyCode?: ErrorCode; waitMs?: number; createParent?: boolean } = {},
 ): Promise<T> {
   const deadline = Date.now() + (options.waitMs ?? 0);
   let release: () => void;
   for (;;) {
     try {
-      release = acquireLock(file, options.busyCode);
+      release = acquireLock(file, options.busyCode, options.createParent);
       break;
     } catch (error) {
       if (!(error instanceof OtrError) || Date.now() >= deadline) throw error;

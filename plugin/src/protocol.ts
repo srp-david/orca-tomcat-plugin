@@ -22,6 +22,12 @@ export type InstanceSummary = {
   openableUrl: string | null;
   /** state.json의 dbMode가 prod. 운영 DB 조회 모드로 뜬 인스턴스다. */
   prodDatabase: boolean;
+  /** 작업트리가 없고 JVM이 없어 폴더를 지울 수 있는 인스턴스(cleanupCandidateOf). */
+  cleanupCandidate: boolean;
+  /** 정리 대상의 인스턴스 폴더 용량(바이트). 정리 대상이 아니거나, 아직 재는 중이거나, 재지 못했으면 null이다. */
+  sizeBytes: number | null;
+  /** 정리 대상인데 폴더를 재지 못했다(읽을 수 없거나 관리 경로가 링크). 이 기록으로는 다시 재지 않는다. */
+  sizeUnknown: boolean;
 };
 
 /** 현재 워크트리 카드에만 싣는 상세. 화면에만 쓰는 글은 worker가 바이트 한도에 맞춰 줄인 것이다. */
@@ -149,7 +155,7 @@ export type SelectedWorkspace = {
   environment: EnvironmentView | null;
 };
 
-export type ActionKind = "start" | "stop" | "restart" | "sync";
+export type ActionKind = "start" | "stop" | "restart" | "sync" | "remove";
 
 export type PendingAction = { actionId: string; kind: ActionKind; workspaceKey: string };
 
@@ -184,7 +190,29 @@ export type RunnerSnapshot = {
   notices: ActionNotice[];
   cliError: string | null;
   prodAllowlist: ProdAllowlistView | null;
+  /** 행을 자르기 전 전체에서 센 정리 대상. bytes는 잰 것만 더한 값이고, measuring은 아직 재는 수, unknown은 재지 못한 수다. */
+  cleanup: CleanupTotals;
   updatedAt: string;
+};
+
+export type CleanupTotals = { count: number; bytes: number; measuring: number; unknown: number };
+
+/**
+ * 인스턴스 폴더 정리의 1단계(runner.armRemove)가 받는 답. 확인 토큰은 싣지 않는다.
+ * 요청 응답은 패널이 아닌 호출도 받을 수 있기 때문이다.
+ */
+export type RemoveConfirmation = { ok: true; expiresInSeconds: number };
+
+/** 인스턴스 폴더 정리 확인 토큰. worker가 1단계를 요청한 그 패널에만 보낸다(runner.removeArmed). 그 패널에서 한 번만, 짧은 시간 안에만 쓸 수 있다. */
+export type RemoveArmed = ActionTarget & {
+  requestId: string;
+  token: string;
+  workspaceName: string;
+  displayPath: string;
+  sizeBytes: number | null;
+  sizeUnknown: boolean;
+  prodDatabase: boolean;
+  expiresInSeconds: number;
 };
 
 /** 패널이 누른 순간 보고 있던 인스턴스. worker가 실행 직전의 상태와 대조한다. */
@@ -207,6 +235,30 @@ export function controlOf(instance: InstanceCore | null, pending: boolean): Cont
 
 export function isActive(instance: InstanceCore): boolean {
   return instance.alive || instance.status === "starting";
+}
+
+const CLEANABLE: ReadonlySet<InstanceStatus> = new Set(["stopped", "stale", "failed"]);
+
+/**
+ * 폴더를 지울 수 있는 인스턴스: 작업트리 폴더가 없고, 이번 조회에서 state.json을 읽었고, JVM이 없고, 바뀌는 중이 아니다.
+ * 확인 불가(unknown)·기동 중 기록은 넣지 않는다. CLI가 잠금 안에서 같은 조건을 다시 본다.
+ */
+export function cleanupCandidateOf(instance: Omit<InstanceCore, "cleanupCandidate" | "sizeBytes" | "sizeUnknown">): boolean {
+  return (
+    instance.workspaceMissing &&
+    instance.stateReadable &&
+    !instance.alive &&
+    !instance.transitioning &&
+    CLEANABLE.has(instance.status)
+  );
+}
+
+/** 폴더 용량을 MB·GB로 짧게 보인다. */
+export function formatBytes(bytes: number): string {
+  const mib = bytes / 1024 / 1024;
+  if (mib >= 1024) return `${(mib / 1024).toFixed(1)} GB`;
+  if (mib >= 10) return `${Math.round(mib)} MB`;
+  return `${mib.toFixed(1)} MB`;
 }
 
 /** 이 인스턴스의 ERP 컨텍스트를 가리키는 URL이면 정규화한 값을, 아니면 null을 준다. */
@@ -246,10 +298,15 @@ declare module "orca" {
     "runner.sync": { input: ActionTarget; output: ActionReply };
     /** from이 card면 선택한 작업트리와도 대조하고, list면 삭제된 워크트리의 인스턴스도 중지할 수 있다. */
     "runner.stop": { input: ActionTarget & { from: "card" | "list" }; output: ActionReply };
+    /** 인스턴스 폴더 정리의 1단계. 정리 대상인지 worker가 확인하고, 패널에서 다시 눌러야 하는 확인을 만든다. */
+    "runner.armRemove": { input: ActionTarget & { requestId: string }; output: RemoveConfirmation | ActionReply };
+    /** removeToken은 runner.removeArmed로 이 패널에 온 확인이다. 없거나 지났거나 다른 패널이 받은 것이면 CLI를 부르지 않는다. */
+    "runner.remove": { input: ActionTarget & { removeToken: string }; output: ActionReply };
     "runner.visibility": { input: { visible: boolean } };
   }
   interface PluginPanelEvents {
     "runner.changed": RunnerSnapshot;
     "runner.prodArmed": ProdArmed;
+    "runner.removeArmed": RemoveArmed;
   }
 }

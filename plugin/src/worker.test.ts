@@ -13,7 +13,14 @@ import { createRunnerClient } from "./adapter/runner-client.ts";
 import { createActions, type Actions } from "./actions.ts";
 import { createMonitor, type Monitor } from "./monitor.ts";
 import type { DoctorEnvironment, InstanceState, ToolKey } from "./contract.ts";
-import { CLI_MISMATCH, type ActionReply, type ActiveWorkspace, type ProdArmed, type RunnerSnapshot } from "./protocol.ts";
+import {
+  CLI_MISMATCH,
+  type ActionReply,
+  type ActiveWorkspace,
+  type ProdArmed,
+  type RemoveArmed,
+  type RunnerSnapshot,
+} from "./protocol.ts";
 import { fitSnapshot } from "./budget.ts";
 import * as panel from "./panel.tsx";
 import { workspaceKeyOf } from "./workspace-key.ts";
@@ -548,9 +555,9 @@ class Harness {
           ...orca,
           panels: {
             ...orca.panels,
-            post: (event: string, payload: unknown) => {
+            post: (event: string, payload: unknown, options?: { panel?: string }) => {
               if (this.failingPosts-- > 0) throw new Error("post refused");
-              orca.panels.post(event as "runner.changed", payload as RunnerSnapshot);
+              orca.panels.post(event as "runner.changed", payload as RunnerSnapshot, options);
             },
           } as typeof orca.panels,
         });
@@ -2381,6 +2388,7 @@ interface ReconfirmHookRig {
   afterReconfirm: (() => void) | null;
   prod: string;
   announced: ProdArmed[];
+  removeAnnounced: { armed: RemoveArmed; panelId: string }[];
 }
 
 function wireWithReconfirmHook(
@@ -2407,13 +2415,15 @@ function wireWithReconfirmHook(
     settings: () => ({ toolPaths: { tomcatHome: "", jdk8Home: "", gradleJdkHome: "", websquareHome: "" }, devDatabases: "", prodDatabases: "" }),
     clock: h.clock,
   });
-  const wired = { afterReconfirm: null, prod: "", announced: [] as ProdArmed[] } as ReconfirmHookRig;
+  const wired = { afterReconfirm: null, prod: "", announced: [] as ProdArmed[], removeAnnounced: [] } as unknown as ReconfirmHookRig;
   wired.actions = createActions({
     client,
     refreshStates: () => wired.monitor.refreshStates(),
     refreshWorkspaceAndStates: () => wired.monitor.refreshWorkspaceAndStates(),
     inspectOnDisk: (id) => wired.monitor.inspectOnDisk(id),
     find: (workspaceKey) => wired.monitor.find(workspaceKey),
+    sizeOf: (view) => wired.monitor.sizeOf(view),
+    sizeUnknownOf: (view) => wired.monitor.sizeUnknownOf(view),
     workspaceOf: (scope) => wired.monitor.workspaceOf(scope),
     takeTicket: (scope) => {
       const ticket = wired.monitor.takeTicket(scope);
@@ -2429,6 +2439,7 @@ function wireWithReconfirmHook(
     now: () => h.clock.now(),
     prodDatabases: () => wired.prod,
     announceProd: (armed) => void wired.announced.push(armed),
+    announceRemove: (armed, panelId) => void wired.removeAnnounced.push({ armed, panelId }),
   });
   wired.monitor = createMonitor({
     host,
@@ -2999,6 +3010,7 @@ describe("목록 한도와 전송 예산", () => {
     assert.ok(h.worker.posts.every(({ payload }) => bytes(payload) <= PANEL_EVENT_LIMIT));
     assert.deepEqual(Object.keys(snapshot.instances[1]!).sort(), [
       "alive",
+      "cleanupCandidate",
       "displayPath",
       "httpPort",
       "id",
@@ -3006,6 +3018,8 @@ describe("목록 한도와 전송 예산", () => {
       "openableUrl",
       "phase",
       "prodDatabase",
+      "sizeBytes",
+      "sizeUnknown",
       "stateReadable",
       "status",
       "transitioning",
@@ -3673,5 +3687,200 @@ describe("운영 DB 조회 모드", () => {
     const forRunning = await h.worker.request("runner.armProd", { requestId: "r1", workspaceKey: workspaceKeyOf(dir), kind: "start" });
     assert.deepEqual([forDev.ok, forRunning.ok], [false, false]);
     assert.deepEqual(announced(h), []);
+  });
+});
+
+describe("삭제된 작업트리 인스턴스 정리", () => {
+  const GONE = "aaaaaaaaaaaa";
+  const GONE_UUID = "00000000-0000-4000-8000-00000000000a";
+  const removeArmed = (h: Harness) =>
+    h.worker.posts.filter(({ event }) => event === "runner.removeArmed").map(({ payload }) => payload as RemoveArmed);
+  const goneTarget = (h: Harness) => ({ workspaceKey: workspaceKeyOf(path.join(h.root, "gone")), instanceId: GONE, instanceUuid: GONE_UUID });
+
+  /** 작업트리가 지워지고 중지된 인스턴스. 폴더에 크기를 아는 파일을 둔다. */
+  function seedGone(h: Harness, patch: Partial<InstanceState> = {}): InstanceState {
+    const state = h.writeState(h.state(path.join(h.root, "gone"), { id: GONE, instanceUuid: GONE_UUID, ...patch }));
+    fs.writeFileSync(h.file("otr", "instances", GONE, "app", "a.bin"), Buffer.alloc(1_000));
+    fs.writeFileSync(h.file("otr", "instances", GONE, "logs", "stdout.log"), Buffer.alloc(500));
+    return state;
+  }
+
+  async function measured(h: Harness): Promise<RunnerSnapshot> {
+    for (let wait = 0; wait < 250; wait++) {
+      const snapshot = await h.snapshot();
+      if (snapshot.cleanup.measuring === 0) return snapshot;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return assert.fail("용량을 다 재지 못했다");
+  }
+
+  async function armRemove(h: Harness, requestId = `r${removeArmed(h).length}`): Promise<string> {
+    const before = removeArmed(h).length;
+    const reply = await h.worker.request("runner.armRemove", { requestId, ...goneTarget(h) }, { panel: "runner" });
+    assert.ok(reply.ok, JSON.stringify(reply));
+    assert.equal(JSON.stringify(reply).includes("token"), false, "요청 응답에는 확인 토큰을 싣지 않는다");
+    const posted = removeArmed(h).slice(before);
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0]!.requestId, requestId);
+    const post = h.worker.posts.filter(({ event }) => event === "runner.removeArmed").at(-1);
+    assert.equal(post?.panel, "test-panel", "확인 토큰은 요청한 패널 하나에만 보낸다");
+    return posted[0]!.token;
+  }
+
+  const codeOf = (reply: ActionReply) => (reply.ok ? "accepted" : reply.code);
+
+  test("작업트리가 없고 중지된 인스턴스만 정리 대상이고, 그 폴더 용량을 재어 합계와 함께 싣는다", async () => {
+    const h = harness();
+    const state = seedGone(h);
+    await h.running(path.join(h.root, "gone-running"), { id: "bbbbbbbbbbbb", instanceUuid: OTHER_UUID });
+    const present = h.erpWorktree("present");
+    h.writeState(h.state(present, { id: "cccccccccccc", instanceUuid: "00000000-0000-4000-8000-00000000000c" }));
+    h.writeState(h.state(path.join(h.root, "gone-unknown"), { id: "dddddddddddd", instanceUuid: "00000000-0000-4000-8000-00000000000d", status: "unknown" }));
+    await h.start();
+
+    const snapshot = await measured(h);
+    const flags = Object.fromEntries(snapshot.instances.map((row) => [row.id, [row.cleanupCandidate, row.sizeBytes]]));
+    const stateBytes = fs.statSync(path.join(h.otrHome, "instances", GONE, "state.json")).size;
+    assert.deepEqual(flags, {
+      [GONE]: [true, stateBytes + 1_500],
+      bbbbbbbbbbbb: [false, null],
+      cccccccccccc: [false, null],
+      dddddddddddd: [false, null],
+    });
+    assert.deepEqual(snapshot.cleanup, { count: 1, bytes: stateBytes + 1_500, measuring: 0, unknown: 0 });
+    assert.equal(state.workspacePath, path.join(h.root, "gone"));
+  });
+
+  test("정리는 패널에 보낸 확인 토큰이 있는 한 번의 요청에만 CLI remove를 부른다", async () => {
+    const h = harness();
+    seedGone(h);
+    await h.start();
+    await measured(h);
+    const target = goneTarget(h);
+
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: "guess" })), "REMOVE_UNCONFIRMED");
+    assert.equal(codeOf(await h.worker.request("runner.remove", target as never)), "REMOVE_UNCONFIRMED");
+    const wrong = await armRemove(h);
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: `${wrong}x` })), "REMOVE_UNCONFIRMED");
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: wrong })), "REMOVE_UNCONFIRMED", "틀린 시도 뒤에는 그 확인도 쓸 수 없다");
+    assert.equal(h.commandRuns.length, 0);
+
+    const token = await armRemove(h);
+    const [armed] = removeArmed(h).slice(-1);
+    assert.deepEqual(
+      [armed!.workspaceName, armed!.sizeBytes !== null, armed!.sizeUnknown, armed!.prodDatabase, armed!.expiresInSeconds],
+      ["gone", true, false, false, 60],
+    );
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: token })), "accepted");
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: token })), "REMOVE_UNCONFIRMED", "확인은 한 번만 쓴다");
+    assert.equal(h.commandRuns.length, 1);
+    const { args, options, child } = h.commandRuns[0]!;
+    assert.deepEqual(args.slice(1), ["remove", "--id", GONE, "--instance", GONE_UUID, "--json"]);
+    assert.deepEqual(options.stdio, ["ignore", "pipe", "ignore"]);
+    assert.equal(options.shell, false);
+    assert.deepEqual((await settle(h)).pending.map(({ kind }) => kind), ["remove"]);
+
+    fs.rmSync(path.join(h.otrHome, "instances", GONE), { recursive: true });
+    const data = { id: GONE, instanceUuid: GONE_UUID, instanceDir: path.join(h.otrHome, "instances", GONE) };
+    child.stdout.emit("data", Buffer.from(JSON.stringify({ schemaVersion: 1, ok: true, command: "remove", data })));
+    child.emit("close", 0);
+    const done = await settle(h);
+    assert.deepEqual(done.pending, []);
+    assert.deepEqual(done.instances, []);
+    assert.deepEqual(done.cleanup, { count: 0, bytes: 0, measuring: 0, unknown: 0 });
+    assert.equal(done.notices[0]?.tone, "success");
+    assert.match(done.notices[0]?.message ?? "", /^gone\([\d.]+ MB\) 인스턴스 폴더를 지웠습니다\.$/);
+  });
+
+  test("정리 대상이 아니면 확인을 만들지 않고, 확인한 뒤 바뀌거나 시간이 지나면 CLI를 부르지 않는다", async () => {
+    const h = harness();
+    const running = await h.running(path.join(h.root, "gone"), { id: GONE, instanceUuid: GONE_UUID });
+    await h.start();
+    const target = goneTarget(h);
+    assert.equal(codeOf(await h.worker.request("runner.armRemove", { requestId: "r", ...target })), "NOT_CLEANABLE");
+    assert.equal(codeOf(await h.worker.request("runner.armRemove", { requestId: "bad id!", ...target })), "INVALID_INPUT");
+
+    h.writeState({ ...running, status: "stopped", phase: "idle", pid: null, webReady: false });
+    await h.closeServers();
+    const reappeared = await armRemove(h);
+    fs.mkdirSync(path.join(h.root, "gone"));
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: reappeared })), "NOT_CLEANABLE");
+    fs.rmSync(path.join(h.root, "gone"), { recursive: true });
+
+    const restarted = await armRemove(h);
+    h.writeState({ ...running, instanceUuid: OTHER_UUID, status: "stopped", phase: "idle", pid: null });
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: restarted })), "STALE_TARGET");
+    h.writeState({ ...running, status: "stopped", phase: "idle", pid: null });
+
+    const expired = await armRemove(h);
+    h.clock.advance(60_001);
+    assert.equal(codeOf(await h.worker.request("runner.remove", { ...target, removeToken: expired })), "REMOVE_UNCONFIRMED");
+    assert.equal(h.commandRuns.length, 0);
+    assert.deepEqual(removeArmed(h).map(({ requestId }) => requestId), ["r0", "r1", "r2"]);
+  });
+
+  test("운영 DB로 떴던 기록도 정리 대상이고 확인에 그 사실을 싣는다", async () => {
+    const h = harness();
+    seedGone(h, { dbMode: "prod", status: "failed" });
+    await h.start();
+    assert.equal((await measured(h)).instances[0]?.cleanupCandidate, true);
+    await armRemove(h);
+    assert.equal(removeArmed(h)[0]?.prodDatabase, true);
+  });
+
+  test("CLI가 거절한 이유를 알리고, 정리를 모르는 이전 CLI면 CLI 경로를 바꾸라고 알린다", async () => {
+    const h = harness();
+    seedGone(h);
+    await h.start();
+    await measured(h);
+    const target = goneTarget(h);
+    const failures = [
+      [{ code: "WORKSPACE_PRESENT", message: "작업트리 폴더가 남아 있거나 확인하지 못해 지우지 않았습니다." }, /작업트리 폴더가 남아 있거나.*\(WORKSPACE_PRESENT\)$/],
+      [{ code: "INVALID_ARGUMENT", message: "명령은 doctor, start, stop, restart, status, sync 중 하나여야 합니다." }, /인스턴스 정리\(remove\)를 모르는 이전 버전/],
+    ] as const;
+    for (const [at, [error, expected]] of failures.entries()) {
+      const token = await armRemove(h);
+      assert.ok((await h.worker.request("runner.remove", { ...target, removeToken: token })).ok);
+      const { child } = h.commandRuns[at]!;
+      child.stdout.emit("data", Buffer.from(JSON.stringify({ schemaVersion: 1, ok: false, command: at === 0 ? "remove" : null, error })));
+      child.emit("close", at === 0 ? 1 : 2);
+      const done = await settle(h);
+      assert.equal(done.notices[0]?.tone, "danger");
+      assert.match(done.notices[0]?.message ?? "", expected);
+      assert.equal(done.instances[0]?.cleanupCandidate, true, "지우지 못했으면 정리 대상으로 남는다");
+    }
+  });
+
+  test("한 패널이 받은 정리 확인은 다른 패널의 요청에 쓸 수 없다", async () => {
+    const h = harness();
+    seedGone(h);
+    const wired = wireWithReconfirmHook(h);
+    await wired.monitor.refreshWorkspaceAndStates();
+    const target = goneTarget(h);
+    assert.ok((await wired.actions.armRemove({ requestId: "r1", ...target }, "panel-a")).ok);
+    assert.deepEqual(wired.removeAnnounced.map(({ panelId }) => panelId), ["panel-a"]);
+    const { token } = wired.removeAnnounced[0]!.armed;
+    assert.equal(codeOf(await wired.actions.remove({ ...target, removeToken: token }, "panel-b")), "REMOVE_UNCONFIRMED");
+    assert.equal(codeOf(await wired.actions.remove({ ...target, removeToken: token }, "panel-a")), "REMOVE_UNCONFIRMED", "다른 패널이 쓰려 한 확인은 버린다");
+    await wired.actions.armRemove({ requestId: "r2", ...target }, "panel-a");
+    const second = wired.removeAnnounced[1]!.armed.token;
+    assert.equal(codeOf(await wired.actions.remove({ ...target, removeToken: second }, "panel-a")), "accepted");
+    assert.deepEqual(h.commandRuns.map(({ args }) => args[1]), ["remove"]);
+    wired.monitor.dispose();
+  });
+
+  test("allowlist는 remove를 id와 UUID로만 만들고 다른 모양은 받지 않는다", () => {
+    assert.deepEqual(runnerArgs({ kind: "remove", instanceId: GONE, instanceUuid: GONE_UUID }), {
+      ok: true,
+      args: ["remove", "--id", GONE, "--instance", GONE_UUID, "--json"],
+    });
+    for (const bad of [
+      { kind: "remove", instanceId: GONE },
+      { kind: "remove", instanceId: "../x", instanceUuid: GONE_UUID },
+      { kind: "remove", instanceId: GONE, instanceUuid: "none" },
+      { kind: "remove", instanceId: GONE, instanceUuid: GONE_UUID, workspacePath: WORKTREE },
+    ]) {
+      assert.equal(runnerArgs(bad as never).ok, false, JSON.stringify(bad));
+    }
   });
 });

@@ -14,6 +14,7 @@ import {
   DEFAULT_START_TIMEOUT_MS,
   DEFAULT_STOP_TIMEOUT_MS,
   doctor,
+  remove,
   restart,
   start,
   status,
@@ -36,6 +37,9 @@ const USAGE = `사용법: orca-tomcat-runner <명령> [옵션]
   restart  [--workspace <dir>] [--no-build] [--allow-prod] [--instance <uuid>] [--json]
   status   [--workspace <dir> | --all] [--json]
   sync     [--workspace <dir>] [--json]
+  remove   --id <hash> [--instance <uuid>] [--json]
+
+  remove는 작업트리 폴더가 없고 Tomcat이 중지된 인스턴스의 폴더(OTR_HOME\\instances\\<hash>)만 지웁니다.
 
   --workspace를 생략하면 현재 폴더를 씁니다.
   --split-settings·--db-lists는 Orca 플러그인이 붙이는 호환 표시입니다(doctor·start·restart·sync). 동작은 바뀌지 않습니다.
@@ -72,6 +76,7 @@ const OPTIONS: Record<Command, Record<string, OptionKind>> = {
   },
   status: { workspace: "value", all: "flag", json: "flag" },
   sync: { workspace: "value", json: "flag", [SETTINGS_SPLIT_FLAG]: "flag", [DB_LISTS_FLAG]: "flag" },
+  remove: { id: "value", [EXPECT_INSTANCE_FLAG]: "value", json: "flag" },
 };
 
 type ParsedOptions = Map<string, string | true>;
@@ -91,7 +96,7 @@ function usageError(message: string): OtrError {
 
 function parseCommand(value: string | undefined): Command {
   const command = COMMANDS.find((candidate) => candidate === value);
-  if (command === undefined) throw usageError("명령은 doctor, start, stop, restart, status, sync 중 하나여야 합니다.");
+  if (command === undefined) throw usageError("명령은 doctor, start, stop, restart, status, sync, remove 중 하나여야 합니다.");
   return command;
 }
 
@@ -182,6 +187,11 @@ async function run(runtime: Runtime, command: Command, options: ParsedOptions): 
       return options.has("all") ? statusAll(runtime) : status(runtime, { workspace });
     case "sync":
       return sync(runtime, { workspace });
+    case "remove": {
+      const id = text(options, "id");
+      if (id === null || !isInstanceId(id)) throw usageError("remove에는 12자리 16진수 --id가 필요합니다.");
+      return remove(runtime, { id, expectInstance: expectedInstance(options, false) });
+    }
   }
 }
 
@@ -198,7 +208,8 @@ function describeInstance(instance: InstanceState): string {
   ].join("\n");
 }
 
-function describe(data: CommandData[Command]): string {
+function describe(command: Command, data: CommandData[Command]): string {
+  if (command === "remove") return `${(data as CommandData["remove"]).instanceDir} 인스턴스 폴더를 지웠습니다.`;
   if ("instances" in data) return data.instances.map(describeInstance).join("\n") || "인스턴스가 없습니다.";
   if ("instance" in data) return data.instance === null ? `${data.id}  ${data.status}` : describeInstance(data.instance);
   if ("copied" in data) return `복사 ${data.copied} · 건너뜀 ${data.skipped} · 정리 ${data.removed}`;
@@ -253,7 +264,7 @@ export async function main(argv: string[]): Promise<number> {
       ...(outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
     } as Extract<Envelope, { ok: true }>;
     const envelope = redactEnvelope(success, dbHosts);
-    process.stdout.write(`${json ? JSON.stringify(envelope) : describe(envelope.data)}\n`);
+    process.stdout.write(`${json ? JSON.stringify(envelope) : describe(command, envelope.data)}\n`);
     reported = true;
     if (!json) for (const warning of envelope.warnings ?? []) process.stderr.write(`경고: ${warning}\n`);
     await outcome.waitForJvmExit?.();

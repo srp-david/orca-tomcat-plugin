@@ -22,4 +22,5 @@ export default defineCheck({
   "bot-chat-prod-blocked": scene(scenarios["bot-chat-prod-blocked"]),
   "env-needs-setting": scene(scenarios["env-needs-setting"]),
   "prod-running": scene(scenarios["prod-running"]),
+  cleanup: scene(scenarios.cleanup),
 });
