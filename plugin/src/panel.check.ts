@@ -30,7 +30,7 @@ const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" =
 
 const entry = (name: string, host: string, sid: string, username: string) => ({ name, host, port: 1521, sid, username });
 const importFile = (prodDatabases: JsonValue[]) =>
-  JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects: { "erp-gg": { prodDatabases } } }, null, 2);
+  JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects: { "erp-gg": { prodDatabases } } });
 const importing = (text: string) => ({ settingsImport: { text, base: { "erp-gg": SETTINGS["erp-gg.prodDatabases"] } } });
 const IMPORT_PREVIEW = importing(
   importFile([

@@ -1703,6 +1703,17 @@ describe("설정 내보내기·가져오기", () => {
       assertClean(view);
     });
 
+    test("288-5 내용을 연 채 프로젝트를 바꾸면 보이는 내용도 지금 내보낼 내용으로 바뀐다", async () => {
+      const { view, host } = await openTransfer();
+      await view.select({ label: "내보낼 프로젝트" }, "all");
+      await view.press({ role: "button", text: "내용 보기" });
+      await view.select({ label: "내보낼 프로젝트" }, "erp-gg");
+      const shown = view.valueOf({ label: "내보낼 내용" });
+      await view.press({ role: "button", text: "내보내기" });
+      assert.equal(shown, savedFiles(host)[0]!.data);
+      assert.deepEqual(Object.keys(JSON.parse(String(shown)).projects), ["erp-gg"]);
+    });
+
     test("고른 프로젝트가 모두 비었으면 내용을 보이지 않고 이유를 보인다", async () => {
       const { view } = await openTransfer({ settings: { "erp-gg.prodDatabases": "", "erp-ggfac.prodDatabases": FAC } });
       await view.select({ label: "내보낼 프로젝트" }, "erp-gg");
@@ -1833,6 +1844,52 @@ describe("설정 가져오기 (붙여넣기)", () => {
     await view.settled();
     assert.ok(view.find({ type: "Callout", label: "가져오지 못했습니다", text: /미리보기를 다시 누르세요/ }));
     assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), FILE);
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+  });
+
+  test("288-1 미리보기 뒤 패널 기억·저장소·worker 요청 어디에도 입력에만 있던 표식(설정 주석 메모, 중복 멤버의 앞쪽 값)이 없다", async () => {
+    const memo = `# 메모 fake-memo-marker | 담당\n${GG}`;
+    const host = mockHost({
+      settings: { ...SETTINGS, "erp-gg.prodDatabases": memo },
+      requests: { "runner.snapshot": STATE, "runner.visibility": null, ...ARMED, "runner.importSettings": { ok: true } },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings" } } });
+    await expand(view, "가져오기");
+    const hidden = '{"prodDatabases":[{"name":"HIDDEN","host":"hidden-marker.fake.example","port":1521,"sid":"H","username":"fake-h"}]}';
+    const pasted = FILE.replace('"projects":{', `"projects":{"erp-gg":${hidden},`);
+    await paste(view, `  ${pasted}\n`);
+    assert.ok(view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }));
+    const remembered = JSON.stringify([view.persisted, host.data().storage]);
+    for (const marker of ["hidden-marker", "HIDDEN", "fake-memo-marker"]) assert.equal(remembered.includes(marker), false, marker);
+    assert.deepEqual(view.persisted.plugin.settingsImport, { text: FILE, base: { "erp-gg": GG } }, "정규 JSON과 항목 기준 글만 기억한다");
+    await view.press({ role: "button", text: "확인하고 저장" });
+    await announce(view, host);
+    const sent = JSON.stringify(requestsOf(host, "runner.importSettings"));
+    for (const marker of ["hidden-marker", "HIDDEN", "fake-memo-marker"]) assert.equal(sent.includes(marker), false, marker);
+  });
+
+  test("288-1 비밀번호처럼 보여 거절한 입력은 붙여넣기 칸에서도 비우고, 형식 오류는 고칠 수 있게 남긴다", async () => {
+    const { view } = await openImport();
+    await paste(view, fileOf({ "erp-gg": { prodDatabases: [{ ...item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-u"), passwd: "fake-file-pass" }] } }));
+    assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), "");
+    assert.equal(shows(view, /fake-file-pass/), false);
+    const broken = fileOf({ "erp-gg": { prodDatabases: [item("HYPERTEXERP", "prod-db.fake.example", 0, "PROD1", "fake-u")] } });
+    await paste(view, broken);
+    assert.match(view.find({ type: "Callout", label: "가져오지 못했습니다" })?.text ?? "", /포트\(port\) 형식이 틀렸습니다/);
+    assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), broken);
+  });
+
+  test("288-2 지금 운영 접속에 형식이 틀린 줄이 있으면 미리보기를 열지 않고 먼저 고치라고 알린다", async () => {
+    const host = mockHost({
+      settings: { ...SETTINGS, "erp-gg.prodDatabases": `${GG}\nbroken line` },
+      requests: { "runner.snapshot": STATE, "runner.visibility": null, ...ARMED },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings" } } });
+    await expand(view, "가져오기");
+    await paste(view, FILE);
+    assert.equal(view.find({ type: "Callout", label: /^가져오기 미리보기/ }), null);
+    assert.match(view.find({ type: "Callout", label: "가져오지 못했습니다" })?.text ?? "", /erp-gg 운영 DB 접속 4번째 줄의 형식이 .*설정 탭에서 먼저 고친 뒤/);
     assert.equal(view.valueOf({ label: "가져올 설정 파일 내용" }), FILE);
     assert.equal(view.persisted.plugin.settingsImport ?? null, null);
   });

@@ -73,7 +73,7 @@ import {
   type SettingsField,
   type SettingsValues,
 } from "./settings-format.ts";
-import { buildExport, diffImport, parseImport, type ImportChange } from "./settings-transfer.ts";
+import { buildExport, diffImport, importBase, importBaseProblem, parseImport, type ImportChange } from "./settings-transfer.ts";
 import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
 import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
@@ -159,7 +159,7 @@ const importOpen = atom(false);
 
 type ExportScope = Project | "all";
 const exportScope = atom<ExportScope>("all");
-const exportShown = atom<ExportScope | null>(null);
+const exportShown = atom(false);
 type TransferNotice = { tone: "success" | "neutral" | "danger"; title: string; lines: string[] };
 const transferNotice = atom<TransferNotice | null>(null);
 let transferTimer: ReturnType<typeof setTimeout> | undefined;
@@ -585,7 +585,7 @@ function showExportContent(scope: ExportScope): void {
   const content = exportContent(scope);
   if (content === null) return;
   if (content.json === null) return notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: content.notes });
-  set(exportShown, scope);
+  set(exportShown, true);
 }
 
 const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
@@ -599,7 +599,8 @@ function restoreImport(): void {
     typeof (pending as PendingImport).base === "object" &&
     (pending as PendingImport).base !== null;
   const parsed = shaped ? parseImport((pending as PendingImport).text) : null;
-  if (parsed?.ok === true && parsed.projects.every(({ project }) => typeof (pending as PendingImport).base[project] === "string")) return;
+  const canonical = parsed?.ok === true && parsed.text === (pending as PendingImport).text;
+  if (canonical && parsed.projects.every(({ project }) => typeof (pending as PendingImport).base[project] === "string")) return;
   set(importPending, null);
   if (parsed !== null && !parsed.ok) notifyTransfer(importFailed(parsed.error));
 }
@@ -607,11 +608,20 @@ function restoreImport(): void {
 function previewImport(): void {
   const all = read(forms);
   if (all === null) return;
-  const text = read(importText);
-  const parsed = parseImport(text);
-  if (!parsed.ok) return notifyTransfer(importFailed(parsed.error));
+  const parsed = parseImport(read(importText));
+  if (!parsed.ok) {
+    if (parsed.secret) set(importText, "");
+    return notifyTransfer(importFailed(parsed.error));
+  }
+  const base: Partial<Record<Project, string>> = {};
+  for (const { project } of parsed.projects) {
+    const baseline = all[project].baseline.prodDatabases;
+    const made = importBase(baseline);
+    if (made === null) return notifyTransfer(importFailed(importBaseProblem(project, baseline)!));
+    base[project] = made;
+  }
   notifyTransfer(null);
-  set(importPending, { text, base: Object.fromEntries(parsed.projects.map(({ project }) => [project, all[project].baseline.prodDatabases])) });
+  set(importPending, { text: parsed.text, base });
   set(importText, "");
 }
 
@@ -1769,16 +1779,16 @@ function TransferNoticeView() {
 }
 
 function ExportContentView() {
-  const scope = read(exportShown);
-  const json = scope === null ? null : (exportContent(scope)?.json ?? null);
-  if (scope === null || json === null) return null;
+  const scope = read(exportScope);
+  const json = read(exportShown) ? (exportContent(scope)?.json ?? null) : null;
+  if (json === null) return null;
   return (
     <Stack gap="xs">
       <Field label="내보낼 내용" description={`「내보내기」로 저장되는 내용과 같습니다(${scope === "all" ? "전체 프로젝트" : scope}). 칸을 눌러 모두 선택(Ctrl+A)해 복사하면 메신저로 보낼 수 있습니다.`}>
         <Textarea label="내보낼 내용" labelHidden rows={12} value={json} />
       </Field>
       <Row gap="xs">
-        <Button size="sm" variant="ghost" onPress={() => set(exportShown, null)}>
+        <Button size="sm" variant="ghost" onPress={() => set(exportShown, false)}>
           내용 닫기
         </Button>
       </Row>

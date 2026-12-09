@@ -65,6 +65,14 @@ export function importBase(current: string): string | null {
   return parsed.error === null ? composeLines(parsed.entries) : null;
 }
 
+/** importBase를 만들 수 없을 때(지금 운영 접속 형식이 틀림) 알릴 문구. 만들 수 있으면 null이다. */
+export function importBaseProblem(project: Project, current: string): string | null {
+  const { error } = parseProdSetting(current);
+  return error === null
+    ? null
+    : `${project} 운영 DB 접속 ${error} 가져오면 지워질 비밀번호를 정할 수 없어 아무것도 저장하지 않았습니다. 설정 탭에서 먼저 고친 뒤 다시 미리보기를 누르세요.`;
+}
+
 export type ImportedProject = { project: Project; entries: ProdEntry[]; text: string };
 /** text는 검사한 구조로 다시 만든 정규 JSON이다. 기억하거나 worker에 보낼 때 붙여넣은 원문 대신 쓴다. secret은 비밀번호로 보여 거절한 것이다. */
 export type ParsedImport = { ok: true; projects: ImportedProject[]; text: string } | { ok: false; error: string; secret: boolean };
