@@ -15,11 +15,9 @@ const USERNAME = /^[^|\s]+$/;
 
 export const PROD_FORMAT = "JNDI이름=host:port:SID|계정";
 
-/** 운영 접속 한 건의 칸(비밀번호 없음). 설정 내보내기 파일의 항목 모양이기도 하다. */
 export type ProdEntry = { name: string; host: string; port: number; sid: string; username: string };
 export type ProdField = keyof ProdEntry;
 
-/** 형식이 틀린 첫 칸. 운영 줄 검사(parseProdSetting)와 같은 규칙이다. */
 export function prodFieldProblem({ name, host, port, sid, username }: ProdEntry): ProdField | null {
   if (!JNDI_NAME.test(name)) return "name";
   if (!HOST.test(host)) return "host";

@@ -16,10 +16,8 @@ import {
  */
 export const SETTINGS_FILE_FORMAT = "orca-tomcat-runner.settings";
 export const SETTINGS_FILE_VERSION = 1;
-/** 붙여넣은 내용은 신뢰하지 않는다. 이보다 크면(UTF-8 바이트) 읽지 않는다. */
 export const IMPORT_LIMIT_BYTES = 64 * 1024;
 
-/** 항목의 칸(이 순서로 검사한다)과 오류 문구에 쓰는 이름 */
 const FIELD_NAMES = new Map<ProdField, string>([
   ["name", "JNDI 이름"],
   ["host", "호스트"],
@@ -34,7 +32,6 @@ const NO_PASSWORDS = "비밀번호는 파일에 넣지 않습니다. 각자 설�
 
 export type ExportFile = { json: string | null; notes: string[] };
 
-/** 저장된 운영 접속 글로 내보낼 파일을 만든다. 빈 프로젝트·형식이 틀린 프로젝트는 빼고 그 이유를 notes에 담는다. 남는 것이 없으면 json이 null이다. */
 export function buildExport(prodTexts: Partial<Record<Project, string>>): ExportFile {
   const projects: Partial<Record<Project, { prodDatabases: ProdEntry[] }>> = {};
   const notes: string[] = [];
@@ -51,7 +48,6 @@ export function buildExport(prodTexts: Partial<Record<Project, string>>): Export
   return { json: `${JSON.stringify(file, null, 2)}\n`, notes };
 }
 
-/** 가져올 한 프로젝트. text는 그 프로젝트 운영 접속 칸에 쓸 글이다. */
 export type ImportedProject = { project: Project; entries: ProdEntry[]; text: string };
 export type ParsedImport = { ok: true; projects: ImportedProject[] } | { ok: false; error: string };
 
@@ -59,13 +55,11 @@ type Path = readonly (string | number)[];
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** 오류 문구에 싣는 이름(알 수 없는 프로젝트·필드). 40자까지만, 제어 문자는 빼고 보인다. */
 const clip = (key: string): string => {
   const plain = key.replace(/[\u0000-\u001f\u007f]/g, "?");
   return plain.length > 40 ? `${plain.slice(0, 40)}…` : plain;
 };
 
-/** 오류가 난 자리. 프로젝트 이름·칸 이름을 앞에 두고, 항목은 번호로만 보인다. */
 function where(path: Path): string {
   const [top, project, list, index, ...rest] = path;
   if (top === undefined) return "파일 맨 위";
@@ -78,7 +72,6 @@ function where(path: Path): string {
   return [item, ...rest.map((part) => clip(String(part)))].join(" ");
 }
 
-/** 비밀번호처럼 보이는 필드 이름을 어느 깊이에서든 찾는다. 값은 보지 않고 싣지도 않는다. */
 function secretKey(value: unknown, path: Path): string | null {
   if (Array.isArray(value)) {
     for (const [index, item] of value.entries()) {
@@ -110,7 +103,6 @@ function utf8Bytes(text: string): number {
   return bytes;
 }
 
-/** 항목 하나를 기존 운영 줄 규칙으로 검사한다. 맞으면 그 항목, 틀리면 오류 문구다. */
 function readEntry(item: unknown, path: Path): ProdEntry | string {
   const at = where(path);
   if (!isRecord(item)) return `${at}이 객체가 아닙니다.`;
@@ -124,7 +116,6 @@ function readEntry(item: unknown, path: Path): ProdEntry | string {
     }
   }
   const entry = item as ProdEntry;
-  // 기존 줄 검사로 거른다: 칸에 끼워 넣은 `|` 뒤 값은 예전 형식 비밀번호로 본다.
   if (inlinePasswordLine(composeLines([entry])) !== null) return `${at}: 비밀번호처럼 보이는 값(| 뒤 값)이 있어 읽지 않았습니다. ${NO_PASSWORDS}`;
   const bad = prodFieldProblem(entry);
   if (bad !== null) return `${at}의 ${FIELD_NAMES.get(bad)}(${bad}) 형식이 틀렸습니다.`;
@@ -187,13 +178,8 @@ export function parseImport(raw: string): ParsedImport {
 }
 
 export type ImportChange = "added" | "changed" | "same" | "removed";
-/** dropsPassword: 저장하면 보관함에 저장된 그 이름의 비밀번호가 지워진다(접속 대상이 바뀌거나 목록에서 빠짐). */
 export type ImportRow = { name: string; change: ImportChange; dropsPassword: boolean };
 
-/**
- * 지금 운영 접속 글과 가져올 목록의 차이. 가져오면 목록 전체를 바꾸므로 지금만 있는 이름은 지워진다.
- * 같은지는 보관함이 비밀번호를 묶는 접속 대상(targetOf)으로 본다. saved는 보관함에 비밀번호가 있는 이름이다.
- */
 export function diffImport(current: string, incoming: readonly ProdEntry[], saved: ReadonlySet<string>): ImportRow[] {
   const before = prodTargets(current);
   const names = new Set(incoming.map(({ name }) => name));

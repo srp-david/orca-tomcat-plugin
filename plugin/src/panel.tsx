@@ -124,7 +124,6 @@ const saveNotice = atom<string | null>(null);
 const saving = atom(false);
 /** 설정 탭 구역을 사람이 펼치거나 접은 기록(`프로젝트:구역`). 없으면 문제가 있을 때만 펼친다. */
 const sectionOpen = atom<Record<string, boolean>>({});
-/** 저장(설정 탭 저장·가져오기) 1단계를 보내고 worker가 이 패널에 저장 토큰을 보내기를 기다리는 요청. 한 번에 하나다(saving). */
 let awaitingToken: { requestId: string; submit: (token: string) => Promise<void>; fail: (message: string) => void } | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const SAVE_WAIT_MS = 10_000;
@@ -140,7 +139,6 @@ const importOpen = atom(false);
 
 type ExportScope = Project | "all";
 const exportScope = atom<ExportScope>("all");
-/** 설정 내보내기·가져오기 안내. 실행 탭 명령 결과 안내와 같은 수명이다: 실패(danger)는 닫을 때까지, 나머지는 10초 뒤 사라진다. */
 type TransferNotice = { tone: "success" | "neutral" | "danger"; title: string; lines: string[] };
 const transferNotice = atom<TransferNotice | null>(null);
 let transferTimer: ReturnType<typeof setTimeout> | undefined;
@@ -427,10 +425,6 @@ function revertSettings(project: Project): void {
   set(saveError, null);
 }
 
-/**
- * 저장 1단계(runner.armSettings). worker가 이 패널에만 보낸 토큰(runner.settingsArmed)이 오면 submit으로 2단계를 보낸다.
- * 토큰이 오지 않거나 1단계가 거절되면 fail을 부른다.
- */
 async function armSettings(kind: string, submit: (token: string) => Promise<void>, fail: (message: string) => void): Promise<void> {
   const requestId = `${kind}-${Date.now().toString(36)}-${(armCounter += 1)}`;
   const waiting = { requestId, submit, fail };
@@ -453,7 +447,6 @@ async function armSettings(kind: string, submit: (token: string) => Promise<void
   }
 }
 
-/** 설정 탭 저장. 고른 프로젝트 몫만 저장한다. */
 async function saveSettings(project: Project): Promise<void> {
   const form = read(forms)?.[project];
   if (form === undefined || read(saving)) return;
@@ -523,7 +516,6 @@ async function exportSettings(scope: ExportScope): Promise<void> {
 
 const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
 
-/** 다시 연 패널에 기억된 가져오기를 같은 검사로 다시 본다. 모양이 틀리거나 거절 대상이면 비우고 이유를 보인다. */
 function restoreImport(): void {
   const pending: unknown = read(importPending);
   if (pending === null) return;
@@ -538,7 +530,6 @@ function restoreImport(): void {
   if (parsed !== null && !parsed.ok) notifyTransfer(importFailed(parsed.error));
 }
 
-/** 가져오기 1단계: 붙여넣은 내용을 검사해 미리보기를 연다. 아무것도 저장하지 않는다. 거절한 내용은 기억하지 않는다. */
 function previewImport(): void {
   const all = read(forms);
   if (all === null) return;
@@ -555,7 +546,6 @@ function cancelImport(): void {
   set(importText, "");
 }
 
-/** 가져오기 2단계(미리보기 안의 「확인하고 저장」). 설정 탭 저장과 같은 저장 토큰으로 보낸다. */
 async function confirmImport(shown: Project): Promise<void> {
   const pending = read(importPending);
   if (pending === null || read(saving)) return;
@@ -1728,7 +1718,6 @@ const CHANGE_LABELS: Record<ImportChange, [string, Tone]> = {
   removed: ["지워짐", "danger"],
 };
 
-/** 가져오기 미리보기(1단계). 파일에 있는 프로젝트마다 운영 접속을 이름별로 비교하고, 「확인하고 저장」(2단계)을 눌러야 저장한다. */
 function ImportPreview({ state, pending, shown }: { state: RunnerSnapshot; pending: PendingImport; shown: Project }) {
   const parsed = parseImport(pending.text);
   const all = read(forms);

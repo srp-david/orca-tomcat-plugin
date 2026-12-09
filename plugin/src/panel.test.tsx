@@ -1577,7 +1577,6 @@ describe("명령 결과 안내 닫기", () => {
 describe("설정 내보내기·가져오기", () => {
   const GG = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
   const FAC = "CONTROL=prod-fac.fake.example:1521:PROD3|fake-f";
-  /** 경로 4개, 예전 형식 비밀번호, 주석 줄 비밀번호가 남은 설정. 보관함에도 비밀번호가 있다. */
   const SETTINGS = {
     "erp-gg.tomcatHome": "C:\\fake\\tomcat",
     "erp-gg.jdk8Home": "C:\\fake\\jdk8",
@@ -1688,7 +1687,6 @@ describe("설정 가져오기 (붙여넣기)", () => {
   const SETTINGS = { "erp-gg.tomcatHome": "C:\\fake\\tomcat", "erp-gg.prodDatabases": GG, "erp-ggfac.prodDatabases": FAC };
   const item = (name: string, host: string, port: number, sid: string, username: string) => ({ name, host, port, sid, username });
   const fileOf = (projects: Record<string, unknown>) => JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects });
-  /** HYPERTEXERP 그대로, FACTORY 호스트 바뀜, NEW 새로 생김, OLD 지워짐 */
   const FILE = fileOf({
     "erp-gg": {
       prodDatabases: [
@@ -1712,7 +1710,6 @@ describe("설정 가져오기 (붙여넣기)", () => {
     await view.type({ label: "가져올 설정 파일 내용" }, text, { replace: true });
     await view.press({ role: "button", text: "미리보기" });
   };
-  /** 미리보기의 이름 한 줄. 줄의 key(`import:프로젝트:이름`)는 경로 끝에 붙는다. */
   const rowText = (view: TestPanel, project: string, name: string) =>
     only(view.findAll({ type: "Row" }).filter(({ path }) => path.endsWith(`.import:${project}:${name}`))).text;
   const announce = (view: TestPanel, host: MockHost, token = "import-token") =>

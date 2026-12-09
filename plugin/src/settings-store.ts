@@ -125,7 +125,6 @@ export interface SettingsStore {
   load(): Promise<LoadedSettings>;
   arm(input: unknown, panelId: string): SettingsConfirmation | SettingsReply;
   save(input: unknown, panelId: string): Promise<SettingsReply>;
-  /** 설정 가져오기(SettingsImport). save와 같은 저장 토큰을 쓰고, 파일에 있는 프로젝트를 모두 검사한 뒤에만 쓴다. */
   importSettings(input: unknown, panelId: string): Promise<SettingsReply>;
 }
 
@@ -729,10 +728,6 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     return { ok: true };
   }
 
-  /**
-   * 가져올 프로젝트를 모두 먼저 검사(미리보기 뒤 바뀜, 예전 비밀번호 이전 대기)하고, 하나라도 걸리면 아무것도 쓰지 않는다.
-   * 쓰기는 설정 탭 저장(write)과 같아, 대상이 바뀌거나 빠진 이름의 비밀번호는 그 프로젝트 보관함에서 지운다.
-   */
   async function writeImport(projects: readonly ImportedProject[], base: Record<string, string>): Promise<SettingsReply> {
     const current = await orca.settings.get();
     for (const { project, text } of projects) {

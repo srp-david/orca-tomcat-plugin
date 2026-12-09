@@ -29,7 +29,6 @@ const manifest = JSON.parse(
 ) as Record<string, any>;
 
 const WORKER_METHODS = new Set(["workspace.readContext", "workspace.list", "statusBar.update", "secrets.protection"]);
-/** files.saveAs는 설정 내보내기 파일을 Orca 저장 창에 넘길 때만 쓴다(플러그인은 저장 경로를 모른다). */
 const PANEL_METHODS = new Set(["shell.openExternal", "files.saveAs"]);
 
 function refusedHostCalls(text: string, allowed: ReadonlySet<string>): string[] {

@@ -31,7 +31,6 @@ const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" =
 const entry = (name: string, host: string, sid: string, username: string) => ({ name, host, port: 1521, sid, username });
 const importFile = (prodDatabases: JsonValue[]) =>
   JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects: { "erp-gg": { prodDatabases } } }, null, 2);
-/** 설정 탭 가져오기 미리보기 중(패널 기억). base는 미리보기에서 본 erp-gg 운영 접속 글이다. */
 const importing = (text: string) => ({ settingsImport: { text, base: { "erp-gg": SETTINGS["erp-gg.prodDatabases"] } } });
 const IMPORT_PREVIEW = importing(
   importFile([
@@ -40,7 +39,6 @@ const IMPORT_PREVIEW = importing(
     entry("NEW", "new-db.fake.example", "NEW1", "fake-n"),
   ]),
 );
-/** 비밀번호처럼 보이는 필드가 든 내용. 다시 열 때 거절하고 기억에서 비운다. */
 const IMPORT_ERROR = importing(importFile([{ ...entry("HYPERTEXERP", "prod-db.fake.example", "PROD1", "fake-u"), password: "fake-file-pass" }]));
 
 export default defineCheck({

@@ -5188,7 +5188,6 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     const FAC = "CONTROL=prod-fac.fake.example:1521:PROD3|fake-f";
     const item = (name: string, host: string, port: number, sid: string, username: string) => ({ name, host, port, sid, username });
     const fileOf = (projects: Record<string, unknown>) => JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects });
-    /** HYPERTEXERP는 그대로, FACTORY는 호스트가 바뀜, NEW는 새로 생김, OLD는 빠짐 */
     const GG_FILE = fileOf({
       "erp-gg": {
         prodDatabases: [
@@ -5223,7 +5222,6 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       return (posted.payload as SettingsArmed).token;
     }
 
-    /** 설정 탭 미리보기가 본 운영 접속(비밀번호를 지운 글). 주지 않으면 지금 설정이다. */
     async function basesOf(h: Harness, projects: readonly string[], base: Record<string, string> = {}) {
       const current = await h.orca.settings.get();
       return Object.fromEntries(projects.map((project) => [project, base[project] ?? stripProdPasswords(String(current[`${project}.prodDatabases`] ?? ""))]));
@@ -5273,7 +5271,6 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(codeOfReply(forged), "SETTINGS_UNCONFIRMED");
       assert.equal(codeOfReply(await h.worker.request("runner.importSettings", body as never, PANEL)), "SETTINGS_UNCONFIRMED");
 
-      // 테스트 도구는 패널 id가 하나라, 다른 패널의 요청은 저장 모듈에 패널 id를 직접 넘겨 본다.
       const announced: SettingsArmed[] = [];
       const store = createSettingsStore({ orca: h.orca, now: () => h.clock.now(), log: () => undefined, announce: (armed) => announced.push(armed), saved: async () => undefined });
       store.arm({ requestId: "i9" }, "panel-a");
