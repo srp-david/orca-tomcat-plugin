@@ -73,7 +73,7 @@ import {
   type SettingsField,
   type SettingsValues,
 } from "./settings-format.ts";
-import { buildExport, diffImport, importBase, parseImport, type ImportChange } from "./settings-transfer.ts";
+import { buildExport, diffImport, importBase, parseImport, type ImportChange, type ImportedProject } from "./settings-transfer.ts";
 import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
 import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
@@ -149,11 +149,13 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const SAVE_WAIT_MS = 10_000;
 
 /**
- * 미리보기 중인 가져오기. 붙여넣은 원문(검사를 통과한 것만)과 미리보기에서 본 프로젝트별 운영 접속 글이다. 패널을 다시 열어도
- * 미리보기가 남도록 기억하고, 저장·취소하거나 다시 읽어 거절되면 비운다. 거절한 원문은 여기에 두지 않는다.
+ * 패널을 다시 열어도 미리보기가 남도록 기억하는 값. 검사를 통과한 정규 JSON 글 하나뿐이고, 저장·취소하거나 거절되면 비운다.
+ * 열린 미리보기(importOpened)의 기준 글은 기억하지 않고 미리보기를 열 때 그때의 설정으로 만든다.
  */
-type PendingImport = { text: string; base: Partial<Record<Project, string>> };
-const importPending = atom<PendingImport | null>("settingsImport", null, { persist: "plugin" });
+const importPending = atom<string | null>("settingsImport", null, { persist: "plugin" });
+type OpenedImport = { text: string; projects: ImportedProject[]; base: Partial<Record<Project, string>> };
+const importOpened = atom<OpenedImport | null>(null);
+let restoreImportAfterRead = false;
 const importText = atom("");
 const importOpen = atom(false);
 
@@ -332,7 +334,7 @@ export function setup(ctx: PanelContext): () => void {
     }),
     settings.onDidChange(() => void loadSettings()),
   );
-  restoreImport();
+  restoreImportAfterRead = true;
   // 패널을 (다시) 열면 지난 명령의 안내는 지운 상태로 받는다.
   void load("runner.snapshot", { opened: true });
   void loadSettings();
@@ -374,6 +376,10 @@ async function loadSettings(): Promise<void> {
       }),
     ) as Record<Project, ProjectForm>;
     set(forms, next);
+    if (restoreImportAfterRead) {
+      restoreImportAfterRead = false;
+      restoreImport();
+    }
   } catch (error) {
     set(saveError, `설정을 읽지 못했습니다: ${messageOf(error)}`);
   }
@@ -594,48 +600,52 @@ function showExportContent(scope: ExportScope): void {
 
 const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
 
-function restoreImport(): void {
-  const pending: unknown = read(importPending);
-  if (pending === null) return;
-  const shaped =
-    typeof pending === "object" &&
-    typeof (pending as PendingImport).text === "string" &&
-    typeof (pending as PendingImport).base === "object" &&
-    (pending as PendingImport).base !== null;
-  const parsed = shaped ? parseImport((pending as PendingImport).text) : null;
-  const canonical = parsed?.ok === true && parsed.text === (pending as PendingImport).text;
-  if (canonical && parsed.projects.every(({ project }) => typeof (pending as PendingImport).base[project] === "string")) return;
-  set(importPending, null);
-  if (parsed !== null && !parsed.ok) notifyTransfer(importFailed(parsed.error));
-}
-
-function previewImport(): void {
+/** 「미리보기」 버튼과 기억된 미리보기 되살리기가 함께 쓰는 하나뿐인 길이다. 지금 설정을 읽은 뒤에만 연다. */
+function openImport(text: string): void {
   const all = read(forms);
   if (all === null) return;
-  const parsed = parseImport(read(importText));
+  const refuse = (message: string) => {
+    closeImport();
+    notifyTransfer(importFailed(message));
+  };
+  const parsed = parseImport(text);
   if (!parsed.ok) {
     if (parsed.secret) set(importText, "");
-    return notifyTransfer(importFailed(parsed.error));
+    return refuse(parsed.error);
   }
   const base: Partial<Record<Project, string>> = {};
   for (const { project } of parsed.projects) {
-    const baseline = all[project].baseline.prodDatabases;
-    const made = importBase(project, baseline);
-    if (!made.ok) return notifyTransfer(importFailed(made.problem));
+    const made = importBase(project, all[project].baseline.prodDatabases);
+    if (!made.ok) return refuse(made.problem);
     base[project] = made.base;
   }
   notifyTransfer(null);
-  set(importPending, { text: parsed.text, base });
+  set(importPending, parsed.text);
+  set(importOpened, { text: parsed.text, projects: parsed.projects, base });
   set(importText, "");
 }
 
-function cancelImport(): void {
+function restoreImport(): void {
+  // 기억된 값은 믿지 않는 입력이다. 글만 꺼내 버튼과 같은 길로 검사하고, 예전 형식의 기준 글 같은 다른 칸은 버린다.
+  const stored: unknown = read(importPending);
+  if (stored === null) return;
+  const text = typeof stored === "string" ? stored : typeof stored === "object" && typeof (stored as { text?: unknown }).text === "string" ? (stored as { text: string }).text : null;
+  if (text === null) return set(importPending, null);
+  openImport(text);
+}
+
+function closeImport(): void {
   set(importPending, null);
+  set(importOpened, null);
+}
+
+function cancelImport(): void {
+  closeImport();
   set(importText, "");
 }
 
 async function confirmImport(shown: Project): Promise<void> {
-  const pending = read(importPending);
+  const pending = read(importOpened);
   if (pending === null || read(saving)) return;
   set(saving, true);
   await armSettings(
@@ -648,11 +658,11 @@ async function confirmImport(shown: Project): Promise<void> {
   );
 }
 
-async function submitImport(token: string, pending: PendingImport, shown: Project): Promise<void> {
+async function submitImport(token: string, pending: OpenedImport, shown: Project): Promise<void> {
   const projects = PROJECTS.filter((project) => pending.base[project] !== undefined);
   try {
     const reply = await plugin.request("runner.importSettings", { token, text: pending.text, base: pending.base });
-    set(importPending, null);
+    closeImport();
     if (!reply.ok) {
       set(importText, pending.text);
       notifyTransfer(importFailed(reply.message));
@@ -666,7 +676,7 @@ async function submitImport(token: string, pending: PendingImport, shown: Projec
       lines: [`${projects.join(", ")} 운영 DB 접속을 파일의 목록으로 바꿨습니다.`, "운영 비밀번호는 각자 설정 탭에서 입력하세요. 비밀번호가 없는 운영 접속은 위 비밀번호 칸에 없음으로 보입니다."],
     });
   } catch (error) {
-    set(importPending, null);
+    closeImport();
     set(importText, pending.text);
     notifyTransfer(importFailed(messageOf(error)));
   } finally {
@@ -1808,16 +1818,15 @@ const CHANGE_LABELS: Record<ImportChange, [string, Tone]> = {
   removed: ["지워짐", "danger"],
 };
 
-function ImportPreview({ state, pending, shown }: { state: RunnerSnapshot; pending: PendingImport; shown: Project }) {
-  const parsed = parseImport(pending.text);
+function ImportPreview({ state, pending, shown }: { state: RunnerSnapshot; pending: OpenedImport; shown: Project }) {
   const all = read(forms);
-  if (!parsed.ok || all === null) return null;
+  if (all === null) return null;
   const busy = read(saving);
   const untouched = PROJECTS.filter((project) => pending.base[project] === undefined);
   return (
     <Callout tone="warning" title="가져오기 미리보기 · 아직 저장하지 않았습니다">
       <Stack gap="sm">
-        {parsed.projects.map(({ project, entries }) => {
+        {pending.projects.map(({ project, entries }) => {
           const rows = diffImport(pending.base[project] ?? "", entries, savedNames(all[project].baseline.prodDatabases, state.prodSecrets[project]));
           const count = (change: ImportChange) => rows.filter((row) => row.change === change).length;
           const drops = rows.filter(({ dropsPassword }) => dropsPassword).length;
@@ -1864,7 +1873,7 @@ function ImportPreview({ state, pending, shown }: { state: RunnerSnapshot; pendi
  */
 function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Project }) {
   const scope = read(exportScope);
-  const pending = read(importPending);
+  const pending = read(importOpened);
   const busy = read(saving);
   const draft = read(importText);
   return (
@@ -1915,7 +1924,7 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
               />
             </Field>
             <Row gap="xs">
-              <Button size="sm" variant="outline" disabled={busy || draft.trim() === "" || read(forms) === null} onPress={previewImport}>
+              <Button size="sm" variant="outline" disabled={busy || draft.trim() === "" || read(forms) === null} onPress={() => openImport(read(importText))}>
                 미리보기
               </Button>
             </Row>

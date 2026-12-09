@@ -1863,7 +1863,7 @@ describe("설정 가져오기 (붙여넣기)", () => {
     assert.ok(view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }));
     const remembered = JSON.stringify([view.persisted, host.data().storage]);
     for (const marker of ["hidden-marker", "HIDDEN", "fake-memo-marker"]) assert.equal(remembered.includes(marker), false, marker);
-    assert.deepEqual(view.persisted.plugin.settingsImport, { text: FILE, base: { "erp-gg": GG } }, "정규 JSON과 항목 기준 글만 기억한다");
+    assert.equal(view.persisted.plugin.settingsImport, FILE, "검사를 통과한 정규 JSON 글 하나만 기억한다");
     await view.press({ role: "button", text: "확인하고 저장" });
     await announce(view, host);
     const sent = JSON.stringify(requestsOf(host, "runner.importSettings"));
@@ -1895,17 +1895,101 @@ describe("설정 가져오기 (붙여넣기)", () => {
     assert.equal(view.persisted.plugin.settingsImport ?? null, null);
   });
 
+  const reopen = async (remembered: unknown, settingsOverride: Record<string, string> = {}, requests: Record<string, unknown> = {}) => {
+    const host = mockHost({
+      settings: { ...SETTINGS, ...settingsOverride },
+      requests: { "runner.snapshot": STATE, "runner.visibility": null, ...ARMED, ...requests },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: remembered as JsonValue } } });
+    await view.settled();
+    return host;
+  };
+  const previewShown = () => view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }) !== null;
+
   test("패널을 다시 열면 미리보기 중이던 내용을 다시 보이고, 기억된 값이 거절 대상이면 비우고 이유를 보인다", async () => {
-    const host = mockHost({ settings: SETTINGS, requests: { "runner.snapshot": STATE, "runner.visibility": null } });
-    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: { text: FILE, base: { "erp-gg": GG } } } } });
-    assert.ok(view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }));
+    await reopen(FILE);
+    assert.ok(previewShown());
     assert.match(rowText(view, "erp-gg", "FACTORY"), /바뀜/);
     await view.unmount();
 
     const bad = fileOf({ "erp-gg": { prodDatabases: [{ ...item("HYPERTEXERP", "prod-db.fake.example", 1521, "PROD1", "fake-u"), secret: "fake-file-pass" }] } });
-    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: { text: bad, base: { "erp-gg": GG } } } } });
+    await reopen(bad);
     assert.ok(view.find({ type: "Callout", label: "가져오지 못했습니다", text: /비밀번호처럼 보이는 필드\(secret\)/ }));
     assert.equal(view.persisted.plugin.settingsImport ?? null, null, "거절한 내용은 패널 기억에서 비운다");
+  });
+
+  test("재검토 288-1 예전 형식의 기억된 값(기준 글에 메모)으로 열어도 미리보기는 열리고, 패널 기억·저장소·worker 요청에 메모가 없다", async () => {
+    const host = await reopen({ text: FILE, base: { "erp-gg": `# 메모 fake-memo-marker\n${GG}` } }, {}, { "runner.importSettings": { ok: true } });
+    assert.ok(previewShown());
+    assert.equal(view.persisted.plugin.settingsImport, FILE, "정규 JSON 글로 바꿔 기억한다");
+    assert.equal(JSON.stringify([view.persisted, host.data().storage]).includes("fake-memo-marker"), false);
+    await view.press({ role: "button", text: "확인하고 저장" });
+    await announce(view, host);
+    assert.deepEqual(requestsOf(host, "runner.importSettings"), [{ token: "import-token", text: FILE, base: { "erp-gg": GG } }], "기준 글은 지금 설정으로 만든다");
+  });
+
+  test("재검토 288-1 들여쓴 JSON이 기억된 채 열면 미리보기가 열리고 기억된 값은 정규 JSON으로 바뀐다", async () => {
+    const indented = JSON.stringify(JSON.parse(FILE), null, 2);
+    await reopen(indented);
+    assert.ok(previewShown());
+    assert.equal(view.persisted.plugin.settingsImport, FILE);
+    await view.unmount();
+    await reopen({ text: indented, base: { "erp-gg": "" } });
+    assert.ok(previewShown(), "예전 형식이라도 글만 꺼내 같은 길로 연다");
+    assert.equal(view.persisted.plugin.settingsImport, FILE);
+  });
+
+  test("재검토 288-2 기억된 미리보기가 있어도 지금 운영 접속에 형식이 틀린 줄이 있으면 확인하고 저장 없이 먼저 고치라고 알린다", async () => {
+    await reopen(FILE, { "erp-gg.prodDatabases": `${GG}\nbroken line` });
+    assert.equal(previewShown(), false);
+    assert.equal(view.find({ role: "button", text: "확인하고 저장" }), null);
+    assert.match(view.find({ type: "Callout", label: "가져오지 못했습니다" })?.text ?? "", /erp-gg 운영 DB 접속 4번째 줄의 형식이 .*설정 탭에서 먼저 고친 뒤/);
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+  });
+
+  test("재검토 288-2 설정을 읽지 못한 동안에는 기억된 미리보기를 보이지 않고, 읽은 뒤에 같은 길로 연다", async () => {
+    let failing = true;
+    const host = mockHost({
+      settings: SETTINGS,
+      requests: { "runner.snapshot": STATE, "runner.visibility": null },
+      results: {
+        "settings.get": () => {
+          if (failing) throw hostError("unavailable", "settings read refused");
+          return { settings: SETTINGS };
+        },
+      },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings", settingsImport: FILE } } });
+    await view.settled();
+    assert.equal(previewShown(), false);
+    assert.equal(view.find({ role: "button", text: "확인하고 저장" }), null);
+    failing = false;
+    await settings.set("erp-gg.tomcatHome", "C:\\fake\\tomcat2");
+    await view.settled();
+    assert.ok(previewShown());
+  });
+
+  test("재검토 288-4 원문은 한도 안이어도 정리한 글이 한도를 넘으면 미리보기를 여는 길에서 크기 안내로 거절하고 아무것도 기억하지 않는다", async () => {
+    // 「미리보기」 버튼도 같은 openImport를 부른다. 64 KiB를 글자마다 치면 테스트가 몇 분 걸려 기억된 값으로 넣는다.
+    const entries = (count: number) => Array.from({ length: count }, (_, index) => item(`N${index}`, "prod-db.fake.example", 10000, "PROD1", "fake-u"));
+    let count = 1;
+    while (fileOf({ "erp-gg": { prodDatabases: entries(count) } }).length <= 65_536) count++;
+    await reopen(fileOf({ "erp-gg": { prodDatabases: entries(count) } }).replaceAll('"port":10000', '"port":1e4'));
+    assert.match(view.find({ type: "Callout", label: "가져오지 못했습니다" })?.text ?? "", /정리하면 64 KiB를 넘어/);
+    assert.equal(previewShown(), false);
+    assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+  });
+
+  test("재검토 288-1 기억된 값이 글이 아니면 버리고 평소 화면을 보인다", async () => {
+    for (const remembered of [42, ["x"], { base: { "erp-gg": GG } }]) {
+      await reopen(remembered);
+      assert.equal(previewShown(), false);
+      assert.equal(view.find({ type: "Callout", label: "가져오지 못했습니다" }), null);
+      assert.equal(view.persisted.plugin.settingsImport ?? null, null, JSON.stringify(remembered));
+      await expand(view, "가져오기");
+      assert.ok(view.find({ role: "button", text: "미리보기" }));
+      await view.unmount();
+    }
   });
 });
 

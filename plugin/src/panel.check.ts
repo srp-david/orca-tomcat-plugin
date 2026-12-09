@@ -31,7 +31,7 @@ const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" =
 const entry = (name: string, host: string, sid: string, username: string) => ({ name, host, port: 1521, sid, username });
 const importFile = (prodDatabases: JsonValue[]) =>
   JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects: { "erp-gg": { prodDatabases } } });
-const importing = (text: string) => ({ settingsImport: { text, base: { "erp-gg": SETTINGS["erp-gg.prodDatabases"] } } });
+const importing = (text: string) => ({ settingsImport: text });
 const IMPORT_PREVIEW = importing(
   importFile([
     entry("HYPERTEXERP", "prod-db.fake.example", "PROD1", "fake-u"),
