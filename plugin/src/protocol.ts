@@ -123,15 +123,13 @@ export type EnvironmentItem = { label: string; value: string; ok: boolean; auto?
 /** 패널에서 읽기만 하는 실행 환경 점검. 고치는 곳은 플러그인 설정이다. */
 export type EnvironmentView = {
   paths: EnvironmentItem[];
-  /** 남아 있지만 더 이상 쓰지 않는 예전 개발 DB 허용 목록 파일(allowed-dev-databases.json, config.json) */
-  ignored: string[];
 };
 
 /**
  * DB 가드 상태. prodListEmpty는 모든 프로젝트 운영 접속이 비어 운영 DB를 알아볼 기준이 없다는 것이다
- * (패널 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 CLI가 막는다). ignoredDevSettings는 값이 남은 예전 개발 DB 허용 목록 설정 키다.
+ * (패널 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 CLI가 막는다).
  */
-export type DbGuardView = { prodListEmpty: boolean; ignoredDevSettings: string[] };
+export type DbGuardView = { prodListEmpty: boolean };
 
 /**
  * 플러그인 설정의 운영 DB 접속을 worker가 읽어 가린 요약. 비어 있으면 null이다.

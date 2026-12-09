@@ -86,13 +86,12 @@ function autoText(check: ToolPathCheck): string | undefined {
   return undefined;
 }
 
-export function environmentView({ paths, ignoredDevLists }: DoctorEnvironment): EnvironmentView {
+export function environmentView({ paths }: DoctorEnvironment): EnvironmentView {
   return {
     paths: paths.map((check) => {
       const auto = autoText(check);
       const shown = item(TOOL_LABELS[check.key], pathValue(check), check.ok);
       return auto === undefined ? shown : { ...shown, auto: clampComposed(auto, MAX_FACT_BYTES) };
     }),
-    ignored: [...ignoredDevLists],
   };
 }

@@ -1588,7 +1588,7 @@ describe("DB 사전 진단", () => {
     return environment;
   };
 
-  test("doctor의 경로 점검과 남은 예전 개발 목록 파일을 고른 작업트리 카드에 읽기 전용 글로 싣는다", async () => {
+  test("doctor의 경로 점검을 고른 작업트리 카드에 읽기 전용 글로 싣는다", async () => {
     const h = harness();
     const dir = oneErp(h);
     await h.start();
@@ -1602,7 +1602,6 @@ describe("DB 사전 진단", () => {
         { label: "JDK 17 홈 (Gradle)", value: "C:\\tools\\jdk17 · 플러그인 설정", ok: true },
         { label: "WebSquare 홈", value: "C:\\tools\\ws · 플러그인 설정", ok: true },
       ],
-      ignored: [],
     });
   });
 
@@ -1714,7 +1713,6 @@ describe("DB 사전 진단", () => {
     const leftover = environment({ ignoredDevLists: ["allowed-dev-databases.json"], prodFingerprints: 0 });
     const failed = await answer(h, 0, doctorFailed("PROD_DB_BLOCKED", "x", { environment: leftover, contextResources: ["HYPERTEXERP"] }));
     assert.equal(failed.selected?.dbPreflight.status, "prod_blocked");
-    assert.deepEqual(reportOf(failed).ignored, ["allowed-dev-databases.json"]);
     assert.equal(reportOf(failed).paths.length, 4);
 
     await h.worker.request("runner.refresh");
@@ -1725,14 +1723,14 @@ describe("DB 사전 진단", () => {
     assert.equal(bare.selected?.environment, null);
   });
 
-  test("남은 예전 개발 DB 허용 목록 파일은 쓰지 않음 안내용 구조로만 패널에 넘긴다", async () => {
+  test("남은 예전 개발 DB 허용 목록 파일은 패널에 넘기지 않는다", async () => {
     const h = harness();
     const dir = oneErp(h);
     await h.start();
     await shown(h);
     const output = JSON.parse(doctorOk(dir));
     output.data.environment = environment({ ignoredDevLists: ["allowed-dev-databases.json", "config.json"] });
-    assert.deepEqual(reportOf(await answer(h, 0, JSON.stringify(output))).ignored, ["allowed-dev-databases.json", "config.json"]);
+    assert.equal("ignored" in reportOf(await answer(h, 0, JSON.stringify(output))), false);
   });
 
   test("경로 설정을 바꾸면 새 값으로 doctor를 다시 띄운다", async () => {
@@ -4231,7 +4229,6 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     const dir = h.erpWorktree("erp-gg");
     h.focused = h.addWorkspace(dir);
     h.settings["erp-gg.prodDatabases"] = prodDatabases;
-    h.settings["erp-gg.devDatabases"] = LEGACY_DEV;
     return { h, dir };
   }
   type Vault = Record<string, { target: string; password: string }>;
@@ -4800,7 +4797,6 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       const reply = await save(h, { project: "erp-ggfac", values: { tomcatHome: "C:\\fac\\tomcat" }, passwords: { HYPERTEXERP: "fake-fac-pass" } });
       assert.deepEqual(reply, { ok: true });
       assert.equal(await settingOf(h, "erp-ggfac.tomcatHome"), "C:\\fac\\tomcat");
-      assert.equal(await settingOf(h, "devDatabases"), LEGACY_DEV, "남은 예전 erp-gg 개발 목록 값은 지우지 않는다");
       assert.equal(await settingOf(h, "prodDatabases"), STRIPPED);
       assert.deepEqual(vaultOf(h, "erp-gg"), ggBefore, "erp-gg 보관함 키는 건드리지 않는다");
       assert.deepEqual(vaultOf(h, "erp-ggfac"), { HYPERTEXERP: { target: prodTargets(FAC_PROD).get("HYPERTEXERP"), password: "fake-fac-pass" } });
@@ -4873,9 +4869,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       for (const key of ["tomcatHome", "prodDatabases"]) {
         assert.equal(await h.orca.settings.get(key), "", `예전 칸 ${key}는 비운다`);
       }
-      assert.equal(await h.orca.settings.get("devDatabases"), LEGACY_DEV, "예전 개발 DB 칸은 쓰지 않으므로 옮기지도 지우지도 않는다");
+      assert.equal(await h.orca.settings.get("devDatabases"), "", "예전 개발 DB 칸은 erp-gg로 옮기지 않고 비운다");
       assert.equal((await settingOf(h, "erp-gg.devDatabases")) ?? "", "");
-      assert.deepEqual((await settle(h)).dbGuard.ignoredDevSettings, ["devDatabases"], "설정 탭에 더 이상 쓰지 않는다고 알린다");
       assert.equal(await settingOf(h, "tomcatHome"), "C:\\old\\tomcat");
       assert.equal(await settingOf(h, "prodDatabases"), STRIPPED);
       assert.equal((await settingOf(h, "erp-ggfac.prodDatabases")) ?? "", "", "다른 프로젝트로는 옮기지 않는다");
@@ -4896,7 +4891,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       const h = harness();
       const dir = h.erpWorktree("erp-gg");
       h.focused = h.addWorkspace(dir);
-      Object.assign(h.settings, { "erp-gg.devDatabases": LEGACY_DEV, "erp-gg.prodDatabases": STRIPPED, "erp-ggfac.prodDatabases": FAC_PROD });
+      Object.assign(h.settings, { "erp-gg.prodDatabases": STRIPPED, "erp-ggfac.prodDatabases": FAC_PROD });
       seed(h, "erp-ggfac", FAC_PROD, { HYPERTEXERP: "fake-fac-pass" });
       const legacy = JSON.stringify({ HYPERTEXERP: { target: prodTargets(STRIPPED).get("HYPERTEXERP"), password: "fake-old-pass" } });
       h.secrets[LEGACY_PASSWORDS_KEY] = legacy;
@@ -5452,5 +5447,53 @@ describe("명령 결과 안내", () => {
     h.writeState(h.state(dir, { instanceUuid: OTHER_UUID, status: "failed", phase: "building", lastError: { code: "BUILD_FAILED", message: "빌드 다시 실패" } }));
     assert.equal((await finish(1)).notices.length, 1);
     assert.deepEqual((await h.worker.request("runner.snapshot", { opened: true })).notices, [], "패널을 다시 열면 실패 안내도 지운다");
+  });
+});
+
+describe("예전 개발 DB 허용 목록 설정 비우기", () => {
+  const DEV_KEYS = ["devDatabases", "erp-gg.devDatabases", "erp-ggfac.devDatabases"];
+  const LEFTOVER = "dev=legacy-dev.fake.example:1521:dev";
+  const envOf = (run: SpawnCall) => run.options.env as Record<string, string>;
+
+  function leftoverHarness(): { h: Harness; dir: string } {
+    const h = harness();
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    h.settings["erp-gg.prodDatabases"] = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
+    for (const key of DEV_KEYS) h.settings[key] = LEFTOVER;
+    // 지난 오류 문장에 예전 개발 목록의 호스트가 남아 있다.
+    h.writeState(h.state(dir, { status: "failed", lastError: { code: "CONTEXT_FAILED", message: "connect legacy-dev.fake.example failed" } }));
+    return { h, dir };
+  }
+
+  test("값이 남은 예전 개발 DB 허용 목록 설정은 설정을 읽을 때 화면 안내 없이 비우고, 비운 뒤에도 그 호스트는 출력에서 가린다", async () => {
+    const { h } = leftoverHarness();
+    await h.start();
+    const snapshot = await settle(h);
+    for (const key of DEV_KEYS) assert.equal(await h.orca.settings.get(key), "", key);
+    assert.equal("ignoredDevSettings" in snapshot.dbGuard, false, "설정 탭에 알리지 않는다");
+    assert.ok(h.worker.logs.some((line) => line.includes("예전 개발 DB 허용 목록 설정")), "비운 것은 로그에만 남긴다");
+    const shown = JSON.stringify([snapshot, h.worker.posts, h.worker.logs, h.statusBar()]);
+    assert.equal(shown.includes("legacy-dev.fake.example"), false, "비운 값의 호스트도 계속 가린다");
+    assert.match(JSON.stringify(snapshot.selected?.instance?.lastError), /connect .+ failed/);
+  });
+
+  test("비우지 못하면 로그만 남기고 기동·설정 읽기·저장은 그대로이며, 가림을 유지하고 다음에 읽을 때 다시 비운다", async () => {
+    const { h, dir } = leftoverHarness();
+    h.failSettingKey = "erp-gg.devDatabases";
+    await h.start();
+    const snapshot = await settle(h);
+    assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), LEFTOVER, "비우지 못한 값은 남는다");
+    assert.equal(await h.orca.settings.get("devDatabases"), "", "다른 키는 비운다");
+    assert.ok(h.worker.logs.some((line) => /비우지 못했습니다/.test(line)));
+    assert.equal(JSON.stringify([snapshot, h.worker.logs]).includes("legacy-dev.fake.example"), false, "남은 값의 호스트는 가린다");
+    assert.equal(snapshot.legacy.error, null, "설정 탭에 문제로 알리지 않는다");
+    assert.ok((await h.worker.request("runner.start", startOf(dir))).ok, "기동 판정에 영향이 없다");
+    assert.equal(envOf(h.commandRuns.at(-1)!).OTR_PROD_FINGERPRINTS, createHash("sha256").update("prod-db.fake.example:1521:prod1").digest("hex"));
+
+    h.failSettingKey = null;
+    await h.orca.settings.set("pollIntervalSeconds", 15);
+    await settle(h);
+    assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), "", "다음에 설정을 읽을 때 다시 비운다");
   });
 });

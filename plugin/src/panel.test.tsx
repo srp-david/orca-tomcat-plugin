@@ -401,18 +401,25 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
     assert.equal(hintOf(view, "WebSquare 홈"), "비우면 자동 탐지 (.run/WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수)");
   });
 
-  test("예전 개발 DB 허용 목록(설정 칸·팀 파일)이 남아 있으면 더 이상 쓰지 않는다고 한 번 알린다", async () => {
-    const { view } = await showSettings(scenarios["legacy-dev-lists"]);
-    const notice = only(view.findAll({ type: "Callout", label: "개발 DB 허용 목록은 더 이상 쓰지 않습니다" }));
-    assert.match(notice.text, /설정 erp-gg\.devDatabases, allowed-dev-databases\.json에 예전 개발 DB 허용 목록이 남아 있지만 기동 판정에 쓰지 않습니다/);
-    await view.unmount();
-    const plain = await showSettings(scenarios.stopped);
-    assert.equal(plain.view.find({ type: "Callout", label: "개발 DB 허용 목록은 더 이상 쓰지 않습니다" }), null);
-    await plain.view.unmount();
+  test("예전 개발 DB 허용 목록 안내는 어느 상태에서도 뜨지 않는다", async () => {
+    // 예전 worker가 보내던 표시 데이터(남은 설정 키·파일)가 와도 안내를 그리지 않는다.
+    const leftover = scenarios["db-unverified"];
+    const old = {
+      ...leftover,
+      selected: { ...leftover.selected!, environment: { ...ENV_READY, ignored: ["allowed-dev-databases.json"] } },
+      dbGuard: { prodListEmpty: false, ignoredDevSettings: ["erp-gg.devDatabases"] },
+    } as RunnerSnapshot;
+    for (const state of [leftover, old, scenarios["prod-list-empty"]]) {
+      for (const tab of ["run", "settings"] as const) {
+        const { view } = await show(state, {}, { tab });
+        assert.equal(shows(view, /개발 DB 허용 목록/), false, tab);
+        await view.unmount();
+      }
+    }
   });
 
   test("판정할 수 없는 접속은 실행 탭에서 개발로 본다고 경고하고 기동은 막지 않는다", async () => {
-    const { view } = await show(scenarios["legacy-dev-lists"]);
+    const { view } = await show(scenarios["db-unverified"]);
     assert.ok(view.find({ text: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): FACTORY" }));
     assert.ok(view.find({ type: "Callout", label: "DB 설정 경고", text: /FACTORY의 접속 형식을 판정할 수 없어/ }));
     assert.equal(view.find({ role: "button", text: "기동" })?.disabled, false);

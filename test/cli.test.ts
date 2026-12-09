@@ -530,7 +530,7 @@ async function envelopeOf(otrHome: string, env: Record<string, string>, ...args:
   return envelope;
 }
 
-test("팀원 설정: config.json 없이 플러그인 설정 값으로 doctor가 경로 출처를 보이고, 남은 팀 허용 목록 파일은 쓰지 않는다고만 알린다", async () => {
+test("팀원 설정: config.json 없이 플러그인 설정 값으로 doctor가 경로 출처를 보이고, 남은 팀 허용 목록 파일은 doctor 경고로만 알린다", async () => {
   const { otrHome, env } = teamMachine("team-ok", TEAM_ALLOWLIST);
   const doctor = await envelopeOf(otrHome, { ...env, ...TOOL_SETTINGS }, "doctor", "--workspace", fakeErp("team-ok"));
   assert.ok(doctor.ok, JSON.stringify(doctor));
@@ -547,7 +547,7 @@ test("팀원 설정: config.json 없이 플러그인 설정 값으로 doctor가 
   assert.deepEqual([environment.ignoredDevLists, environment.prodFingerprints], [["allowed-dev-databases.json"], PROD_TARGETS.length]);
   assert.ok(checks.every((check) => check.ok));
   assert.ok(doctor.warnings?.some((warning) => warning.startsWith("allowed-dev-databases.json의 개발 DB 허용 목록은 더 이상 쓰지 않습니다")));
-  assert.deepEqual(environmentView(environment).ignored, ["allowed-dev-databases.json"]);
+  assert.equal("ignored" in environmentView(environment), false, "패널에는 남은 파일 안내를 넘기지 않는다");
 });
 
 test("예전 개발 DB 허용 목록에 없는 DB도 운영 지문과 다르면 띄울 수 있다(목록은 무시)", async () => {

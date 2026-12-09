@@ -24,8 +24,8 @@ export function settingKey(project: Project, field: EditableKey): string {
 export const LEGACY_KEYS: readonly EditableKey[] = EDITABLE_KEYS;
 
 /**
- * 더 이상 쓰지 않는 개발 DB 허용 목록 설정 키(예전 전역 칸과 프로젝트별 칸). 값이 남아 있어도 기동 판정에 쓰지 않고 지우지도 않는다.
- * 설정 탭은 "더 이상 쓰지 않음"만 알리고, 값에 든 호스트는 출력에서 계속 가린다.
+ * 더 이상 쓰지 않는 개발 DB 허용 목록 설정 키(예전 전역 칸과 프로젝트별 칸). 값이 남아 있으면 worker가 설정을 읽을 때 조용히 비운다.
+ * 비우기 전·비우지 못한 동안과, 그 worker가 한 번 읽은 값의 호스트는 출력에서 계속 가린다.
  */
 export const LEGACY_DEV_KEYS: readonly string[] = ["devDatabases", ...PROJECTS.map((project) => `${project}.devDatabases`)];
 

@@ -181,7 +181,7 @@ export function createMonitor(input: MonitorInput): Monitor {
       prodAllowlist: perProject((project) => input.prodAllowlist(project)),
       prodSecrets: perProject((project) => input.prodSecrets?.(project) ?? NO_SECRETS),
       legacy: input.legacy?.() ?? { pending: [], conflicts: [], error: null },
-      dbGuard: input.dbGuard?.() ?? { prodListEmpty: false, ignoredDevSettings: [] },
+      dbGuard: input.dbGuard?.() ?? { prodListEmpty: false },
       cleanup: cleanupTotals(),
       updatedAt: new Date(clock.now()).toISOString(),
     };

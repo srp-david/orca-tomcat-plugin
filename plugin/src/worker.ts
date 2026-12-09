@@ -83,8 +83,8 @@ interface Settings {
   legacy: LegacyMigrationView;
   /** 아직 옮기지 못한 예전 운영 접속 칸. 지문과 호스트 가림에만 쓴다. */
   legacyProd: string;
-  /** 값이 남은 예전 개발 DB 허용 목록. 쓰지 않고, 알림과 호스트 가림에만 쓴다. */
-  legacyDev: LoadedSettings["legacyDev"];
+  /** 읽은 적 있는 예전 개발 DB 허용 목록 글. 호스트 가림에만 쓴다. */
+  legacyDevText: string;
 }
 
 const NO_TOOL_PATHS = Object.fromEntries(TOOL_KEYS.map((key) => [key, ""])) as Record<ToolKey, string>;
@@ -95,7 +95,7 @@ const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked:
 
 const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, prodDatabases: "", prodSecrets: NO_SECRETS };
 
-function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacyProd, legacyDev }: Omit<LoadedSettings, "values">): Settings {
+function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacyProd, legacyDevText }: Omit<LoadedSettings, "values">): Settings {
   const seconds = typeof values.pollIntervalSeconds === "number" ? values.pollIntervalSeconds : 10;
   return {
     cliPath: text(values.cliPath),
@@ -112,7 +112,7 @@ function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacy
     maskSecrets,
     legacy,
     legacyProd,
-    legacyDev,
+    legacyDevText,
   };
 }
 
@@ -161,7 +161,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     maskSecrets: [],
     legacy: { pending: [], conflicts: [], error: null },
     legacyProd: "",
-    legacyDev: { keys: [], text: "" },
+    legacyDevText: "",
   };
   const locate = (): CliLocation =>
     locateCli({ ...settings, workerUrl: import.meta.url, env, isRegularFile });
@@ -174,7 +174,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let currentMask: MaskValues = NO_MASK;
   const refreshMask = (): boolean => {
     const next = outputMaskValues({
-      legacyDevDatabases: settings.legacyDev.text,
+      legacyDevDatabases: settings.legacyDevText,
       prodDatabases: prodFingerprintSources(settings).map(({ text }) => text).join("\n"),
       otrRoot,
       extraSecrets: settings.maskSecrets,
@@ -352,7 +352,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     prodAllowlist: (project) => prodAllowlistView(settings.projects[project].prodDatabases, currentMask.hosts),
     prodSecrets: (project) => settings.projects[project].prodSecrets,
     legacy: () => settings.legacy,
-    dbGuard: () => ({ prodListEmpty: prodListEmpty(settings), ignoredDevSettings: settings.legacyDev.keys }),
+    dbGuard: () => ({ prodListEmpty: prodListEmpty(settings) }),
     preflightOf: (workspaceKey) => preview.preflightOf(workspaceKey),
     environmentOf: (workspaceKey) => preview.environmentOf(workspaceKey),
     diagnose: (workspace, kind) => (kind === "force" ? preview.recheck(workspace) : preview.check(workspace)),

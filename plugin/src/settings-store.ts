@@ -106,8 +106,8 @@ export interface LoadedSettings {
    * CLI에 운영 목록으로 넘기지는 않는다.
    */
   legacyProd: string;
-  /** 값이 남은 예전 개발 DB 허용 목록 설정 키와 그 글. 쓰지 않고, 알림과 호스트 가림에만 쓴다. */
-  legacyDev: { keys: string[]; text: string };
+  /** 이 worker가 읽은 예전 개발 DB 허용 목록 글(비운 것 포함). 호스트 가림에만 쓴다. */
+  legacyDevText: string;
 }
 
 export interface SettingsStoreInput {
@@ -194,6 +194,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   const remember = (stored: Stored | null) => {
     for (const { password } of Object.values(stored ?? {})) if (password !== "") seenSecrets.add(password);
   };
+  /** 이 worker가 읽은 예전 개발 DB 허용 목록 글. 비운 뒤에도 남은 기록·로그에서 그 호스트를 계속 가린다. */
+  const seenDevTexts = new Set<string>();
   let chain: Promise<unknown> = Promise.resolve();
   /** 패널마다 가장 최근의 저장 토큰 하나 */
   const tickets = new Map<string, { token: string; expiresAt: number }>();
@@ -402,6 +404,27 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   }
 
   /**
+   * 더 이상 쓰지 않는 예전 개발 DB 허용 목록 설정 값을 비운다(Orca 설정에는 지우기가 없어 빈 값이 지운 것이다). 화면에는 알리지 않고,
+   * 비우지 못하면 로그만 남기고 다음에 설정을 읽을 때 다시 비운다.
+   */
+  async function clearLegacyDev(values: RawSettings): Promise<RawSettings> {
+    let current = values;
+    for (const key of LEGACY_DEV_KEYS) {
+      const text = textOf(current[key]);
+      if (text === "") continue;
+      seenDevTexts.add(text);
+      try {
+        await orca.settings.set(key, "");
+        current = { ...current, [key]: "" };
+        log(`더 이상 쓰지 않는 예전 개발 DB 허용 목록 설정(${key})을 비웠습니다.`);
+      } catch (cause) {
+        log(`더 이상 쓰지 않는 예전 개발 DB 허용 목록 설정(${key})을 비우지 못했습니다(${codeOf(cause)}). 다음에 설정을 읽을 때 다시 비웁니다.`);
+      }
+    }
+    return current;
+  }
+
+  /**
    * 한 프로젝트의 예전 형식 비밀번호를 보관함으로 옮긴다. 옮기지 못하면 그 이유(그 프로젝트의 운영 기동을 막는다)를 준다.
    * 보관함에 쓰는 동안 다른 화면이 운영 접속을 바꿨으면 옛 글로 덮어쓰지 않고 바뀐 글로 다시 계산한다.
    */
@@ -519,7 +542,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     const vault = await migrateLegacyVault(legacyProdOpen);
     // 보관함을 쓸 수 없거나 상태를 모르면 읽지도 쓰지도 않는다(평문으로 되돌아가지 않는다).
     for (const project of PROJECTS) passwords[project] = protection === "os-keyring" ? await readPasswords(project) : {};
-    let values = legacySettings.values;
+    let values = await clearLegacyDev(legacySettings.values);
     const errors = perProject<string | null>(() => null);
     for (const project of PROJECTS) {
       const migrated = await migrate(project, values);
@@ -546,10 +569,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       maskSecrets,
       legacy: legacy.pending.length + legacy.conflicts.length === 0 && legacy.error === null ? NO_LEGACY : legacy,
       legacyProd: textOf(values.prodDatabases),
-      legacyDev: {
-        keys: LEGACY_DEV_KEYS.filter((key) => textOf(values[key]).trim() !== ""),
-        text: LEGACY_DEV_KEYS.map((key) => textOf(values[key])).join("\n"),
-      },
+      legacyDevText: [...seenDevTexts].join("\n"),
     };
   }
 

@@ -116,7 +116,6 @@ export const ENV_READY: EnvironmentView = {
     { label: "JDK 17 홈 (Gradle)", value: "C:\\tools\\jdk-17 · 플러그인 설정", ok: true },
     { label: "WebSquare 홈", value: "C:\\tools\\websquare · 플러그인 설정", ok: true },
   ],
-  ignored: [],
 };
 
 export const ENV_NEEDS_SETTING: EnvironmentView = {
@@ -136,7 +135,6 @@ export const ENV_NEEDS_SETTING: EnvironmentView = {
       auto: "자동 탐지 실패: .run/WEB.run.xml에 -DWEBSQUARE_HOME이 없고 WEBSQUARE_HOME 환경 변수도 없습니다. 절대 경로를 입력하세요",
     },
   ],
-  ignored: [],
 };
 
 /** WebSquare 홈을 작업트리 실행 설정에서 자동 탐지한 점검. 가짜 경로만 쓴다. */
@@ -215,7 +213,7 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     prodAllowlist: prodLists(),
     prodSecrets: prodSecretsOf(),
     legacy: { pending: [], conflicts: [], error: null },
-    dbGuard: { prodListEmpty: false, ignoredDevSettings: [] },
+    dbGuard: { prodListEmpty: false },
     updatedAt: "2026-01-01T00:00:00.000Z",
     ...patch,
   };
@@ -372,10 +370,10 @@ export const scenarios = {
   "prod-list-empty": snapshot({
     active: erp(null),
     selected: selectedOf(erp(null), preflightOf({ warnings: [PROD_LIST_EMPTY_WARNING] }), ENV_READY),
-    dbGuard: { prodListEmpty: true, ignoredDevSettings: [] },
+    dbGuard: { prodListEmpty: true },
   }),
-  /** 예전 개발 DB 허용 목록(설정 칸·팀 파일)이 남았고, 판정할 수 없는 접속이 하나 있다. */
-  "legacy-dev-lists": snapshot({
+  /** 판정할 수 없는 접속이 하나 있다. */
+  "db-unverified": snapshot({
     active: erp(null),
     selected: selectedOf(
       erp(null),
@@ -385,11 +383,10 @@ export const scenarios = {
           "FACTORY의 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
         ],
       }),
-      { ...ENV_READY, ignored: ["allowed-dev-databases.json"] },
+      ENV_READY,
     ),
     prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod1"], error: null } }),
     prodSecrets: prodSecretsOf({ "erp-gg": { protection: "os-keyring", saved: [true], blocked: null } }),
-    dbGuard: { prodListEmpty: false, ignoredDevSettings: ["erp-gg.devDatabases"] },
   }),
   "prod-keyring-unavailable": snapshot({
     active: erp(null),

@@ -1518,29 +1518,15 @@ function toggle(project: Project, section: string, open: boolean): void {
   set(sectionOpen, { ...read(sectionOpen), [`${project}:${section}`]: open });
 }
 
-/**
- * 설정 탭 위쪽의 DB 가드 안내. 모든 프로젝트 운영 접속이 비었으면 운영 DB 차단을 할 수 없다는 경고를,
- * 예전 개발 DB 허용 목록(설정 칸·파일)이 남아 있으면 더 이상 쓰지 않는다는 안내를 한 번 보인다.
- */
-function DbGuardNotice({ state, project }: { state: RunnerSnapshot; project: Project }) {
-  const { prodListEmpty, ignoredDevSettings } = state.dbGuard;
-  const files = environmentFor(state, project)?.ignored ?? [];
-  const leftovers = [...ignoredDevSettings.map((key) => `설정 ${key}`), ...files];
+/** 설정 탭 위쪽의 DB 가드 안내. 모든 프로젝트 운영 접속이 비었으면 운영 DB 차단을 할 수 없다는 경고를 보인다. */
+function DbGuardNotice({ state }: { state: RunnerSnapshot }) {
+  if (!state.dbGuard.prodListEmpty) return null;
   return (
-    <>
-      {prodListEmpty ? (
-        <Callout tone="warning" title="운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다">
-          <Text size="sm">
-            어느 프로젝트에도 운영 DB 접속이 없어, 작업트리 DB 설정이 운영 DB를 가리켜도 알아보지 못합니다. 패널에서 누른 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 막습니다. 아래 운영 DB 접속을 적으세요.
-          </Text>
-        </Callout>
-      ) : null}
-      {leftovers.length === 0 ? null : (
-        <Callout tone="neutral" title="개발 DB 허용 목록은 더 이상 쓰지 않습니다">
-          <Text size="sm">{`${leftovers.join(", ")}에 예전 개발 DB 허용 목록이 남아 있지만 기동 판정에 쓰지 않습니다. 이제 운영 DB 접속과 같은 DB만 막습니다. 지우려면 Orca 설정이나 그 파일에서 지우세요.`}</Text>
-        </Callout>
-      )}
-    </>
+    <Callout tone="warning" title="운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다">
+      <Text size="sm">
+        어느 프로젝트에도 운영 DB 접속이 없어, 작업트리 DB 설정이 운영 DB를 가리켜도 알아보지 못합니다. 패널에서 누른 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 막습니다. 아래 운영 DB 접속을 적으세요.
+      </Text>
+    </Callout>
   );
 }
 
@@ -1900,7 +1886,7 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
         Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다.
       </Text>
       <LegacyNotice state={state} />
-      <DbGuardNotice state={state} project={project} />
+      <DbGuardNotice state={state} />
       <SettingsForm state={state} project={project} />
       <Separator />
       <SettingsTransfer state={state} shown={project} />
