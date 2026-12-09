@@ -27,7 +27,7 @@ const FAKE_PROD = { host: "prod-e2e.fake.example", port: 1521, sid: "PRODE2E" };
 
 const bin = path.resolve(import.meta.dirname, "..", "..", "bin", "orca-tomcat-runner.mjs");
 // 사용자의 실제 인스턴스를 건드리지 않도록 설정 파일(config.json·운영 지문 prod-fingerprints.json과 게시 미완료 표시)만 복사한 전용 홈을 쓴다.
-// 게시 미완료 표시까지 복사해 CLI가 사용자 홈과 같게 판정한다. 그 위에 가짜 운영 DB 지문을 더해 차단 단계를 늘 검증한다.
+// 게시 중이거나 실제 운영 지문이 없으면 실행하지 않는다. 실제 지문 위에 가짜 운영 DB 지문을 더해 차단 단계를 늘 검증한다.
 const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-e2e-")));
 const devHosts = [];
 const outputs = [];
@@ -85,13 +85,22 @@ async function step(title, run) {
 
 let paths = null;
 try {
-  for (const file of ["config.json", PROD_FINGERPRINTS_FILE, PROD_FINGERPRINTS_PENDING_FILE]) {
+  // 게시 중(미완료 표시)이면 지문이 바뀌는 중이다. 복사 앞뒤로 표시가 없을 때만 그 사이의 지문 하나를 쓴다.
+  const pending = () => fs.existsSync(path.join(otrHome(), PROD_FINGERPRINTS_PENDING_FILE));
+  assert.ok(!pending(), "플러그인의 운영 지문 게시가 끝나지 않았습니다. 플러그인 설정을 다시 저장한 뒤 실행하세요.");
+  for (const file of ["config.json", PROD_FINGERPRINTS_FILE]) {
     if (fs.existsSync(path.join(otrHome(), file))) fs.copyFileSync(path.join(otrHome(), file), path.join(home, file));
   }
+  assert.ok(!pending(), "복사하는 동안 운영 지문 게시가 시작됐습니다. 다시 실행하세요.");
   const fingerprintFile = path.join(home, PROD_FINGERPRINTS_FILE);
   const published = fs.existsSync(fingerprintFile)
     ? JSON.parse(fs.readFileSync(fingerprintFile, "utf8").replace(/^\uFEFF/, ""))
     : { schemaVersion: 1, prodFingerprints: [], invalid: false };
+  // 실제 운영 지문이 없으면 이 작업트리가 운영 DB를 가리켜도 알아볼 수 없다. 실제 Tomcat을 띄우기 전에 멈춘다.
+  assert.ok(
+    published.invalid === false && Array.isArray(published.prodFingerprints) && published.prodFingerprints.length > 0,
+    "실제 운영 지문이 없거나 틀려 수동 E2E를 하지 않습니다. Tomcat 패널 설정 탭에 운영 DB 접속을 적으세요.",
+  );
   published.prodFingerprints = [...published.prodFingerprints, databaseFingerprint(FAKE_PROD)];
   fs.writeFileSync(fingerprintFile, JSON.stringify(published));
   devHosts.push(...configuredHosts(home), ...workspaceHosts(workspace));

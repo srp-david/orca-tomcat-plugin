@@ -175,23 +175,25 @@ test("판정할 수 없는 형식이라도 운영 지문과 같은 대상이 보
 
 test("포트를 생략한 간이 접속·TNS 주소는 기본 포트 1521로 보고 운영 지문과 대조한다", () => {
   for (const url of [
-    `jdbc:oracle:thin:@//${PROD_HOST}/PROD1`,
-    `jdbc:oracle:thin:@${PROD_HOST}/prod1.fake.example`,
-    `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_HOST}))(CONNECT_DATA=(SID=PROD1)))`,
+    `jdbc:oracle:thin:@//${PROD_DNS}/PRD`,
+    `jdbc:oracle:thin:@${PROD_DNS}/prd.fake.example`,
+    `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_DNS}))(CONNECT_DATA=(SID=PRD)))`,
   ]) {
     blockedWith("PROD_DB_BLOCKED", () => guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", url))));
   }
   blockedWith("PROD_DB_BLOCKED", () =>
     guard(context(resource("HYPERTEXERP", DEV_URL)), sfw(`<ud_connections><conn id="D" url="jdbc:oracle:thin:@//${PROD_DNS}/PRD"/></ud_connections>`)),
   );
-  assert.equal(guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", `jdbc:oracle:thin:@//${PROD_HOST}:1522/PROD1`))).dbMode, "dev");
+  assert.equal(guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", `jdbc:oracle:thin:@//${PROD_DNS}:1522/PRD`))).dbMode, "dev");
 });
 
 test("TNS 주소는 ADDRESS마다 호스트와 포트를 짝지어, 다른 주소의 포트와 섞어 운영으로 오판하지 않는다", () => {
-  const mixed = `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_HOST})(PORT=1522))(ADDRESS=(PROTOCOL=TCP)(HOST=${DEV_HOST})(PORT=1521)))(CONNECT_DATA=(SID=PROD1)))`;
-  const report = guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", mixed)));
-  assert.equal(report.dbMode, "dev", "운영 호스트:1522와 개발 호스트:1521은 둘 다 운영 지문(운영 호스트:1521)이 아니다");
-  const failover = `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=${DEV_HOST})(PORT=1522))(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_HOST})(PORT=1521)))(CONNECT_DATA=(SID=PROD1)))`;
+  const devDns = "dev-db.fake.example";
+  const tns = (first: string, second: string) =>
+    `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=${first}))(ADDRESS=(PROTOCOL=TCP)(HOST=${second})))(CONNECT_DATA=(SID=PRD)))`;
+  const mixed = tns(`${PROD_DNS})(PORT=1522`, `${devDns})(PORT=1521`);
+  assert.equal(guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", mixed))).dbMode, "dev", "운영 호스트:1522와 개발 호스트:1521은 둘 다 운영 지문이 아니다");
+  const failover = tns(`${devDns})(PORT=1522`, `${PROD_DNS})(PORT=1521`);
   blockedWith("PROD_DB_BLOCKED", () => guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", failover))));
 });
 
