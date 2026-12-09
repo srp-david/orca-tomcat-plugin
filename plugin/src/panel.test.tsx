@@ -1970,7 +1970,7 @@ describe("설정 가져오기 (붙여넣기)", () => {
   });
 
   test("재검토 288-4 원문은 한도 안이어도 정리한 글이 한도를 넘으면 미리보기를 여는 길에서 크기 안내로 거절하고 아무것도 기억하지 않는다", async () => {
-    // 「미리보기」 버튼도 같은 openImport를 부른다. 64 KiB를 글자마다 치면 테스트가 몇 분 걸려 기억된 값으로 넣는다.
+    // view.type은 한 글자씩 쳐서 64 KiB면 몇 분 걸리므로 기억된 값으로 넣는다.
     const entries = (count: number) => Array.from({ length: count }, (_, index) => item(`N${index}`, "prod-db.fake.example", 10000, "PROD1", "fake-u"));
     let count = 1;
     while (fileOf({ "erp-gg": { prodDatabases: entries(count) } }).length <= 65_536) count++;

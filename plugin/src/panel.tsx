@@ -148,14 +148,9 @@ let awaitingToken: { requestId: string; submit: (token: string) => Promise<void>
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const SAVE_WAIT_MS = 10_000;
 
-/**
- * 패널을 다시 열어도 미리보기가 남도록 기억하는 값. 검사를 통과한 정규 JSON 글 하나뿐이고, 저장·취소하거나 거절되면 비운다.
- * 열린 미리보기(importOpened)의 기준 글은 기억하지 않고 미리보기를 열 때 그때의 설정으로 만든다.
- */
-const importPending = atom<string | null>("settingsImport", null, { persist: "plugin" });
+const rememberedImport = atom<string | null>("settingsImport", null, { persist: "plugin" });
 type OpenedImport = { text: string; projects: ImportedProject[]; base: Partial<Record<Project, string>> };
-const importOpened = atom<OpenedImport | null>(null);
-let restoreImportAfterRead = false;
+const openedImport = atom<OpenedImport | null>(null);
 const importText = atom("");
 const importOpen = atom(false);
 
@@ -334,7 +329,6 @@ export function setup(ctx: PanelContext): () => void {
     }),
     settings.onDidChange(() => void loadSettings()),
   );
-  restoreImportAfterRead = true;
   // 패널을 (다시) 열면 지난 명령의 안내는 지운 상태로 받는다.
   void load("runner.snapshot", { opened: true });
   void loadSettings();
@@ -377,10 +371,7 @@ async function loadSettings(): Promise<void> {
     ) as Record<Project, ProjectForm>;
     set(forms, next);
     keepCurrentTipsSeen();
-    if (restoreImportAfterRead) {
-      restoreImportAfterRead = false;
-      restoreImport();
-    }
+    if (read(openedImport) === null) restoreImport();
   } catch (error) {
     set(saveError, `설정을 읽지 못했습니다: ${messageOf(error)}`);
   }
@@ -612,7 +603,6 @@ function showExportContent(scope: ExportScope): void {
 
 const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
 
-/** 「미리보기」 버튼과 기억된 미리보기 되살리기가 함께 쓰는 하나뿐인 길이다. 지금 설정을 읽은 뒤에만 연다. */
 function openImport(text: string): void {
   const all = read(forms);
   if (all === null) return;
@@ -632,23 +622,23 @@ function openImport(text: string): void {
     base[project] = made.base;
   }
   notifyTransfer(null);
-  set(importPending, parsed.text);
-  set(importOpened, { text: parsed.text, projects: parsed.projects, base });
+  set(rememberedImport, parsed.text);
+  set(openedImport, { text: parsed.text, projects: parsed.projects, base });
   set(importText, "");
 }
 
 function restoreImport(): void {
-  // 기억된 값은 믿지 않는 입력이다. 글만 꺼내 버튼과 같은 길로 검사하고, 예전 형식의 기준 글 같은 다른 칸은 버린다.
-  const stored: unknown = read(importPending);
+  // 앞선 판의 기억 값({ text, base })에서는 글만 쓴다.
+  const stored: unknown = read(rememberedImport);
   if (stored === null) return;
   const text = typeof stored === "string" ? stored : typeof stored === "object" && typeof (stored as { text?: unknown }).text === "string" ? (stored as { text: string }).text : null;
-  if (text === null) return set(importPending, null);
+  if (text === null) return set(rememberedImport, null);
   openImport(text);
 }
 
 function closeImport(): void {
-  set(importPending, null);
-  set(importOpened, null);
+  set(rememberedImport, null);
+  set(openedImport, null);
 }
 
 function cancelImport(): void {
@@ -657,7 +647,7 @@ function cancelImport(): void {
 }
 
 async function confirmImport(shown: Project): Promise<void> {
-  const pending = read(importOpened);
+  const pending = read(openedImport);
   if (pending === null || read(saving)) return;
   set(saving, true);
   await armSettings(
@@ -1885,7 +1875,7 @@ function ImportPreview({ state, pending, shown }: { state: RunnerSnapshot; pendi
  */
 function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Project }) {
   const scope = read(exportScope);
-  const pending = read(importOpened);
+  const pending = read(openedImport);
   const busy = read(saving);
   const draft = read(importText);
   return (

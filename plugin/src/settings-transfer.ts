@@ -219,7 +219,6 @@ export function parseImport(raw: string): ParsedImport {
     projects.push(read);
   }
   const text = fileJson(Object.fromEntries(projects.map(({ project, entries }) => [project, { prodDatabases: entries }])));
-  // 숫자 표기를 고쳐 쓰면 원문보다 길어질 수 있다. 정규 글도 이 검사를 다시 통과해야 기억하고 보낼 수 있다.
   if (utf8Bytes(text) > IMPORT_LIMIT_BYTES) return fail("붙여넣은 내용을 정리하면 64 KiB를 넘어 읽지 않았습니다. 프로젝트를 하나씩 골라 나눠 내보낸 파일을 붙여넣으세요.");
   return { ok: true, projects, text };
 }
