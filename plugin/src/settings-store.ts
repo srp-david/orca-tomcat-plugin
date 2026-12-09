@@ -361,7 +361,10 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     }
   }
 
-  /** 다 옮긴 뒤 기록한다. 실패하면 다음에 읽을 때 남은 복사본 정리와 기록을 다시 한다. */
+  /**
+   * 다 옮긴 뒤 기록한다. 실패하면 로그만 남긴다. 다음에 읽을 때 기록을 다시 쓰는 것은 복사본 표시가 남아 있을 때뿐이다
+   * (그때는 남은 복사본을 지운 뒤 기록한다). 표시를 이미 걷어 냈으면 예전 키도 복사본도 없어 기록 없이 지나간다(README 남은 위험 R11).
+   */
   async function markVaultDone(): Promise<void> {
     try {
       await orca.storage.set(VAULT_DONE_KEY, "done");
