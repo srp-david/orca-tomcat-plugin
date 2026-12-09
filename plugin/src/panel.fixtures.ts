@@ -160,6 +160,7 @@ export function snapshot(patch: Partial<RunnerSnapshot> = {}): RunnerSnapshot {
     notices: [],
     cliError: null,
     prodAllowlist: null,
+    prodSecrets: { protection: "os-keyring", saved: [], blocked: null },
     updatedAt: "2026-01-01T00:00:00.000Z",
     ...patch,
   };
@@ -238,6 +239,16 @@ export const scenarios = {
   "prod-running": snapshot({
     active: erp(instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" })),
     prodAllowlist: { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null },
+    prodSecrets: { protection: "os-keyring", saved: [true], blocked: null },
+  }),
+  "prod-keyring-unavailable": snapshot({
+    active: erp(null),
+    prodAllowlist: { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null },
+    prodSecrets: {
+      protection: "unavailable",
+      saved: [false],
+      blocked: "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다.",
+    },
   }),
   cleanup: snapshot({
     active: erp(instance()),

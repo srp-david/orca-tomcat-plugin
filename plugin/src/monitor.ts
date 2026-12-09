@@ -11,6 +11,7 @@ import {
   type EnvironmentView,
   type PendingAction,
   type ProdAllowlistView,
+  type ProdSecretsView,
   type RunnerSnapshot,
   type SelectedWorkspace,
   type WorkspaceOption,
@@ -51,6 +52,7 @@ export interface MonitorInput {
   remembered: string | null;
   remember(workspaceKey: string): Promise<void>;
   prodAllowlist(): ProdAllowlistView | null;
+  prodSecrets?(): ProdSecretsView;
   preflightOf(workspaceKey: string): DbPreflight;
   environmentOf(workspaceKey: string): EnvironmentView | null;
   diagnose(workspace: Workspace, kind: Recheck): void;
@@ -165,6 +167,7 @@ export function createMonitor(input: MonitorInput): Monitor {
       ...input.activity(),
       cliError: input.cliError(),
       prodAllowlist: input.prodAllowlist(),
+      prodSecrets: input.prodSecrets?.() ?? { protection: "unknown", saved: [], blocked: null },
       cleanup: cleanupTotals(),
       updatedAt: new Date(clock.now()).toISOString(),
     };

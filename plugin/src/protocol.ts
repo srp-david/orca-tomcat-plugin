@@ -1,4 +1,5 @@
 import type { ErpType, ErrorInfo, InstancePorts, InstanceStatus, Phase } from "./contract.ts";
+import type { SettingsField, SettingsValues } from "./settings-format.ts";
 
 /** 목록 한 줄과 제어 판정에 필요한 요약. 브리지로 보내므로 순수 JSON만 담는다. */
 export type InstanceSummary = {
@@ -113,6 +114,42 @@ export type EnvironmentView = {
  */
 export type ProdAllowlistView = { count: number; entries: string[]; error: string | null };
 
+/** Orca 암호화 보관함의 보호 상태. unknown은 상태를 묻지 못한 경우다(운영 기동을 막는다). */
+export type SecretProtection = "os-keyring" | "unavailable" | "unknown";
+
+/**
+ * 운영 비밀번호 보관 상태. saved는 운영 설정 항목 순서대로 보관함에 비밀번호가 있는지다(값은 싣지 않는다).
+ * blocked가 있으면 운영 기동 버튼을 막고 설정 탭에 이유를 보인다.
+ */
+export type ProdSecretsView = { protection: SecretProtection; saved: boolean[]; blocked: string | null };
+
+/**
+ * 설정 탭 저장의 1단계(runner.armSettings)가 받는 답. 저장 토큰은 요청한 패널에만 보낸다(runner.settingsArmed).
+ * 패널 편집은 사람만 하도록, 패널 이벤트를 받지 못하는 호출(orca plugin dev request 등)은 저장하지 못한다.
+ */
+export type SettingsConfirmation = { ok: true; expiresInSeconds: number };
+
+export type SettingsArmed = { requestId: string; token: string };
+
+/**
+ * 설정 탭 저장. changes는 패널에서 고친 칸만, base는 그 칸을 고치기 시작할 때의 값이다. worker는 고치지 않은 칸을
+ * 건드리지 않고, base와 지금 설정이 다르면(다른 화면에서 바뀜) 저장하지 않는다.
+ * passwords는 운영 JNDI 이름별로 새 비밀번호(문자열) 또는 지우기(null)다. 적지 않은 이름은 그대로 둔다.
+ */
+export type SettingsSave = {
+  token: string;
+  changes: Partial<SettingsValues>;
+  base: Partial<SettingsValues>;
+  passwords: Record<string, string | null>;
+  /** 비밀번호 칸을 그린 운영 접속 글(비밀번호 없음). 그사이 운영 접속이 바뀌었으면 비밀번호를 저장하지 않는다. */
+  prodView: string;
+};
+
+/** 형식이 틀리면 아무것도 저장하지 않고 칸별 이유(줄 번호만, 줄 내용 없음)를 돌려준다. */
+export type SettingsReply =
+  | { ok: true }
+  | { ok: false; code: string; message: string; fields?: Partial<Record<SettingsField, string>> };
+
 /**
  * 패널의 운영 기동 1단계(runner.armProd)가 받는 답. 확인 토큰은 싣지 않는다.
  * 요청 응답은 패널이 아닌 호출(orca plugin dev request 등)도 받을 수 있기 때문이다.
@@ -190,6 +227,7 @@ export type RunnerSnapshot = {
   notices: ActionNotice[];
   cliError: string | null;
   prodAllowlist: ProdAllowlistView | null;
+  prodSecrets: ProdSecretsView;
   /** 행을 자르기 전 전체에서 센 정리 대상. bytes는 잰 것만 더한 값이고, measuring은 아직 재는 수, unknown은 재지 못한 수다. */
   cleanup: CleanupTotals;
   updatedAt: string;
@@ -282,8 +320,12 @@ function decodeOrNull(text: string): string | null {
 
 declare module "orca" {
   interface PluginRequests {
-    "runner.snapshot": { output: RunnerSnapshot };
+    /** opened는 패널을 (다시) 열 때다. 지난 명령의 성공·실패 안내를 지운 상태를 답한다. */
+    "runner.snapshot": { input: { opened?: boolean } | undefined; output: RunnerSnapshot };
+    /** 새로고침. 지난 명령의 성공·실패 안내도 지운다. */
     "runner.refresh": { output: RunnerSnapshot };
+    /** 안내 하나를 닫는다(×). 지운 뒤의 상태를 답한다. */
+    "runner.dismissNotice": { input: { actionId: string }; output: RunnerSnapshot | ActionReply };
     /** 지금 로컬 ERP 목록에 없는 키는 실패로 답하고, 고르면 바뀐 상태를 답한다. */
     "runner.selectWorkspace": { input: { workspaceKey: string }; output: ActionReply | RunnerSnapshot };
     /** prodToken은 runner.prodArmed로 패널에 온 운영 기동 확인이다. 없으면 일반(개발 DB) 기동이다. */
@@ -303,10 +345,15 @@ declare module "orca" {
     /** removeToken은 runner.removeArmed로 이 패널에 온 확인이다. 없거나 지났거나 다른 패널이 받은 것이면 CLI를 부르지 않는다. */
     "runner.remove": { input: ActionTarget & { removeToken: string }; output: ActionReply };
     "runner.visibility": { input: { visible: boolean } };
+    /** 설정 탭 저장의 1단계. 저장 토큰을 요청한 패널에만 보낸다. */
+    "runner.armSettings": { input: { requestId: string }; output: SettingsConfirmation | SettingsReply };
+    /** 형식을 검사한 뒤 settings.set·secrets.set으로 저장하고 doctor를 다시 돌린다. */
+    "runner.saveSettings": { input: SettingsSave; output: SettingsReply };
   }
   interface PluginPanelEvents {
     "runner.changed": RunnerSnapshot;
     "runner.prodArmed": ProdArmed;
     "runner.removeArmed": RemoveArmed;
+    "runner.settingsArmed": SettingsArmed;
   }
 }

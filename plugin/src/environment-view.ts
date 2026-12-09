@@ -10,13 +10,7 @@ import {
   type ToolPathCheck,
 } from "./contract.ts";
 import type { EnvironmentItem, EnvironmentView } from "./protocol.ts";
-
-export const TOOL_LABELS: Record<ToolKey, string> = {
-  tomcatHome: "Tomcat 7 홈",
-  jdk8Home: "JDK 8 홈",
-  gradleJdkHome: "JDK 17 홈 (Gradle)",
-  websquareHome: "WebSquare 홈",
-};
+import { TOOL_LABELS } from "./settings-format.ts";
 
 const SOURCE_LABELS: Record<PathSource, string> = {
   setting: "플러그인 설정",

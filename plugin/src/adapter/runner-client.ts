@@ -10,6 +10,7 @@ import {
   type ToolKey,
 } from "../contract.ts";
 import { prodFingerprints } from "../db-lines.ts";
+import { parseProdSetting } from "../settings-format.ts";
 import { runnerArgs, type RunnerCommand } from "./allowlist.ts";
 import { childEnv, type Env } from "./child-env.ts";
 import type { CliLocation } from "./cli-locator.ts";
@@ -119,6 +120,10 @@ export function createRunnerClient({
         return { ok: false, code: "PROD_LIST_EMPTY", message: "확인한 운영 DB 허용 목록이 없어 운영 DB로 기동하지 않았습니다." };
       }
       if (!prod && prodDatabases !== null) return { ok: false, code: "REJECTED", message: "운영 목록은 운영 기동에만 넘깁니다." };
+      const parsedProd = prod ? parseProdSetting(prodDatabases!) : null;
+      if (parsedProd !== null && (parsedProd.error !== null || parsedProd.entries.some(({ password }) => password === null))) {
+        return { ok: false, code: "PROD_PASSWORD_MISSING", message: "비밀번호가 없거나 형식이 틀린 운영 접속이 있어 운영 DB로 기동하지 않았습니다." };
+      }
       // 중지와 정리는 DB 접속을 만들지 않으므로 운영 지문 게시 실패로 막지 않는다.
       const blocked = command.kind === "stop" || command.kind === "remove" ? null : policyBlocked();
       if (blocked !== null) return { ok: false, code: "PROD_FINGERPRINTS_UNPUBLISHED", message: blocked };

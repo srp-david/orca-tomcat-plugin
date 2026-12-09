@@ -2,41 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { PROD_FINGERPRINTS_FILE, PROD_FINGERPRINTS_PENDING_FILE } from "./contract.ts";
+import { parseProdSetting } from "./settings-format.ts";
 import type { ProdAllowlistView } from "./protocol.ts";
 
 /**
- * 플러그인 설정의 운영 DB 항목(한 줄에 `JNDI이름=host:port:SID|계정|비밀번호`)을 패널에 보일 만큼만 읽는다.
+ * worker가 합친 운영 DB 목록(settings-format.ts의 composeProd)을 패널에 보일 만큼만 읽는다.
  * 판정과 접속 설정 생성은 CLI가 다시 한다. 호스트·계정·비밀번호는 어디에도 싣지 않는다.
  */
-const LINE = /^([^=]+)=([^:=\s]+):(\d{1,5}):([^:=\s|]+)\|([^|\s]+)\|(.+)$/;
-const HOST = /^[A-Za-z0-9._-]+$/;
-const SID = /^[A-Za-z0-9_$#]+$/;
 const SAFE_NAME = /^[A-Za-z][\w/-]{0,63}$/;
 const HEX_RUN = /[0-9a-f]{32,}/i;
 
 /** 확인 화면에 한 줄씩 다 보일 수 있는 최대 건수. 넘으면 운영 기동 확인을 만들지 않는다. */
 export const PROD_SHOWN_LIMIT = 20;
-
-type Entry = { name: string; host: string; port: number; sid: string; username: string; password: string };
-type Parsed = { entries: Entry[]; error: null } | { entries: []; error: string };
-
-function parseLines(text: string): Parsed {
-  const entries: Entry[] = [];
-  const lines = text
-    .split(/\r?\n/)
-    .map((line, index) => ({ line: line.trimStart(), number: index + 1 }))
-    .filter(({ line }) => line !== "" && !line.startsWith("#"));
-  for (const { line, number } of lines) {
-    const [, rawName, host, port, sid, username, password] = LINE.exec(line) ?? [];
-    const name = rawName?.trim() ?? "";
-    const valid = SAFE_NAME.test(name) && HOST.test(host ?? "") && Number(port) >= 1 && Number(port) <= 65535 && SID.test(sid ?? "");
-    if (!valid) return { entries: [], error: `${number}번째 줄의 형식이 JNDI이름=host:port:SID|계정|비밀번호가 아닙니다.` };
-    entries.push({ name, host: host!, port: Number(port), sid: sid!, username: username!, password: password! });
-  }
-  const names = entries.map(({ name }) => name);
-  if (names.some((name, index) => names.indexOf(name) !== index)) return { entries: [], error: "같은 JNDI 이름이 두 번 있습니다." };
-  return { entries, error: null };
-}
 
 /** 이름이 목록의 어느 호스트·계정·비밀번호든 담고 있으면(대소문자 무시) 이름째 가린다. */
 function shownName(name: string, hosts: readonly string[]): string {
@@ -56,11 +33,11 @@ function shownSid(sid: string, hosts: readonly string[]): string {
  * 글자 일부로라도 들어 있으면 그 칸을 숨긴다. 모드·포트는 그대로 둔다.
  */
 export function prodAllowlistView(text: string, knownHosts: readonly string[] = []): ProdAllowlistView | null {
-  const parsed = parseLines(text);
+  const parsed = parseProdSetting(text);
   if (parsed.error !== null) return { count: 0, entries: [], error: parsed.error };
   if (parsed.entries.length === 0) return null;
   const hosts = [
-    ...parsed.entries.flatMap(({ host, username, password }) => [host, username, password]),
+    ...parsed.entries.flatMap(({ host, username, password }) => [host, username, password ?? ""]),
     ...knownHosts.filter((host) => !/^(127\.0\.0\.1|0\.0\.0\.0|localhost)$/i.test(host)),
   ]
     .filter((value) => value !== "")
@@ -74,7 +51,7 @@ export function prodAllowlistView(text: string, knownHosts: readonly string[] = 
  * 형식이 틀린 목록은 지문을 만들 수 없어 null이다.
  */
 export function prodFingerprints(text: string): string | null {
-  const parsed = parseLines(text);
+  const parsed = parseProdSetting(text);
   if (parsed.error !== null) return null;
   return parsed.entries
     .map(({ host, port, sid }) => createHash("sha256").update(`${host.toLowerCase()}:${port}:${sid.toLowerCase()}`).digest("hex"))

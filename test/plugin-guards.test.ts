@@ -28,7 +28,7 @@ const manifest = JSON.parse(
   sources.find(({ name }) => name === "orca-plugin.json")?.text ?? "{}",
 ) as Record<string, any>;
 
-const WORKER_METHODS = new Set(["workspace.readContext", "workspace.list", "statusBar.update"]);
+const WORKER_METHODS = new Set(["workspace.readContext", "workspace.list", "statusBar.update", "secrets.protection"]);
 const PANEL_METHODS = new Set(["shell.openExternal"]);
 
 function refusedHostCalls(text: string, allowed: ReadonlySet<string>): string[] {
@@ -112,10 +112,10 @@ test("매니페스트는 확정된 id·실행 방식·명령·이벤트만 선�
   ]);
 });
 
-test("권한은 최소 3개만 선언한다", () => {
+test("권한은 최소 4개만 선언한다(운영 비밀번호 보관함 secrets:own 포함)", () => {
   assert.deepEqual(
     manifest.capabilities.map((capability: { kind: string }) => capability.kind).sort(),
-    ["settings:own", "storage:own", "workspace:read"],
+    ["secrets:own", "settings:own", "storage:own", "workspace:read"],
   );
 });
 
@@ -154,7 +154,8 @@ test("DB 허용 목록 설정은 여러 줄 문자열이고 운영 목록은 데
   const lists = settings.filter(({ key }) => key === "devDatabases" || key === "prodDatabases");
   assert.deepEqual(lists.map(({ key, multiline }) => [key, multiline]), [["devDatabases", true], ["prodDatabases", true]]);
   const prod = lists.find(({ key }) => key === "prodDatabases")!.description;
-  for (const phrase of [/운영 데이터가 실제로 바뀔 수 있/, /바로 중지/, /에이전트가 CLI를 직접 부르면 쓰이지 않/]) assert.match(prod, phrase);
+  for (const phrase of [/운영 데이터가 실제로 바뀔 수 있/, /바로 중지/, /에이전트가 CLI를 직접 부르면 쓰이지 않/, /암호화 보관함/]) assert.match(prod, phrase);
+  assert.doesNotMatch(prod, /평문으로 저장/, "운영 비밀번호는 이제 설정에 평문으로 두지 않는다");
 });
 
 test("worker와 패널은 허용 목록의 host 메서드만 부른다", () => {

@@ -34,6 +34,7 @@ const EXEMPT_KEYS = new Set([
   "code",
   "openableUrl",
   "updatedAt",
+  "protection",
 ]);
 
 /** 가릴 값. 호스트와 운영 계정·비밀번호는 찾는 규칙이 다르다. 둘 다 긴 값부터 둔다. */
@@ -74,7 +75,13 @@ const longestFirst = (values: readonly string[]) =>
   [...new Set(values.filter((value) => value !== ""))].sort((left, right) => right.length - left.length);
 
 /** 설정이 깨졌어도 읽히는 만큼 모은다(src/config.ts의 configuredHosts·configuredSecrets와 같다). */
-export function outputMaskValues(input: { devDatabases: string; prodDatabases: string; otrRoot: string }): MaskValues {
+export function outputMaskValues(input: {
+  devDatabases: string;
+  prodDatabases: string;
+  otrRoot: string;
+  /** 형식 검사와 상관없이 모은 운영 계정·비밀번호(보관함 값 포함, settings-store.ts) */
+  extraSecrets?: readonly string[];
+}): MaskValues {
   const hosts = [
     ...[CONFIG_FILE, ALLOWLIST_FILE].flatMap((file) => hostsInFile(path.join(input.otrRoot, file))),
     ...[input.devDatabases, input.prodDatabases].flatMap((text) =>
@@ -92,7 +99,8 @@ export function outputMaskValues(input: { devDatabases: string; prodDatabases: s
     const values = split < 0 ? [rest] : [rest.slice(0, split), rest.slice(split + 1)];
     return values.flatMap((value) => [value, xmlForm(value)]);
   });
-  return { hosts: longestFirst(hosts), secrets: longestFirst(secrets) };
+  const extra = (input.extraSecrets ?? []).flatMap((value) => [value, xmlForm(value)]);
+  return { hosts: longestFirst(hosts), secrets: longestFirst([...secrets, ...extra]) };
 }
 
 /**

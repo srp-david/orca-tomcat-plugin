@@ -12,7 +12,8 @@ import { createMonitor, type Clock, type Monitor } from "./monitor.ts";
 import { createPanelOpener, type OrcaResult } from "./open-panel.ts";
 import { PROD_FINGERPRINTS_FILE, TOOL_KEYS, type ToolKey } from "./contract.ts";
 import { maskDeep, maskText, NO_MASK, outputMaskValues, setDisplayMask, type MaskValues } from "./output-mask.ts";
-import type { RunnerSnapshot } from "./protocol.ts";
+import type { ActionReply, ProdSecretsView, RunnerSnapshot } from "./protocol.ts";
+import { createSettingsStore, type LoadedSettings, type RawSettings } from "./settings-store.ts";
 import { otrHome } from "./state-reader.ts";
 import { createStatusBar } from "./status-bar.ts";
 
@@ -66,16 +67,23 @@ interface Settings {
   /** CLI가 검증한다. 틀린 값을 여기서 버리면 CLI가 config.json이나 탐지 결과로 조용히 넘어간다. */
   toolPaths: Record<ToolKey, string>;
   devDatabases: string;
-  /** 운영 기동을 확인한 start·restart에만 CLI에 넘긴다. doctor의 사전 진단 키에도 넣지 않는다. */
+  /**
+   * 설정의 운영 접속에 암호화 보관함의 비밀번호를 붙인 목록(settings-store.ts). 운영 기동을 확인한 start·restart에만
+   * CLI에 넘기고, 다른 명령에는 지문만 넘긴다.
+   */
   prodDatabases: string;
+  /** 형식 검사와 상관없이 모은 운영 계정·비밀번호. 출력 가림에만 쓴다. */
+  maskSecrets: string[];
+  prodSecrets: ProdSecretsView;
 }
 
 const NO_TOOL_PATHS = Object.fromEntries(TOOL_KEYS.map((key) => [key, ""])) as Record<ToolKey, string>;
 
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
 
-async function readSettings(orca: OrcaWorkerApi): Promise<Settings> {
-  const values = await orca.settings.get();
+const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked: null };
+
+function settingsOf(values: RawSettings, { prodDatabases, maskSecrets, prodSecrets }: Omit<LoadedSettings, "values">): Settings {
   const seconds = typeof values.pollIntervalSeconds === "number" ? values.pollIntervalSeconds : 10;
   return {
     cliPath: text(values.cliPath),
@@ -83,8 +91,9 @@ async function readSettings(orca: OrcaWorkerApi): Promise<Settings> {
     pollIntervalSeconds: Math.min(120, Math.max(5, seconds)),
     toolPaths: Object.fromEntries(TOOL_KEYS.map((key) => [key, text(values[key])])) as Record<ToolKey, string>,
     devDatabases: text(values.devDatabases),
-    // 비밀번호가 줄 끝까지라 끝 공백을 지우지 않는다. 빈 줄·주석은 CLI와 요약이 걸러 낸다.
-    prodDatabases: typeof values.prodDatabases === "string" ? values.prodDatabases : "",
+    prodDatabases,
+    maskSecrets,
+    prodSecrets,
   };
 }
 
@@ -125,6 +134,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     toolPaths: NO_TOOL_PATHS,
     devDatabases: "",
     prodDatabases: "",
+    maskSecrets: [],
+    prodSecrets: NO_SECRETS,
   };
   const locate = (): CliLocation =>
     locateCli({ ...settings, workerUrl: import.meta.url, env, isRegularFile });
@@ -136,7 +147,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // 가림 목록은 설정을 읽을 때와 상태 갱신을 시작할 때 한 번씩 만들고, 그 사이에는 같은 목록을 쓴다(파일 재조회 없음).
   let currentMask: MaskValues = NO_MASK;
   const refreshMask = (): boolean => {
-    const next = outputMaskValues({ devDatabases: settings.devDatabases, prodDatabases: settings.prodDatabases, otrRoot });
+    const next = outputMaskValues({
+      devDatabases: settings.devDatabases,
+      prodDatabases: settings.prodDatabases,
+      otrRoot,
+      extraSecrets: settings.maskSecrets,
+    });
     const changed = JSON.stringify(next) !== JSON.stringify(currentMask);
     currentMask = next;
     return changed;
@@ -199,8 +215,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  const store = createSettingsStore({
+    orca,
+    now: () => clock.now(),
+    log,
+    announce: (armed, panelId) => {
+      try {
+        orca.panels.post("runner.settingsArmed", shown(armed), { panel: panelId });
+      } catch (error) {
+        log(`패널에 설정 저장 확인을 보내지 못했습니다: ${String(error)}`);
+      }
+    },
+    saved: async () => {
+      await loadSettings();
+      await monitor.refreshAndRecheck();
+    },
+  });
+
   async function loadSettings(): Promise<void> {
-    settings = await readSettings(orca);
+    const loaded = await store.load();
+    settings = settingsOf(loaded.values, loaded);
     // 설정을 읽는 경로에서 가림 목록이 먼저 바뀌어도 재진단 요청을 잃지 않는다(상태 갱신 경로와 같이).
     const maskChanged = refreshMask();
     publishFingerprints();
@@ -251,7 +285,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     takeTicket: (scope) => monitor.takeTicket(scope),
     selectWorkspace: (workspaceKey) => monitor.selectWorkspace(workspaceKey),
     now: () => clock.now(),
+    timers: clock,
     prodDatabases: () => settings.prodDatabases,
+    prodBlocked: () => settings.prodSecrets.blocked,
     knownHosts: () => currentMask.hosts,
     announceProd: (armed) => {
       try {
@@ -285,6 +321,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     remembered: await readRemembered(orca, log),
     remember: (workspaceKey) => orca.storage.set(SELECTED_KEY, workspaceKey),
     prodAllowlist: () => prodAllowlistView(settings.prodDatabases, currentMask.hosts),
+    prodSecrets: () => settings.prodSecrets,
     preflightOf: (workspaceKey) => preview.preflightOf(workspaceKey),
     environmentOf: (workspaceKey) => preview.environmentOf(workspaceKey),
     diagnose: (workspace, kind) => (kind === "force" ? preview.recheck(workspace) : preview.check(workspace)),
@@ -304,8 +341,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     monitor,
     disposables: [
       { dispose: () => retryTimer !== null && clock.clearTimeout(retryTimer) },
-      handle("runner.snapshot", () => monitor.settledSnapshot()),
-      handle("runner.refresh", () => monitor.refreshAndRecheck()),
+      handle("runner.snapshot", (input) => {
+        // 패널을 다시 열 때(opened)는 지난 명령 안내를 지운다. 그 밖의 조회는 안내를 그대로 둔다.
+        if (typeof input === "object" && input !== null && (input as { opened?: unknown }).opened === true) {
+          actions.clearNotices();
+          return monitor.refreshStates();
+        }
+        return monitor.settledSnapshot();
+      }),
+      handle("runner.refresh", () => {
+        actions.clearNotices();
+        return monitor.refreshAndRecheck();
+      }),
+      handle("runner.dismissNotice", async (input): Promise<RunnerSnapshot | ActionReply> =>
+        actions.dismissNotice(input) ? monitor.refreshStates() : { ok: false, code: "NOT_FOUND", message: "이미 사라진 안내입니다." },
+      ),
       handle("runner.selectWorkspace", (input) => actions.selectWorkspace(input)),
       handle("runner.start", (input) => actions.start(input)),
       handle("runner.restart", (input) => actions.restart(input)),
@@ -314,6 +364,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       handle("runner.stop", (input) => actions.stop(input)),
       handle("runner.armRemove", (input, { panel }) => actions.armRemove(input, panel.id)),
       handle("runner.remove", (input, { panel }) => actions.remove(input, panel.id)),
+      handle("runner.armSettings", (input, { panel }) => store.arm(input, panel.id)),
+      handle("runner.saveSettings", (input, { panel }) => store.save(input, panel.id)),
       handle("runner.visibility", ({ visible }, { panel }) => {
         monitor.setVisible(panel.id, visible === true);
         return null;

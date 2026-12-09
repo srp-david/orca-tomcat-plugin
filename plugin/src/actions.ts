@@ -35,6 +35,10 @@ export interface Actions {
   selectWorkspace(input: unknown): Promise<ActionReply | RunnerSnapshot>;
   runCurrent(kind: "start" | "startDebug" | "stop" | "restart"): Promise<string>;
   activity(): { pending: PendingAction[]; notices: ActionNotice[] };
+  /** 새로고침·패널 다시 열기에서 성공·실패 안내를 모두 지운다. */
+  clearNotices(): void;
+  /** 패널의 닫기(×). 그 안내 하나를 지운다. */
+  dismissNotice(input: unknown): boolean;
   dispose(): void;
 }
 
@@ -52,8 +56,12 @@ export interface ActionsInput {
   takeTicket(scope: Scope): Ticket;
   selectWorkspace(workspaceKey: string): Promise<RunnerSnapshot | null>;
   now(): number;
-  /** 플러그인 설정의 운영 DB 접속 원문 */
+  /** 성공 안내를 시간이 지나면 지우는 타이머. 없으면 성공 안내도 새로고침·닫기로만 지워진다. */
+  timers?: { setTimeout(run: () => void, ms: number): unknown; clearTimeout(timer: unknown): void };
+  /** 설정의 운영 DB 접속에 보관함의 비밀번호를 붙인 목록 */
   prodDatabases(): string;
+  /** 운영 기동을 막는 이유(보관함을 쓸 수 없음, 비밀번호 없음 등). 없으면 null이다. */
+  prodBlocked?(): string | null;
   /** 운영 확인 목록의 이름·SID에서 숨길 다른 알려진 호스트(개발 설정·팀 파일). */
   knownHosts?(): readonly string[];
   /** 운영 기동 확인 토큰을 열린 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
@@ -61,6 +69,9 @@ export interface ActionsInput {
   /** 인스턴스 폴더 정리 확인 토큰을 1단계를 요청한 패널에만 보낸다. 요청 응답에는 싣지 않는다. */
   announceRemove(armed: RemoveArmed, panelId: string): void;
 }
+
+/** 성공 안내는 이 시간이 지나면 저절로 사라진다. 실패 안내는 이유를 읽도록 새로고침이나 닫기 전까지 남는다. */
+export const SUCCESS_NOTICE_SECONDS = 10;
 
 /** 인스턴스 폴더 정리 확인은 1단계 뒤 이 시간 안에, 한 번만 쓸 수 있다. */
 export const REMOVE_CONFIRM_SECONDS = 60;
@@ -161,7 +172,28 @@ export function createActions(input: ActionsInput): Actions {
     return ticket.prodDatabases === input.prodDatabases() ? ticket.prodDatabases : PROD_LIST_CHANGED;
   }
   const notices = new Map<string, ActionNotice>();
+  const noticeTimers = new Map<string, unknown>();
   let disposed = false;
+
+  function forgetNotice(workspaceKey: string): void {
+    const timer = noticeTimers.get(workspaceKey);
+    if (timer !== undefined) input.timers?.clearTimeout(timer);
+    noticeTimers.delete(workspaceKey);
+    notices.delete(workspaceKey);
+  }
+
+  function showNotice(notice: ActionNotice): void {
+    forgetNotice(notice.workspaceKey);
+    notices.set(notice.workspaceKey, notice);
+    if (notice.tone !== "success" || input.timers === undefined) return;
+    const timer = input.timers.setTimeout(() => {
+      noticeTimers.delete(notice.workspaceKey);
+      if (disposed || notices.get(notice.workspaceKey)?.actionId !== notice.actionId) return;
+      notices.delete(notice.workspaceKey);
+      void refreshStates();
+    }, SUCCESS_NOTICE_SECONDS * 1_000);
+    noticeTimers.set(notice.workspaceKey, timer);
+  }
 
   function launch(
     kind: ActionKind,
@@ -178,11 +210,13 @@ export function createActions(input: ActionsInput): Actions {
     if (!prodCleanup && !ALLOWED[kind].includes(control)) return refuse("NOT_AVAILABLE", `지금 상태에서는 ${LABELS[kind]}할 수 없습니다.`);
     // 상태를 다시 읽는 사이 설정에서 운영 목록을 바꾸거나 지웠으면 확인은 끝난 것이다. 띄우기 직전에 다시 본다.
     if (prodDatabases !== null && prodDatabases !== input.prodDatabases()) return PROD_LIST_CHANGED;
+    const prodBlocked = prodDatabases === null ? null : (input.prodBlocked?.() ?? null);
+    if (prodBlocked !== null) return refuse("PROD_SECRET_BLOCKED", prodBlocked);
     const launched = client.launch(command, prodDatabases);
     if (!launched.ok) return refuse(launched.code, launched.message);
     const action: PendingAction = { actionId: randomUUID(), kind, workspaceKey };
     pending.set(workspaceKey, action);
-    notices.delete(workspaceKey);
+    forgetNotice(workspaceKey);
     void launched.exit.then((exit) => finish(action, workspacePath, instance?.updatedAt ?? null, exit, successNotice));
     void refreshStates();
     return { ok: true, accepted: true, actionId: action.actionId };
@@ -202,7 +236,7 @@ export function createActions(input: ActionsInput): Actions {
     const recorded = instance !== null && instance.lastError !== null && instance.updatedAt !== updatedAtBefore;
     const result = describeExit(action.kind, workspacePath, exit, recorded, successNotice);
     pending.delete(action.workspaceKey);
-    if (result !== null) notices.set(action.workspaceKey, { ...action, ...result });
+    showNotice({ ...action, ...result });
     await refreshStates();
   }
 
@@ -343,8 +377,10 @@ export function createActions(input: ActionsInput): Actions {
     const requested = typeof request.instanceUuid === "string" ? request.instanceUuid : null;
     const prodDatabases = input.prodDatabases();
     const list = prodAllowlistView(prodDatabases, input.knownHosts?.() ?? []);
-    if (list === null) return refuse("PROD_LIST_EMPTY", "운영 DB 접속이 비어 있습니다. 플러그인 설정에서 입력하세요.");
+    if (list === null) return refuse("PROD_LIST_EMPTY", "운영 DB 접속이 비어 있습니다. 패널의 설정 탭에서 입력하세요.");
     if (list.error !== null) return refuse("PROD_LIST_INVALID", `운영 DB 접속: ${list.error}`);
+    const blocked = input.prodBlocked?.() ?? null;
+    if (blocked !== null) return refuse("PROD_SECRET_BLOCKED", blocked);
     if (list.count > PROD_SHOWN_LIMIT || list.entries.some((entry) => clampComposed(entry, MAX_FACT_BYTES) !== entry)) {
       return refuse(
         "PROD_LIST_TOO_LONG",
@@ -445,8 +481,20 @@ export function createActions(input: ActionsInput): Actions {
       return reply.ok ? `${active.displayName}: Tomcat ${LABELS[isStart ? "start" : kind]} 요청을 보냈습니다.` : reply.message;
     },
     activity: () => ({ pending: [...pending.values()], notices: [...notices.values()] }),
+    clearNotices() {
+      for (const workspaceKey of [...notices.keys()]) forgetNotice(workspaceKey);
+    },
+    dismissNotice(request) {
+      const actionId = isRecord(request) ? request.actionId : null;
+      const found = [...notices.values()].find((notice) => notice.actionId === actionId);
+      if (found === undefined) return false;
+      forgetNotice(found.workspaceKey);
+      return true;
+    },
     dispose() {
       disposed = true;
+      for (const timer of noticeTimers.values()) input.timers?.clearTimeout(timer);
+      noticeTimers.clear();
     },
   };
 }
@@ -457,10 +505,12 @@ function describeExit(
   { code, stdout, spawnError }: RunnerExit,
   recorded: boolean,
   successNotice: string | null,
-): Pick<ActionNotice, "tone" | "message"> | null {
+): Pick<ActionNotice, "tone" | "message"> {
   if (spawnError !== null) return { tone: "danger", message: `${LABELS[kind]} 명령을 실행하지 못했습니다: ${clampText(spawnError, MAX_MESSAGE_BYTES)}` };
   if (kind === "start" || kind === "restart") {
-    if (code === 0 || recorded) return null;
+    if (code === 0) return { tone: "success", message: `${LABELS[kind]}했습니다.` };
+    // 기록된 실패의 자세한 이유는 인스턴스 카드의 마지막 오류에 계속 보인다. 안내는 결과만 알린다.
+    if (recorded) return { tone: "danger", message: `${LABELS[kind]}하지 못했습니다(종료 코드 ${code ?? "없음"}). 이유는 카드의 마지막 오류를 확인하세요.` };
     // 플러그인의 인자는 허용 목록으로 고정돼 있어, 종료 코드 2(INVALID_ARGUMENT)는 호환 표시를 모르는 이전 CLI다.
     if (code === 2) return { tone: "danger", message: CLI_MISMATCH };
     const fitsWhole = clampPath(workspacePath, MAX_FACT_BYTES) === workspacePath;
@@ -479,7 +529,7 @@ function describeExit(
   }
   if (!envelope.ok) return { tone: "danger", message: `${clampText(envelope.error.message, MAX_MESSAGE_BYTES)} (${envelope.error.code})` };
   if (successNotice !== null) return { tone: "success", message: successNotice };
-  if (!("copied" in envelope.data)) return null;
+  if (!("copied" in envelope.data)) return { tone: "success", message: `${LABELS[kind]}했습니다.` };
   const { copied, skipped, removed } = envelope.data;
   return { tone: "success", message: `복사 ${copied} · 건너뜀 ${skipped} · 정리 ${removed}` };
 }
