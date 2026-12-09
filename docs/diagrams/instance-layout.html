@@ -60,7 +60,7 @@
     <div class="diagram-container">
       <svg viewBox="0 0 880 464" width="880" height="464" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="instance-layout-title instance-layout-desc">
         <title id="instance-layout-title">작업트리와 격리 인스턴스 구조</title>
-        <desc id="instance-layout-desc">원본 ERP 작업트리(erp-gg·erp-ggfac)의 파일은 작업트리마다 하나씩 만드는 인스턴스 폴더로 복사되고, DB 접속 설정은 DB 가드를 통과한 것만 들어가며(개발은 플러그인 설정·팀 파일·config.json 순서의 허용 목록과 대조하고, 운영은 패널에서 확인한 실행에서만 작업트리 context.xml에 플러그인 설정의 운영 접속을 채워 만든다), Tomcat JVM은 공유 설치본(CATALINA_HOME)과 그 인스턴스 폴더(CATALINA_BASE)로 뜬다는 구조도.</desc>
+        <desc id="instance-layout-desc">원본 ERP 작업트리(erp-gg·erp-ggfac)의 파일은 작업트리마다 하나씩 만드는 인스턴스 폴더로 복사되고, DB 접속 설정은 DB 가드를 통과한 것만 들어가며(개발은 그 프로젝트의 플러그인 설정(erp-gg만 이어서 팀 파일·config.json) 순서의 허용 목록과 대조하고, 운영은 패널에서 확인한 실행에서만 작업트리 context.xml에 플러그인 설정의 운영 접속을 채워 만든다), Tomcat JVM은 공유 설치본(CATALINA_HOME)과 그 인스턴스 폴더(CATALINA_BASE)로 뜬다는 구조도.</desc>
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
           <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
@@ -114,13 +114,13 @@
         <text x="122" y="292" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">META-INF/context.xml</text>
         <text x="122" y="308" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">sfw_conf.xml</text>
 
-        <!-- Node: DB allowlists (plugin settings > team file > config.json) -->
+        <!-- Node: DB allowlists (project settings > team file > config.json, erp-gg only) -->
         <rect x="40" y="360" width="164" height="64" rx="6" fill="#f5f5f5"/>
         <rect x="40" y="360" width="164" height="64" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
         <rect x="48" y="368" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
         <text x="62" y="377" fill="#5a6580" font-size="7" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle" letter-spacing="0.08em">CFG</text>
-        <text x="122" y="396" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">DB 허용 목록</text>
-        <text x="122" y="412" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">프로젝트별 설정 &gt; 팀 파일</text>
+        <text x="122" y="396" fill="#2d3142" font-size="13" font-weight="600" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">프로젝트별 DB 허용 목록</text>
+        <text x="122" y="412" fill="#4f5d75" font-size="10" font-family="'Geist Mono', ui-monospace, monospace" text-anchor="middle">설정 &gt; 팀 파일(erp-gg만)</text>
 
         <!-- Guard note -->
         <text x="322" y="196" fill="#5a6580" font-size="12" font-family="'Geist', 'Noto Sans KR', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif" text-anchor="middle">허용 목록 밖 DB면</text>

@@ -384,6 +384,10 @@ class Harness {
   /** secrets.set이 끝나기 전에 부르는 갈고리(다른 화면이 그사이 설정을 바꾸는 경우 등) */
   beforeSecretSet: (() => Promise<void>) | null = null;
   failingSettingSets = 0;
+  /** 이 키의 settings.set은 실패시킨다(그 칸만 못 쓰는 경우) */
+  failSettingKey: string | null = null;
+  /** settings.set이 끝난 직후 한 번 부르는 갈고리(다른 화면이 그사이 다른 칸을 바꾸는 경우 등) */
+  afterSettingSet: ((key: string) => Promise<void>) | null = null;
   failingSets = 0;
   host!: MockHost;
   worker!: TestWorker;
@@ -599,8 +603,13 @@ class Harness {
           settings: {
             get: ((key?: string) => (key === undefined ? orca.settings.get() : orca.settings.get(key))) as typeof orca.settings.get,
             set: async (key: string, value: JsonValue) => {
-              if (this.failingSettingSets-- > 0) throw hostError("action_failed", "settings refused");
-              return orca.settings.set(key, value);
+              if (this.failingSettingSets-- > 0 || key === this.failSettingKey) throw hostError("action_failed", "settings refused");
+              await orca.settings.set(key, value);
+              const hook = this.afterSettingSet;
+              if (hook !== null) {
+                this.afterSettingSet = null;
+                await hook(key);
+              }
             },
             onDidChange: (listener) => orca.settings.onDidChange(listener),
           },
@@ -4720,7 +4729,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(published.invalid, true);
       const reply = await h.worker.request("runner.start", startOf(dir));
       assert.equal(reply.ok ? null : reply.code, "PROD_LIST_INVALID");
-      assert.match(reply.ok ? "" : reply.message, /erp-ggfac 운영 DB 접속 형식이 틀려/);
+      assert.match(reply.ok ? "" : reply.message, /erp-ggfac의 운영 DB 접속 형식이 틀려/);
     });
 
     test("예전 전역 설정과 보관함 키는 처음 읽을 때 erp-gg 몫으로 옮긴 뒤 옛 값을 지우고, 다시 입력하지 않아도 운영 기동에 쓴다", async () => {
@@ -4788,6 +4797,126 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       await h.start();
       assert.deepEqual(stored(h), { HYPERTEXERP: "fake-new-pass", FACTORY: "fake-factory-pass" });
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+    });
+
+    const LEGACY_PROD = "MAIN=prod-legacy.fake.example:1521:DEMO|fake-legacy-user";
+    const publishedOf = (h: Harness) => JSON.parse(fs.readFileSync(path.join(h.otrHome, "prod-fingerprints.json"), "utf8"));
+
+    test("예전 운영 접속 칸이 erp-gg 칸과 달라 남아 있어도 그 운영 DB를 지문 합집합에 넣어 다른 프로젝트의 개발 실행에서 막는다", async () => {
+      const h = harness();
+      const fac = h.erpWorktree("fac", "erp-ggfac");
+      h.focused = h.addWorkspace(fac);
+      Object.assign(h.settings, {
+        prodDatabases: LEGACY_PROD,
+        "erp-gg.prodDatabases": "MAIN=prod-other.fake.example:1521:OTHER|fake-legacy-user",
+        "erp-ggfac.devDatabases": "MAIN=prod-legacy.fake.example:1521:DEMO",
+      });
+      await h.start();
+      await h.worker.request("runner.visibility", { visible: true }, PANEL);
+      const snapshot = await settle(h);
+      assert.deepEqual(snapshot.legacy.conflicts, ["prodDatabases"]);
+      const legacyPrint = fingerprint("prod-legacy.fake.example", 1521, "DEMO");
+      assert.ok(publishedOf(h).prodFingerprints.includes(legacyPrint), "지문 파일에 예전 운영 DB를 넣는다");
+      const doctorEnv = envOf(h.doctorRuns.at(-1)!);
+      assert.equal(doctorEnv.OTR_SETTINGS_PROJECT, "erp-ggfac");
+      assert.ok(doctorEnv.OTR_PROD_FINGERPRINTS!.split(",").includes(legacyPrint), "CLI 지문에도 넣는다");
+      assert.equal(doctorEnv.OTR_PROD_DATABASES, "", "운영 목록으로는 넘기지 않는다");
+      assert.equal(JSON.stringify([snapshot, h.worker.logs]).includes("prod-legacy.fake.example"), false, "호스트는 화면·로그에서 가린다");
+    });
+
+    test("예전 운영 접속 칸을 옮기지 못한 동안에도 지문에 넣고, 형식이 틀리면 모든 DB 정책 명령을 막고 예전 칸을 고칠 곳으로 알린다", async () => {
+      const h = harness();
+      const dir = h.erpWorktree("gg");
+      h.focused = h.addWorkspace(dir);
+      Object.assign(h.settings, { prodDatabases: LEGACY_PROD, "erp-gg.devDatabases": VALUES.devDatabases });
+      h.failSettingKey = "erp-gg.prodDatabases";
+      await h.start();
+      const pending = await settle(h);
+      assert.deepEqual(pending.legacy.pending, ["prodDatabases"]);
+      assert.ok(publishedOf(h).prodFingerprints.includes(fingerprint("prod-legacy.fake.example", 1521, "DEMO")));
+
+      h.failSettingKey = null;
+      await h.orca.settings.set("erp-gg.prodDatabases", STRIPPED);
+      await settle(h);
+      await h.orca.settings.set("prodDatabases", "broken line");
+      await settle(h);
+      assert.equal(publishedOf(h).invalid, true);
+      const reply = await h.worker.request("runner.start", startOf(dir));
+      assert.equal(reply.ok ? null : reply.code, "PROD_LIST_INVALID");
+      assert.match(reply.ok ? "" : reply.message, /예전 운영 DB 접속 칸\(prodDatabases\)의 운영 DB 접속 형식이 틀려.*\(예전 값\) 운영 DB 접속을 고치거나/);
+    });
+
+    test("예전 운영 접속 칸을 옮기지 못하면 예전 보관함 키도 옮기지 않고 정리하지 않아, 다음에 읽을 때 다시 입력 없이 이어진다", async () => {
+      const h = harness();
+      const dir = h.erpWorktree("gg");
+      h.focused = h.addWorkspace(dir);
+      Object.assign(h.settings, { prodDatabases: STRIPPED, "erp-gg.devDatabases": VALUES.devDatabases });
+      const legacy = JSON.stringify({ HYPERTEXERP: { target: prodTargets(STRIPPED).get("HYPERTEXERP"), password: "fake-old-pass" } });
+      h.secrets[LEGACY_PASSWORDS_KEY] = legacy;
+      h.failSettingKey = "erp-gg.prodDatabases";
+      await h.start();
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], legacy, "운영 접속 칸을 옮기기 전에는 예전 보관함 키를 둔다");
+      assert.equal(vaultOf(h, "erp-gg"), null);
+      const blocked = await settle(h);
+      assert.notEqual(blocked.prodSecrets["erp-gg"].blocked, null, "그동안 erp-gg 운영 기동은 막는다");
+
+      h.failSettingKey = null;
+      await h.orca.settings.set("pollIntervalSeconds", 15);
+      const recovered = await settle(h);
+      assert.equal(await h.orca.settings.get("prodDatabases"), "");
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-old-pass" }, "다시 입력하지 않아도 이어서 쓴다");
+      assert.deepEqual(recovered.prodSecrets["erp-gg"], { protection: "os-keyring", saved: [true], blocked: null });
+      assert.deepEqual(recovered.legacy, { pending: [], conflicts: [], error: null });
+    });
+
+    test("예전 운영 접속 칸이 erp-gg 칸과 충돌하는 동안에는 예전 보관함 키를 옮기거나 정리하지 않고 erp-gg 비밀번호 저장을 막는다", async () => {
+      const { h } = setup(STRIPPED);
+      seedVault(h, { HYPERTEXERP: "fake-gg-pass" });
+      h.settings.prodDatabases = LEGACY_PROD;
+      const legacy = JSON.stringify({ MAIN: { target: prodTargets(LEGACY_PROD).get("MAIN"), password: "fake-legacy-pass" } });
+      h.secrets[LEGACY_PASSWORDS_KEY] = legacy;
+      await h.start();
+      const snapshot = await settle(h);
+      assert.deepEqual(snapshot.legacy.conflicts, ["prodDatabases"]);
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], legacy, "충돌이 풀릴 때까지 예전 보관함 키를 둔다");
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-gg-pass" }, "erp-gg 보관함 키도 그대로다");
+      const refused = await save(h, { passwords: { HYPERTEXERP: "fake-new" } });
+      assert.match(refused.ok ? "" : (refused.fields?.passwords ?? ""), /예전 보관함의 erp-gg 운영 비밀번호를 아직 옮기지 못해/);
+
+      await h.orca.settings.set("prodDatabases", "");
+      const resolved = await settle(h);
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined, "충돌이 풀리면 옮긴다");
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-gg-pass" }, "erp-gg 운영 접속에 없는 예전 이름은 정리한다");
+      assert.equal(resolved.prodSecrets["erp-gg"].blocked, null);
+    });
+
+    test("예전 칸을 복사하는 사이 다른 화면이 예전 칸을 바꾸면 지우지 않고 바뀐 값으로 다시 옮긴다", async () => {
+      const h = harness();
+      h.focused = h.addWorkspace(h.erpWorktree("gg"));
+      Object.assign(h.settings, { tomcatHome: "C:\\fake-tools\\old" });
+      h.afterSettingSet = async (key) => {
+        assert.equal(key, "erp-gg.tomcatHome");
+        await h.orca.settings.set("tomcatHome", "C:\\fake-tools\\new");
+      };
+      await h.start();
+      const snapshot = await settle(h);
+      assert.equal(await settingOf(h, "erp-gg.tomcatHome"), "C:\\fake-tools\\new", "바뀐 값을 옮긴다");
+      assert.equal(await h.orca.settings.get("tomcatHome"), "");
+      assert.deepEqual(snapshot.legacy, { pending: [], conflicts: [], error: null });
+    });
+
+    test("예전 보관함 키를 옮기는 사이 예전 키가 바뀌면 지우지 않고 바뀐 비밀번호로 다시 옮긴다", async () => {
+      const { h } = setup(STRIPPED);
+      const target = prodTargets(STRIPPED).get("HYPERTEXERP");
+      h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target, password: "fake-old-pass" } });
+      h.beforeSecretSet = async () => {
+        h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target, password: "fake-newer-pass" } });
+      };
+      await h.start();
+      assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
+      assert.deepEqual(stored(h), { HYPERTEXERP: "fake-newer-pass" }, "바뀐 비밀번호를 쓴다");
+      assert.equal((await settle(h)).prodSecrets["erp-gg"].blocked, null);
     });
 
     test("예전 칸과 erp-gg 칸의 값이 다르면 옮기지 않고 erp-gg 칸을 쓰며, 운영 접속이 다르면 erp-gg 운영 기동을 막는다", async () => {

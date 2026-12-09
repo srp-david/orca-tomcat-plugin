@@ -4,7 +4,7 @@ import type { Disposable, OrcaWorkerApi } from "orca/worker";
 import { childEnv, type Env } from "./adapter/child-env.ts";
 import { isRegularFile, locateCli, type CliLocation } from "./adapter/cli-locator.ts";
 import { findOrcaExe } from "./adapter/orca-exe.ts";
-import { createRunnerClient, type Spawn } from "./adapter/runner-client.ts";
+import { createRunnerClient, prodFingerprintSources, type Spawn } from "./adapter/runner-client.ts";
 import { createActions, type Actions } from "./actions.ts";
 import { markProdFingerprintsUnpublished, prodAllowlistView, writeProdFingerprints } from "./db-lines.ts";
 import { createDbPreview, type DbPreview } from "./db-preview.ts";
@@ -82,6 +82,8 @@ interface Settings {
   /** 형식 검사와 상관없이 모은 운영 계정·비밀번호(모든 프로젝트). 출력 가림에만 쓴다. */
   maskSecrets: string[];
   legacy: LegacyMigrationView;
+  /** 아직 옮기지 못한 예전 운영 접속 칸. 지문과 호스트 가림에만 쓴다. */
+  legacyProd: string;
 }
 
 const NO_TOOL_PATHS = Object.fromEntries(TOOL_KEYS.map((key) => [key, ""])) as Record<ToolKey, string>;
@@ -92,7 +94,7 @@ const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked:
 
 const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, devDatabases: "", prodDatabases: "", prodSecrets: NO_SECRETS };
 
-function settingsOf(values: RawSettings, { projects, maskSecrets, legacy }: Omit<LoadedSettings, "values">): Settings {
+function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacyProd }: Omit<LoadedSettings, "values">): Settings {
   const seconds = typeof values.pollIntervalSeconds === "number" ? values.pollIntervalSeconds : 10;
   return {
     cliPath: text(values.cliPath),
@@ -109,6 +111,7 @@ function settingsOf(values: RawSettings, { projects, maskSecrets, legacy }: Omit
     }),
     maskSecrets,
     legacy,
+    legacyProd,
   };
 }
 
@@ -121,8 +124,8 @@ function isFittedSnapshot(value: unknown): value is RunnerSnapshot {
  * 그 프로젝트의 doctor 결과를 바꾸는 설정. 운영 목록은 모든 프로젝트 지문의 합집합으로 doctor 판정에 들어가므로
  * 어느 프로젝트의 운영 접속이 바뀌어도 다시 진단한다.
  */
-const diagnosisKey = ({ projects }: Settings, project: ErpType) =>
-  JSON.stringify([projects[project].toolPaths, projects[project].devDatabases, PROJECTS.map((name) => projects[name].prodDatabases)]);
+const diagnosisKey = (settings: Settings, project: ErpType) =>
+  JSON.stringify([settings.projects[project].toolPaths, settings.projects[project].devDatabases, prodFingerprintSources(settings)]);
 const allDiagnosisKeys = (settings: Settings) => JSON.stringify(PROJECTS.map((project) => diagnosisKey(settings, project)));
 
 async function readRemembered(orca: OrcaWorkerApi, log: (message: string) => void): Promise<string | null> {
@@ -153,6 +156,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     projects: perProject(() => EMPTY_PROJECT),
     maskSecrets: [],
     legacy: { pending: [], conflicts: [], error: null },
+    legacyProd: "",
   };
   const locate = (): CliLocation =>
     locateCli({ ...settings, workerUrl: import.meta.url, env, isRegularFile });
@@ -166,7 +170,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const refreshMask = (): boolean => {
     const next = outputMaskValues({
       devDatabases: PROJECTS.map((project) => settings.projects[project].devDatabases).join("\n"),
-      prodDatabases: PROJECTS.map((project) => settings.projects[project].prodDatabases).join("\n"),
+      prodDatabases: prodFingerprintSources(settings).map(({ text }) => text).join("\n"),
       otrRoot,
       extraSecrets: settings.maskSecrets,
     });
@@ -205,7 +209,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     unpublished = null;
     for (let attempt = 1; ; attempt++) {
       try {
-        writeProdFingerprints(otrRoot, PROJECTS.map((project) => settings.projects[project].prodDatabases));
+        writeProdFingerprints(otrRoot, prodFingerprintSources(settings).map(({ text }) => text));
         return;
       } catch (error) {
         if (attempt < 3) {

@@ -91,6 +91,11 @@ export interface LoadedSettings {
   maskSecrets: string[];
   /** 예전 전역 설정·보관함 키를 erp-gg로 옮기는 일의 상태 */
   legacy: LegacyMigrationView;
+  /**
+   * 아직 옮기지 못했거나 erp-gg 칸과 달라 남은 예전 운영 접속 칸의 원문. 옮기기 전까지도 운영 DB이므로 운영 지문 합집합에 넣는다.
+   * CLI에 운영 목록으로 넘기지는 않는다.
+   */
+  legacyProd: string;
 }
 
 export interface SettingsStoreInput {
@@ -207,18 +212,11 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       if (field === "prodDatabases") for (const value of prodSecretCandidates(legacy)) seenSecrets.add(value);
       if (legacy === "") continue;
       const key = settingKey(LEGACY_PROJECT, field);
-      const target = textOf(current[key]);
-      if (target !== "" && target !== legacy) {
-        conflicts.push(field);
-        continue;
-      }
       try {
-        if (target === "") {
-          await orca.settings.set(key, legacy);
-          if (textOf(await orca.settings.get(key)) !== legacy) throw new Error("copy_mismatch");
-        }
-        await orca.settings.set(field, "");
-        log(`예전 설정 ${field}을(를) ${key}로 옮겼습니다.`);
+        const outcome = await moveLegacyField(field, key);
+        if (outcome === "conflict") conflicts.push(field);
+        else if (outcome === "changing") throw new Error("source_changing");
+        else if (outcome === "moved") log(`예전 설정 ${field}을(를) ${key}로 옮겼습니다.`);
       } catch (cause) {
         log(`예전 설정 ${field}을(를) ${key}로 옮기지 못했습니다(${codeOf(cause)}).`);
         pending.push(field);
@@ -230,10 +228,37 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   }
 
   /**
-   * 예전 보관함 키(prodPasswords)를 erp-gg 키로 옮긴다. 새 키에 이미 있는 이름은 새 값을 둔다. 새 키에 쓰고 다시 읽어 같은지 본 뒤에만
-   * 예전 키를 지운다. 옮기지 못하면 예전 키를 그대로 두고 erp-gg 운영 기동을 막는 이유를 준다(다음에 읽을 때 다시 옮긴다).
+   * 예전 칸 하나를 erp-gg 칸으로 옮긴다. 복사본을 다시 읽어 확인하고, 예전 칸도 다시 읽어 복사한 값 그대로일 때만 비운다.
+   * 그사이 다른 화면이 예전 칸을 바꿨으면 지우지 않고 바뀐 값으로 다시 옮긴다(erp-gg 칸이 이 함수가 쓴 값일 때만).
+   * Orca 설정에는 조건부 쓰기가 없어, 마지막으로 다시 읽은 뒤 비우기까지의 아주 짧은 사이는 남는다(README 남은 위험).
    */
-  async function migrateLegacyVault(): Promise<{ block: string | null; notice: string | null }> {
+  async function moveLegacyField(field: EditableKey, key: string): Promise<"moved" | "cleared" | "conflict" | "changing"> {
+    let wrote: string | null = null;
+    for (let attempt = 0; attempt < MIGRATE_TRIES; attempt++) {
+      const legacy = textOf(await orca.settings.get(field));
+      if (legacy === "") return "cleared";
+      const target = textOf(await orca.settings.get(key));
+      if (target !== "" && target !== legacy && target !== wrote) return "conflict";
+      if (target !== legacy) {
+        await orca.settings.set(key, legacy);
+        if (textOf(await orca.settings.get(key)) !== legacy) throw new Error("copy_mismatch");
+        wrote = legacy;
+      }
+      if (textOf(await orca.settings.get(field)) !== legacy) continue;
+      await orca.settings.set(field, "");
+      return wrote === null ? "cleared" : "moved";
+    }
+    return "changing";
+  }
+
+  /**
+   * 예전 보관함 키(prodPasswords)를 erp-gg 키로 옮긴다. 새 키에 이미 있던 이름은 새 값을 둔다. 새 키에 쓰고 다시 읽어 같은지 보고,
+   * 예전 키도 다시 읽어 옮긴 값 그대로일 때만 지운다. 그사이 예전 키가 바뀌었으면 처음 새 키 내용에 바뀐 값을 다시 합친다.
+   * 옮기지 못하면 예전 키를 그대로 두고 erp-gg 운영 기동을 막는 이유를 준다(다음에 읽을 때 다시 옮긴다).
+   * 예전 운영 접속 칸을 아직 옮기지 못했으면(hold) 보관함은 옮기지 않고 erp-gg 비밀번호를 잠근다. 비어 있는 erp-gg 운영 접속을
+   * 기준으로 옮긴 비밀번호를 정리해 원본까지 잃지 않게 하려는 것이다.
+   */
+  async function migrateLegacyVault(hold: boolean): Promise<{ block: string | null; notice: string | null }> {
     vaultPending = false;
     if (protection !== "os-keyring") return { block: null, notice: null };
     let legacyRaw: string | null;
@@ -246,34 +271,60 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       return { block, notice: block };
     }
     if (legacyRaw === null) return { block: null, notice: null };
-    const legacy = parsePasswords(legacyRaw);
-    if (legacy === null) {
+    if (parsePasswords(legacyRaw) === null) {
       // 읽을 수 없는 값은 옮길 것이 없다. 지우지 않고 두며, erp-gg 비밀번호는 새로 입력할 수 있게 막지 않는다.
       log("예전 보관함 키의 형식이 올바르지 않아 옮기지 않았습니다.");
       return { block: null, notice: "예전 보관함의 운영 비밀번호 형식이 올바르지 않아 옮기지 않았습니다. 설정 탭에서 erp-gg 운영 비밀번호를 다시 입력하세요." };
     }
-    remember(legacy);
-    const failed = "예전 보관함의 erp-gg 운영 비밀번호를 새 자리로 옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다. 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
     vaultPending = true;
+    // 운영 접속 칸이 막힌 이유를 erp-gg 운영 기동 차단으로 이미 보인다. 보관함은 그 칸을 옮긴 뒤 옮긴다.
+    if (hold) return { block: null, notice: null };
+    const failed = "예전 보관함의 erp-gg 운영 비밀번호를 새 자리로 옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다. 다음에 설정을 읽을 때 다시 옮깁니다(다시 입력하지 않아도 됩니다).";
+    const key = passwordsKey(LEGACY_PROJECT);
+    let base: Stored | null = null;
+    let wrote: string | null = null;
     try {
-      const key = passwordsKey(LEGACY_PROJECT);
-      const existing = parsePasswords(await orca.secrets.get(key));
-      if (existing === null) throw new Error("target_unreadable");
-      remember(existing);
-      const merged: Stored = { ...legacy, ...existing };
-      if (JSON.stringify(merged) !== JSON.stringify(existing)) {
-        await orca.secrets.set(key, JSON.stringify(merged));
-        const written = parsePasswords(await orca.secrets.get(key));
-        if (written === null || JSON.stringify(written) !== JSON.stringify(merged)) throw new Error("copy_mismatch");
+      base = parsePasswords(await orca.secrets.get(key));
+      if (base === null) throw new Error("target_unreadable");
+      remember(base);
+      for (let attempt = 0; attempt < MIGRATE_TRIES; attempt++) {
+        const legacy = parsePasswords(legacyRaw);
+        if (legacy === null) throw new Error("source_invalid");
+        remember(legacy);
+        const merged = JSON.stringify({ ...legacy, ...base });
+        const current = await orca.secrets.get(key);
+        if (current !== merged && JSON.stringify(parsePasswords(current)) !== merged) {
+          await orca.secrets.set(key, merged);
+          wrote = merged;
+          if (JSON.stringify(parsePasswords(await orca.secrets.get(key))) !== merged) throw new Error("copy_mismatch");
+        }
+        const again = await orca.secrets.get(LEGACY_PASSWORDS_KEY);
+        if (again === legacyRaw) {
+          await orca.secrets.delete(LEGACY_PASSWORDS_KEY);
+          vaultPending = false;
+          log("예전 보관함 키의 운영 비밀번호를 erp-gg 키로 옮기고 예전 키를 지웠습니다.");
+          return { block: null, notice: null };
+        }
+        if (again === null) {
+          vaultPending = false;
+          return { block: null, notice: null };
+        }
+        legacyRaw = again;
       }
-      await orca.secrets.delete(LEGACY_PASSWORDS_KEY);
+      throw new Error("source_changing");
     } catch (cause) {
       log(`예전 보관함 키를 erp-gg 키로 옮기지 못했습니다(${codeOf(cause)}).`);
+      // 다음에 처음부터 다시 합치도록 새 키를 이번에 쓰기 전 내용으로 되돌린다. 되돌리지 못해도 예전 키는 남아 있다.
+      if (wrote !== null && base !== null) {
+        try {
+          if (Object.keys(base).length === 0) await orca.secrets.delete(key);
+          else await orca.secrets.set(key, JSON.stringify(base));
+        } catch (undo) {
+          log(`erp-gg 보관함 키를 되돌리지 못했습니다(${codeOf(undo)}).`);
+        }
+      }
       return { block: failed, notice: failed };
     }
-    vaultPending = false;
-    log("예전 보관함 키의 운영 비밀번호를 erp-gg 키로 옮기고 예전 키를 지웠습니다.");
-    return { block: null, notice: null };
   }
 
   /**
@@ -390,7 +441,8 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
   async function read(): Promise<LoadedSettings> {
     protection = await readProtection();
     const legacySettings = await migrateLegacySettings(await orca.settings.get());
-    const vault = await migrateLegacyVault();
+    const legacyProdOpen = legacySettings.view.conflicts.includes("prodDatabases") || legacySettings.view.pending.includes("prodDatabases");
+    const vault = await migrateLegacyVault(legacyProdOpen);
     // 보관함을 쓸 수 없거나 상태를 모르면 읽지도 쓰지도 않는다(평문으로 되돌아가지 않는다).
     for (const project of PROJECTS) passwords[project] = protection === "os-keyring" ? await readPasswords(project) : {};
     let values = legacySettings.values;
@@ -400,8 +452,7 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       values = migrated.values;
       errors[project] = migrated.error;
     }
-    const legacyProdConflict = legacySettings.view.conflicts.includes("prodDatabases") || legacySettings.view.pending.includes("prodDatabases");
-    if (legacyProdConflict) {
+    if (legacyProdOpen) {
       errors[LEGACY_PROJECT] ??=
         "예전 운영 DB 접속 칸(prodDatabases)에 erp-gg 운영 접속과 다른 값이 남아 erp-gg 운영 DB로 기동하지 않습니다. Orca 설정의 예전 칸을 확인해 비우세요.";
     }
@@ -415,7 +466,13 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     const fromText = PROJECTS.flatMap((project) => prodSecretCandidates(textOf(values[settingKey(project, "prodDatabases")])));
     const maskSecrets = [...new Set([...fromText, ...prodSecretCandidates(textOf(values.prodDatabases)), ...seenSecrets])];
     const legacy = { ...legacySettings.view, error: legacySettings.view.error ?? vault.notice };
-    return { values, projects, maskSecrets, legacy: legacy.pending.length + legacy.conflicts.length === 0 && legacy.error === null ? NO_LEGACY : legacy };
+    return {
+      values,
+      projects,
+      maskSecrets,
+      legacy: legacy.pending.length + legacy.conflicts.length === 0 && legacy.error === null ? NO_LEGACY : legacy,
+      legacyProd: textOf(values.prodDatabases),
+    };
   }
 
   function serialized<T>(run: () => Promise<T>): Promise<T> {

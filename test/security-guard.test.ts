@@ -5,7 +5,8 @@ import { test } from "node:test";
 import { inspect } from "node:util";
 
 const root = path.resolve(import.meta.dirname, "..");
-const SKIPPED = new Set([".git", "node_modules", ".orca", "coverage", "dist"]);
+// .local·.scratch·.vstack은 커밋하지 않는 작업 폴더(.git/info/exclude)라 공개 저장소에 올라가지 않는다.
+const SKIPPED = new Set([".git", "node_modules", ".orca", "coverage", "dist", ".local", ".scratch", ".vstack"]);
 
 function files(directory: string): string[] {
   return fs.readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {

@@ -66,6 +66,21 @@ export interface ProjectRunnerSettings {
 
 export interface RunnerSettings {
   projects: Readonly<Record<ErpType, ProjectRunnerSettings>>;
+  /** 아직 erp-gg 칸으로 옮기지 못한 예전 운영 접속 칸의 원문. 지문에만 넣는다(settings-store.ts). */
+  legacyProd?: string;
+}
+
+/** 예전 운영 접속 칸의 이름. 형식이 틀려 지문을 만들지 못할 때 고칠 곳으로 보인다. */
+export const LEGACY_PROD_LABEL = "예전 운영 DB 접속 칸(prodDatabases)";
+
+/**
+ * 운영 지문 합집합의 원천. 모든 프로젝트의 운영 접속과, 아직 옮기지 못한 예전 운영 접속 칸이다.
+ * 파일 게시(worker.ts)와 CLI 환경 변수가 같은 원천을 쓴다.
+ */
+export function prodFingerprintSources(settings: RunnerSettings): { label: string; text: string }[] {
+  const sources = (Object.keys(settings.projects) as ErpType[]).map((project) => ({ label: project, text: settings.projects[project].prodDatabases }));
+  const legacy = settings.legacyProd?.trim() ?? "";
+  return legacy === "" ? sources : [...sources, { label: LEGACY_PROD_LABEL, text: legacy }];
 }
 
 /**
@@ -125,7 +140,8 @@ export function createRunnerClient({
     launch(command, project, prodDatabases = null) {
       const checked = runnerArgs(command);
       if (!checked.ok) return { ok: false, code: "REJECTED", message: checked.reason };
-      const all = settings().projects;
+      const loaded = settings();
+      const all = loaded.projects;
       if (!Object.hasOwn(all, project)) return { ok: false, code: "REJECTED", message: "지원하지 않는 프로젝트입니다." };
       const current = all[project];
       const prod = isProd(command);
@@ -140,13 +156,19 @@ export function createRunnerClient({
       // 중지와 정리는 DB 접속을 만들지 않으므로 운영 지문 게시 실패로 막지 않는다.
       const blocked = command.kind === "stop" || command.kind === "remove" ? null : policyBlocked();
       if (blocked !== null) return { ok: false, code: "PROD_FINGERPRINTS_UNPUBLISHED", message: blocked };
-      const fingerprints = prodFingerprints(Object.values(all).map((entry) => entry.prodDatabases));
+      const sources = prodFingerprintSources(loaded);
+      const fingerprints = prodFingerprints(sources.map(({ text }) => text));
       if (fingerprints === null && needsFingerprints(command)) {
-        const broken = (Object.keys(all) as ErpType[]).filter((name) => prodFingerprints([all[name].prodDatabases]) === null);
+        const broken = sources.filter(({ text }) => prodFingerprints([text]) === null).map(({ label }) => label);
+        const project = broken.find((label) => label !== LEGACY_PROD_LABEL);
+        const fix =
+          project !== undefined
+            ? `설정 탭에서 ${project}을(를) 골라 고친 뒤 다시 누르세요.`
+            : "Orca 설정의 (예전 값) 운영 DB 접속을 고치거나, erp-gg 칸에 옮겨 적은 뒤 비우세요.";
         return {
           ok: false,
           code: "PROD_LIST_INVALID",
-          message: `${broken.join(", ")} 운영 DB 접속 형식이 틀려 실행하지 않았습니다(모든 프로젝트의 운영 DB를 막는 데 씁니다). 설정 탭에서 ${broken[0] ?? "그 프로젝트"}을(를) 골라 고친 뒤 다시 누르세요.`,
+          message: `${broken.join(", ")}의 운영 DB 접속 형식이 틀려 실행하지 않았습니다(모든 프로젝트의 운영 DB를 막는 데 씁니다). ${fix}`,
         };
       }
       const location = locate();
