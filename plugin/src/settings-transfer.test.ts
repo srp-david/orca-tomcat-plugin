@@ -254,12 +254,14 @@ describe("검토 지적 수정(288)", () => {
   });
 
   test("288-1 미리보기 기준 글은 주석 줄과 비밀번호를 뺀 항목만이고, 형식이 틀리면 만들지 않는다(288-2)", () => {
-    assert.equal(
-      importBase(`# 메모 fake-memo-marker | 담당\n${GG.split("\n")[0]}|fake-legacy-pass\n${GG.split("\n")[1]}`),
-      GG,
+    assert.deepEqual(
+      importBase("erp-gg", `# 메모 fake-memo-marker | 담당\n${GG.split("\n")[0]}|fake-legacy-pass\n${GG.split("\n")[1]}`),
+      { ok: true, base: GG },
     );
-    assert.equal(importBase(""), "");
-    assert.equal(importBase(`${GG}\nbroken line`), null);
+    assert.deepEqual(importBase("erp-gg", ""), { ok: true, base: "" });
+    const broken = importBase("erp-gg", `${GG}\nbroken line`);
+    assert.equal(broken.ok, false);
+    assert.match(broken.ok ? "" : broken.problem, /^erp-gg 운영 DB 접속 3번째 줄의 형식이 .*설정 탭에서 먼저 고친 뒤/);
   });
 
   test("288-1 비밀번호 때문에 거절한 것은 secret으로 알린다", () => {

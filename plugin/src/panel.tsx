@@ -73,7 +73,7 @@ import {
   type SettingsField,
   type SettingsValues,
 } from "./settings-format.ts";
-import { buildExport, diffImport, importBase, importBaseProblem, parseImport, type ImportChange } from "./settings-transfer.ts";
+import { buildExport, diffImport, importBase, parseImport, type ImportChange } from "./settings-transfer.ts";
 import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
 import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
@@ -620,9 +620,9 @@ function previewImport(): void {
   const base: Partial<Record<Project, string>> = {};
   for (const { project } of parsed.projects) {
     const baseline = all[project].baseline.prodDatabases;
-    const made = importBase(baseline);
-    if (made === null) return notifyTransfer(importFailed(importBaseProblem(project, baseline)!));
-    base[project] = made;
+    const made = importBase(project, baseline);
+    if (!made.ok) return notifyTransfer(importFailed(made.problem));
+    base[project] = made.base;
   }
   notifyTransfer(null);
   set(importPending, { text: parsed.text, base });

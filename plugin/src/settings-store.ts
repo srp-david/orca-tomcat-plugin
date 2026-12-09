@@ -34,7 +34,7 @@ import {
   type SettingsValues,
   TOOL_LABELS,
 } from "./settings-format.ts";
-import { importBase, importBaseProblem, parseImport, type ImportedProject } from "./settings-transfer.ts";
+import { importBase, parseImport, type ImportedProject } from "./settings-transfer.ts";
 import type {
   LegacyMigrationView,
   ProdSecretsView,
@@ -756,9 +756,9 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     }
     for (const { project, text } of projects) {
       const raw = textOf(current[settingKey(project, "prodDatabases")]);
-      const currentBase = importBase(raw);
-      if (currentBase === null) return refuse("SETTINGS_INVALID", importBaseProblem(project, raw)!);
-      if (currentBase !== base[project]) {
+      const currentBase = importBase(project, raw);
+      if (!currentBase.ok) return refuse("SETTINGS_INVALID", currentBase.problem);
+      if (currentBase.base !== base[project]) {
         return refuse("SETTINGS_CONFLICT", `미리보기 뒤 다른 화면에서 ${project} 운영 DB 접속이 바뀌어 아무것도 저장하지 않았습니다. 미리보기를 다시 누르세요.`);
       }
       const problem = validate(project, { prodDatabases: text }, text, {}).prodDatabases;

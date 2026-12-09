@@ -59,17 +59,17 @@ export function buildExport(prodTexts: Partial<Record<Project, string>>): Export
   return { json, notes };
 }
 
-/** 미리보기 기준 글: 지금 운영 접속 글에서 항목만 다시 만든 것(주석 줄·비밀번호 없음). 형식이 틀리면 지워질 비밀번호를 정할 수 없어 null이다. */
-export function importBase(current: string): string | null {
+/**
+ * 미리보기 기준 글: 지금 운영 접속 글에서 항목만 다시 만든 것(주석 줄·비밀번호 없음). 형식이 틀리면 지워질 비밀번호를 정할 수 없어
+ * 기준 대신 알릴 문구를 준다.
+ */
+export function importBase(project: Project, current: string): { ok: true; base: string } | { ok: false; problem: string } {
   const parsed = parseProdSetting(current);
-  return parsed.error === null ? composeLines(parsed.entries) : null;
-}
-
-export function importBaseProblem(project: Project, current: string): string | null {
-  const { error } = parseProdSetting(current);
-  return error === null
-    ? null
-    : `${project} 운영 DB 접속 ${error} 가져오면 지워질 비밀번호를 정할 수 없어 아무것도 저장하지 않았습니다. 설정 탭에서 먼저 고친 뒤 다시 미리보기를 누르세요.`;
+  if (parsed.error === null) return { ok: true, base: composeLines(parsed.entries) };
+  return {
+    ok: false,
+    problem: `${project} 운영 DB 접속 ${parsed.error} 가져오면 지워질 비밀번호를 정할 수 없어 아무것도 저장하지 않았습니다. 설정 탭에서 먼저 고친 뒤 다시 미리보기를 누르세요.`,
+  };
 }
 
 export type ImportedProject = { project: Project; entries: ProdEntry[]; text: string };

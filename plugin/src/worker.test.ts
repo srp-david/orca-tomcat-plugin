@@ -25,7 +25,7 @@ import {
   type SettingsReply,
 } from "./protocol.ts";
 import { createSettingsStore } from "./settings-store.ts";
-import { LEGACY_PASSWORDS_KEY, passwordsKey } from "./projects.ts";
+import { LEGACY_PASSWORDS_KEY, passwordsKey, type Project } from "./projects.ts";
 
 const PASSWORDS_KEY = passwordsKey("erp-gg");
 import { prodTargets, stripProdPasswords } from "./settings-format.ts";
@@ -5254,9 +5254,14 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       return (posted.payload as SettingsArmed).token;
     }
 
+    const baseOf = (project: string, text: string) => {
+      const made = importBase(project as Project, text);
+      return made.ok ? made.base : "";
+    };
+
     async function basesOf(h: Harness, projects: readonly string[], base: Record<string, string> = {}) {
       const current = await h.orca.settings.get();
-      return Object.fromEntries(projects.map((project) => [project, base[project] ?? importBase(String(current[`${project}.prodDatabases`] ?? ""))]));
+      return Object.fromEntries(projects.map((project) => [project, base[project] ?? baseOf(project, String(current[`${project}.prodDatabases`] ?? ""))]));
     }
 
     async function importFile(h: Harness, text: string, projects: readonly string[], base: Record<string, string> = {}): Promise<SettingsReply> {
@@ -5391,7 +5396,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       await h.start();
       const before = await everything(h);
       const token = await tokenOf(h);
-      const reply = await h.worker.request("runner.importSettings", { token, text: GG_FILE, base: { "erp-gg": importBase(GG)! } }, PANEL);
+      const reply = await h.worker.request("runner.importSettings", { token, text: GG_FILE, base: { "erp-gg": baseOf("erp-gg", GG) } }, PANEL);
       assert.equal(codeOfReply(reply), "SETTINGS_INVALID");
       assert.match(reply.ok ? "" : reply.message, /erp-gg 운영 DB 접속 4번째 줄의 형식이 .*설정 탭에서 먼저 고친 뒤/);
       assert.equal(await everything(h), before, "보관함 비밀번호 3개가 그대로다");
