@@ -43,10 +43,16 @@ type TabKey = "run" | "instances" | "settings";
 async function show(
   state: RunnerSnapshot,
   requests: Record<string, unknown> = {},
-  { tab = "run", settings = {} }: { tab?: TabKey; settings?: Record<string, string> } = {},
+  {
+    tab = "run",
+    settings = {},
+    secrets = {},
+    results = {},
+  }: { tab?: TabKey; settings?: Record<string, string>; secrets?: Record<string, string>; results?: Record<string, unknown> } = {},
 ): Promise<Shown> {
   const host = mockHost({
     settings,
+    secrets,
     requests: {
       "runner.snapshot": state,
       "runner.refresh": state,
@@ -58,7 +64,7 @@ async function show(
       "runner.selectWorkspace": state,
       ...requests,
     },
-    results: { "shell.openExternal": { opened: true } },
+    results: { "shell.openExternal": { opened: true }, ...results },
   });
   view = await mount(panel, { host });
   if (tab !== "run") await view.select({ type: "Tabs" }, tab);
@@ -336,7 +342,7 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
       items?.map(({ label, value, tone }) => [label, value, tone]),
       ENV_READY.paths.map(({ label, value }) => [label, value, undefined]),
     );
-    assert.deepEqual(buttons(view), ["다시 점검", "되돌리기", "저장"]);
+    assert.deepEqual(buttons(view), ["다시 점검", "되돌리기", "저장", "내보내기"]);
     assertClean(view);
   });
 
@@ -1565,5 +1571,109 @@ describe("명령 결과 안내 닫기", () => {
     assert.deepEqual(requestsOf(host, "runner.dismissNotice"), [{ actionId: "a1" }]);
     assert.equal(view.find({ type: "Callout", text: /끝나지 않았습니다/ }), null);
     assertClean(view);
+  });
+});
+
+describe("설정 내보내기·가져오기", () => {
+  const GG = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
+  const FAC = "CONTROL=prod-fac.fake.example:1521:PROD3|fake-f";
+  /** 경로 4개, 예전 형식 비밀번호, 주석 줄 비밀번호가 남은 설정. 보관함에도 비밀번호가 있다. */
+  const SETTINGS = {
+    "erp-gg.tomcatHome": "C:\\fake\\tomcat",
+    "erp-gg.jdk8Home": "C:\\fake\\jdk8",
+    "erp-gg.gradleJdkHome": "C:\\fake\\jdk17",
+    "erp-gg.websquareHome": "C:\\fake\\websquare_home",
+    "erp-gg.prodDatabases": `# 메모 | fake-note\n#OLD=old-db.fake.example:1521:OLD|fake-old|fake-comment-pass\n${GG}|fake-legacy-pass`,
+    "erp-ggfac.prodDatabases": FAC,
+  };
+  const SECRETS = { "prodPasswords.erp-gg": JSON.stringify({ HYPERTEXERP: { target: "prod-db.fake.example:1521:prod1|fake-u", password: "fake-vault-pass" } }) };
+  const STATE = snapshot({ active: erp(stoppedInstance()) });
+  const openTransfer = (options: { settings?: Record<string, string>; results?: Record<string, unknown>; requests?: Record<string, unknown> } = {}) =>
+    show(STATE, options.requests ?? {}, { tab: "settings", settings: options.settings ?? SETTINGS, secrets: SECRETS, results: { "files.saveAs": { status: "saved" }, ...options.results } });
+  const savedFiles = (host: MockHost) => host.callsOf("files.saveAs") as { suggestedName: string; mimeType: string; data: string }[];
+  const exportAs = async (view: TestPanel, scope: string) => {
+    await view.select({ label: "내보낼 프로젝트" }, scope);
+    await view.press({ role: "button", text: "내보내기" });
+  };
+
+  describe("내보내기", () => {
+    test("전체 또는 프로젝트 하나를 골라 내보내면 files.saveAs에 형식 버전 1 JSON을 넘기고 저장됨과 제안한 파일 이름을 보인다", async () => {
+      const { view, host } = await openTransfer();
+      await exportAs(view, "all");
+      const [all] = savedFiles(host);
+      assert.equal(all?.suggestedName, "tomcat-runner-settings-all.json");
+      assert.equal(all?.mimeType, "application/json");
+      assert.deepEqual(JSON.parse(all!.data), {
+        format: "orca-tomcat-runner.settings",
+        version: 1,
+        projects: {
+          "erp-gg": { prodDatabases: [{ name: "HYPERTEXERP", host: "prod-db.fake.example", port: 1521, sid: "PROD1", username: "fake-u" }] },
+          "erp-ggfac": { prodDatabases: [{ name: "CONTROL", host: "prod-fac.fake.example", port: 1521, sid: "PROD3", username: "fake-f" }] },
+        },
+      });
+      assert.ok(view.find({ type: "Callout", text: /tomcat-runner-settings-all\.json.*저장했습니다/ }));
+
+      await exportAs(view, "erp-ggfac");
+      const second = savedFiles(host)[1];
+      assert.equal(second?.suggestedName, "tomcat-runner-settings-erp-ggfac.json");
+      assert.deepEqual(Object.keys(JSON.parse(second!.data).projects), ["erp-ggfac"]);
+      assertClean(view);
+    });
+
+    test("보관함·예전 형식·주석 줄의 비밀번호와 주석 줄, 경로 4개의 키와 값은 내보내지 않는다", async () => {
+      const { view, host } = await openTransfer();
+      await exportAs(view, "erp-gg");
+      const data = savedFiles(host)[0]!.data;
+      for (const absent of ["fake-legacy-pass", "fake-comment-pass", "fake-vault-pass", "fake-old", "fake-note", "password", "copied", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "C:\\\\fake"]) {
+        assert.equal(data.includes(absent), false, absent);
+      }
+    });
+
+    test("취소하면 취소했다고 보이고, 저장 창을 열지 못하면 이유를 닫을 때까지 보인다", async () => {
+      const cancelled = await openTransfer({ results: { "files.saveAs": { status: "cancelled" } } });
+      await exportAs(cancelled.view, "all");
+      assert.ok(cancelled.view.find({ type: "Callout", text: /내보내기를 취소했습니다/ }));
+      await cancelled.view.unmount();
+
+      const failing = await openTransfer({ results: { "files.saveAs": () => { throw hostError("not_permitted", "no dialog"); } } });
+      mock.timers.enable({ apis: ["setTimeout"] });
+      await exportAs(failing.view, "all");
+      assert.ok(failing.view.find({ type: "Callout", label: "내보내지 못했습니다", text: /no dialog/ }));
+      mock.timers.tick(60_000);
+      await failing.view.settled();
+      assert.ok(failing.view.find({ type: "Callout", label: "내보내지 못했습니다" }), "실패는 닫을 때까지 남는다");
+      await failing.view.press({ label: "내보내기·가져오기 안내 닫기" });
+      assert.equal(failing.view.find({ type: "Callout", label: "내보내지 못했습니다" }), null);
+    });
+
+    test("성공 안내는 10초 뒤 사라진다", async () => {
+      const { view } = await openTransfer();
+      mock.timers.enable({ apis: ["setTimeout"] });
+      await exportAs(view, "all");
+      mock.timers.tick(9_999);
+      await view.settled();
+      assert.ok(view.find({ type: "Callout", text: /저장했습니다/ }));
+      mock.timers.tick(1);
+      await view.settled();
+      assert.equal(view.find({ type: "Callout", text: /tomcat-runner-settings-all\.json/ }), null);
+    });
+
+    test("운영 접속이 없는 프로젝트는 빼고, 고른 것이 모두 비었으면 파일을 만들지 않고 이유를 보인다", async () => {
+      const { view, host } = await openTransfer({ settings: { "erp-gg.prodDatabases": "", "erp-ggfac.prodDatabases": FAC } });
+      await exportAs(view, "all");
+      assert.deepEqual(Object.keys(JSON.parse(savedFiles(host)[0]!.data).projects), ["erp-ggfac"]);
+      assert.ok(view.find({ type: "Callout", text: /erp-gg은\(는\) 운영 DB 접속이 없어 파일에서 뺐습니다/ }));
+      await exportAs(view, "erp-gg");
+      assert.equal(savedFiles(host).length, 1, "모두 비었으면 저장 창을 열지 않는다");
+      assert.ok(view.find({ type: "Callout", label: "내보내지 못했습니다", text: /내보낼 운영 DB 접속이 없어 파일을 만들지 않았습니다/ }));
+    });
+
+    test("저장하지 않은 편집은 넣지 않고 그렇다고 알린다", async () => {
+      const { view, host } = await openTransfer();
+      await view.type({ label: "erp-gg 운영 DB 접속" }, "\nNEW=new-db.fake.example:1521:NEW1|fake-n");
+      await exportAs(view, "erp-gg");
+      assert.equal(savedFiles(host)[0]!.data.includes("NEW"), false);
+      assert.ok(view.find({ type: "Callout", text: /저장하지 않은 변경은 포함되지 않습니다/ }));
+    });
   });
 });

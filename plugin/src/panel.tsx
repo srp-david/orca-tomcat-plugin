@@ -73,6 +73,7 @@ import {
   type SettingsField,
   type SettingsValues,
 } from "./settings-format.ts";
+import { buildExport } from "./settings-transfer.ts";
 import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
 import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
@@ -127,6 +128,14 @@ const sectionOpen = atom<Record<string, boolean>>({});
 let pendingSave: { requestId: string; payload: Omit<SettingsSave, "token"> } | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const SAVE_WAIT_MS = 10_000;
+
+type ExportScope = Project | "all";
+const exportScope = atom<ExportScope>("all");
+/** 설정 내보내기·가져오기 안내. 실행 탭 명령 결과 안내와 같은 수명이다: 실패(danger)는 닫을 때까지, 나머지는 10초 뒤 사라진다. */
+type TransferNotice = { tone: "success" | "neutral" | "danger"; title: string; lines: string[] };
+const transferNotice = atom<TransferNotice | null>(null);
+let transferTimer: ReturnType<typeof setTimeout> | undefined;
+const TRANSFER_NOTICE_MS = 10_000;
 
 let visible: ReadonlyAtom<boolean>;
 let visibility = createVisibilityReporter();
@@ -300,6 +309,7 @@ export function setup(ctx: PanelContext): () => void {
   return () => {
     cancelDisarm();
     clearTimeout(saveTimer);
+    clearTimeout(transferTimer);
     pendingSave = null;
     visibility.close();
   };
@@ -458,6 +468,36 @@ async function submitSettings(token: string, payload: Omit<SettingsSave, "token"
     set(saveError, messageOf(error));
   } finally {
     set(saving, false);
+  }
+}
+
+function notifyTransfer(notice: TransferNotice | null): void {
+  clearTimeout(transferTimer);
+  set(transferNotice, notice);
+  if (notice !== null && notice.tone !== "danger") transferTimer = setTimeout(() => set(transferNotice, null), TRANSFER_NOTICE_MS);
+}
+
+/**
+ * 저장된 설정(편집 칸의 baseline, 비밀번호를 지운 글)으로 파일을 만들어 Orca 저장 창에 넘긴다. 플러그인은 저장 경로를 알 수 없어
+ * 제안한 파일 이름만 보인다. files.saveAs는 사람이 누른 직후에만 되므로 그 사이에 다른 비동기 호출을 두지 않는다.
+ */
+async function exportSettings(scope: ExportScope): Promise<void> {
+  const all = read(forms);
+  if (all === null) return;
+  const chosen = scope === "all" ? PROJECTS : [scope];
+  const { json, notes } = buildExport(Object.fromEntries(chosen.map((project) => [project, all[project].baseline.prodDatabases])));
+  const unsaved = chosen.some((project) => editedCount(all[project]) > 0) ? ["설정 탭에서 저장하지 않은 변경은 포함되지 않습니다. 저장된 값으로 만들었습니다."] : [];
+  if (json === null) return notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [...notes, ...unsaved] });
+  const suggestedName = `tomcat-runner-settings-${scope}.json`;
+  try {
+    const { status } = await host.call("files.saveAs", { suggestedName, mimeType: "application/json", data: json });
+    notifyTransfer(
+      status === "saved"
+        ? { tone: "success", title: "설정을 내보냈습니다", lines: [`제안한 파일 이름 ${suggestedName}(으)로 저장했습니다. 저장 위치는 저장 창에서 고른 곳입니다.`, ...notes, ...unsaved] }
+        : { tone: "neutral", title: "내보내기 취소", lines: ["내보내기를 취소했습니다. 파일을 만들지 않았습니다."] },
+    );
+  } catch (error) {
+    notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [messageOf(error)] });
   }
 }
 
@@ -1565,6 +1605,56 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
   );
 }
 
+const EXPORT_SCOPES = [{ value: "all", label: "전체 프로젝트" }, ...PROJECTS.map((project) => ({ value: project, label: project }))];
+
+function TransferNoticeView() {
+  const notice = read(transferNotice);
+  if (notice === null) return null;
+  return (
+    <Callout tone={notice.tone} title={notice.title}>
+      <Row gap="xs" align="start" justify="between">
+        <Stack gap="xs">
+          {notice.lines.map((line) => (
+            <Text key={line} size="sm">
+              {line}
+            </Text>
+          ))}
+        </Stack>
+        <IconButton icon="close" label="내보내기·가져오기 안내 닫기" size="xs" variant="ghost" onPress={() => notifyTransfer(null)} />
+      </Row>
+    </Callout>
+  );
+}
+
+/** 팀원에게 운영 DB 접속을 나눠 주는 구역. 비밀번호와 경로 4개는 주고받지 않는다. */
+function SettingsTransfer() {
+  const scope = read(exportScope);
+  return (
+    <Stack gap="sm">
+      <Text weight="medium">설정 내보내기·가져오기</Text>
+      <Text muted size="xs">
+        팀원에게 프로젝트별 운영 DB 접속(JNDI 이름·호스트·포트·SID·계정)을 나눠 줍니다. 운영 비밀번호와 실행 경로는 넣지 않습니다.
+      </Text>
+      <Row gap="xs" align="end" wrap>
+        <Box grow>
+          <Select
+            label="내보낼 프로젝트"
+            value={scope}
+            options={EXPORT_SCOPES}
+            onChange={(value) => {
+              if (value === "all" || isProject(value)) set(exportScope, value);
+            }}
+          />
+        </Box>
+        <Button size="sm" variant="outline" disabled={read(forms) === null} onPress={() => exportSettings(scope)}>
+          내보내기
+        </Button>
+      </Row>
+      <TransferNoticeView />
+    </Stack>
+  );
+}
+
 /**
  * 설정 탭. 프로젝트 고르기(기본: 실행 탭에서 고른 작업트리의 프로젝트) → 운영 DB 접속·비밀번호(주 구역) → 실행 경로(고급, 기본 접힘) 순서다.
  * 저장은 고른 프로젝트 몫만 한다. Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값이다.
@@ -1594,6 +1684,8 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
       <LegacyNotice state={state} />
       <DbGuardNotice state={state} project={project} />
       <SettingsForm state={state} project={project} />
+      <Separator />
+      <SettingsTransfer />
     </Stack>
   );
 }
