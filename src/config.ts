@@ -293,9 +293,13 @@ export function requireProdAllowlist({ prod }: Setup): ProdDatabase[] {
   return prod ?? [];
 }
 
-export function requireProdFingerprints({ prodFingerprints }: Setup): ReadonlySet<string> {
-  if (prodFingerprints instanceof OtrError) throw prodFingerprints;
-  return prodFingerprints;
+/**
+ * 운영 판정에 쓰는 지문: 모든 프로젝트 지문(파일·환경)과 이번 실행에 넘어온 이 프로젝트 운영 접속의 합집합.
+ * start·sync·doctor가 같은 집합으로 막도록 여기서 한 번에 만든다.
+ */
+export function requireProdFingerprints(setup: Setup): ReadonlySet<string> {
+  if (setup.prodFingerprints instanceof OtrError) throw setup.prodFingerprints;
+  return new Set([...setup.prodFingerprints, ...requireProdAllowlist(setup).map(databaseFingerprint)]);
 }
 
 export function loadToolPaths(home: string, erpType: ErpType, env: Env = process.env, workspacePath: string | null = null): ToolPaths {
@@ -392,10 +396,20 @@ export function workspaceHosts(workspacePath: string, contextXml: string | null 
     } catch {
       return [];
     }
-    return [
-      ...[...text.matchAll(/jdbc:[^"'<>\s]*?@(?:\/\/)?([A-Za-z0-9._-]+)/gi)].map((match) => match[1]!),
-      ...[...text.matchAll(/\(\s*HOST\s*=\s*([A-Za-z0-9._-]+)\s*\)/gi)].map((match) => match[1]!),
-    ].filter((host) => !/^(127\.0\.0\.1|0\.0\.0\.0|localhost)$/i.test(host));
+    // DB 가드는 XML 숫자 참조(&#46; 등)를 풀어 읽는다. 가릴 호스트도 푼 글에서 모은다.
+    return [text, decodeCharacterReferences(text)].flatMap((source) =>
+      [
+        ...[...source.matchAll(/jdbc:[^"'<>\s]*?@(?:\/\/)?([A-Za-z0-9._-]+)/gi)].map((match) => match[1]!),
+        ...[...source.matchAll(/\(\s*HOST\s*=\s*([A-Za-z0-9._-]+)\s*\)/gi)].map((match) => match[1]!),
+      ].filter((host) => !/^(127\.0\.0\.1|0\.0\.0\.0|localhost)$/i.test(host)),
+    );
+  });
+}
+
+function decodeCharacterReferences(text: string): string {
+  return text.replace(/&#x([0-9a-f]{1,6});|&#([0-9]{1,7});/gi, (whole, hex: string | undefined, dec: string | undefined) => {
+    const code = hex !== undefined ? Number.parseInt(hex, 16) : Number(dec);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : whole;
   });
 }
 

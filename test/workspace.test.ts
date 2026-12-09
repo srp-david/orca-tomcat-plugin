@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { createHash } from "node:crypto";
-import { configuredHosts, consumePanelLaunch, environmentOf, loadConfig, loadToolPaths, readSetup, requireProdGuard } from "../src/config.ts";
+import { configuredHosts, consumePanelLaunch, environmentOf, loadConfig, loadToolPaths, readSetup, requireProdGuard, workspaceHosts } from "../src/config.ts";
 import { detectWorkspace, workspaceId } from "../src/detector.ts";
 import { OtrError } from "../src/errors.ts";
 
@@ -230,4 +230,17 @@ test("프로젝트 표시가 없는 OTR_* 설정은 erp-gg 값이라 다른 프�
       `${marker} → ${erpType}`,
     );
   }
+});
+
+test("작업트리 DB 설정의 호스트는 XML 숫자 참조를 풀어 모은다(DB 가드가 읽는 값과 같게)", () => {
+  const worktree = path.join(tmp, "entity-hosts");
+  const context = path.join(worktree, "src", "main", "webapp", "META-INF", "context.xml");
+  fs.mkdirSync(path.dirname(context), { recursive: true });
+  fs.writeFileSync(
+    context,
+    `<Context><Resource name="A" url="jdbc:oracle:thin:@dev-db&#46;fake&#x2E;example:1521:dev"/><Resource name="B" url="jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=tns&#46;fake.example)(PORT=1521)))"/></Context>`,
+  );
+  const hosts = workspaceHosts(worktree);
+  assert.ok(hosts.includes("dev-db.fake.example"), hosts.join(","));
+  assert.ok(hosts.includes("tns.fake.example"), hosts.join(","));
 });

@@ -22,7 +22,6 @@ import {
 import { buildClasses } from "./builder.ts";
 import { newShutdownToken, writeCatalinaBase } from "./catalina.ts";
 import {
-  databaseFingerprint,
   environmentOf,
   javaExe,
   loadConfig,
@@ -242,10 +241,8 @@ function prepareStart(runtime: Runtime, options: StartOptions): PreparedStart {
       { kind: "prod" },
     );
   }
-  // 운영 목록은 플러그인이 넘긴 이 프로젝트 것이다. 지문에도 넣어, 다른 Resource가 그 운영 대상을 가리키면 막는다.
-  const prodFingerprints = new Set([...config.prodFingerprints, ...config.prodDatabases.map(databaseFingerprint)]);
-  const warnings = requireProdGuard(runtime.home, prodFingerprints);
-  const lists: DbLists = { prod: config.prodDatabases, allowProd: options.allowProd, prodFingerprints };
+  const warnings = requireProdGuard(runtime.home, config.prodFingerprints);
+  const lists: DbLists = { prod: config.prodDatabases, allowProd: options.allowProd, prodFingerprints: config.prodFingerprints };
   return {
     workspace,
     config,

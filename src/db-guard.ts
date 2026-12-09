@@ -144,9 +144,32 @@ function hostsIn(texts: readonly string[]): string[] {
 
 type Candidate = Pick<DatabaseTarget, "host" | "port" | "sid">;
 
+/** Oracle 리스너 기본 포트. 간이 접속(host/서비스)과 TNS ADDRESS는 포트를 생략하면 이 포트로 붙는다. */
+const DEFAULT_ORACLE_PORT = "1521";
+
+const tnsValues = (text: string, key: string) =>
+  [...text.matchAll(new RegExp(`\\(\\s*${key}\\s*=\\s*([A-Za-z0-9_$#.-]+)\\s*\\)`, "gi"))].map((match) => match[1]!);
+
+/**
+ * TNS 기술자의 (HOST, PORT) 짝. ADDRESS마다 그 안의 HOST·PORT만 짝짓는다(다른 ADDRESS의 포트와 섞지 않는다).
+ * PORT가 없는 ADDRESS는 기본 포트로 본다. ADDRESS로 묶이지 않은 HOST는 묶이지 않은 PORT 모두와(없으면 기본 포트와) 맞춰 본다.
+ */
+function tnsAddresses(text: string): [string, string][] {
+  const pairs: [string, string][] = [];
+  const address = /\(\s*ADDRESS\s*=((?:\s*\([^()]*\))*)\s*\)/gi;
+  for (const match of text.matchAll(address)) {
+    const ports = tnsValues(match[1]!, "PORT");
+    for (const host of tnsValues(match[1]!, "HOST")) for (const port of ports.length > 0 ? ports : [DEFAULT_ORACLE_PORT]) pairs.push([host, port]);
+  }
+  const rest = text.replace(address, " ");
+  const ports = tnsValues(rest, "PORT");
+  for (const host of tnsValues(rest, "HOST")) for (const port of ports.length > 0 ? ports : [DEFAULT_ORACLE_PORT]) pairs.push([host, port]);
+  return pairs;
+}
+
 /**
  * 글에서 Oracle 접속 대상으로 보이는 것을 모두 모은다. 판정 가능한 host:port:SID 밖의 형식(//host:port/서비스, host:port/서비스,
- * TNS 기술자)도 운영 지문과 같은지만은 본다. 서비스 이름은 그대로와 첫 마디(점 앞)를 SID로 맞춰 본다.
+ * 포트를 생략한 host/서비스, TNS 기술자)도 운영 지문과 같은지만은 본다. 서비스 이름은 그대로와 첫 마디(점 앞)를 SID로 맞춰 본다.
  */
 function candidatesIn(texts: readonly string[]): Candidate[] {
   const found: Candidate[] = [];
@@ -157,9 +180,9 @@ function candidatesIn(texts: readonly string[]): Candidate[] {
   };
   for (const text of texts) {
     for (const match of text.matchAll(/@(?:\/\/)?([A-Za-z0-9._-]+):(\d{1,5})[:/]([A-Za-z0-9_$#.]+)/g)) add(match[1]!, match[2]!, match[3]!);
-    const values = (key: string) => [...text.matchAll(new RegExp(`\\(\\s*${key}\\s*=\\s*([A-Za-z0-9_$#.-]+)\\s*\\)`, "gi"))].map((match) => match[1]!);
-    const services = [...values("SID"), ...values("SERVICE_NAME")];
-    for (const host of values("HOST")) for (const port of values("PORT")) for (const service of services) add(host, port, service);
+    for (const match of text.matchAll(/@(?:\/\/)?([A-Za-z0-9._-]+)\/([A-Za-z0-9_$#.]+)/g)) add(match[1]!, DEFAULT_ORACLE_PORT, match[2]!);
+    const services = [...tnsValues(text, "SID"), ...tnsValues(text, "SERVICE_NAME")];
+    for (const [host, port] of tnsAddresses(text)) for (const service of services) add(host, port, service);
   }
   return found;
 }

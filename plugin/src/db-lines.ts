@@ -33,17 +33,34 @@ function shownSid(sid: string, hosts: readonly string[]): string {
  * 글자 일부로라도 들어 있으면 그 칸을 숨긴다. 모드·포트는 그대로 둔다.
  */
 export function prodAllowlistView(text: string, knownHosts: readonly string[] = []): ProdAllowlistView | null {
+  const parsed = prodEntryViews(text, knownHosts);
+  if (typeof parsed === "string") return { count: 0, entries: [], error: parsed };
+  if (parsed.length === 0) return null;
+  const entries = parsed.map(({ entry }) => entry);
+  return { count: entries.length, entries: entries.slice(0, PROD_SHOWN_LIMIT), error: null };
+}
+
+/** 운영 접속 한 건의 표시. name은 Resource 이름과 맞춰 보는 데만 쓰고 화면·응답에 싣지 않는다. */
+export interface ProdEntryView {
+  name: string;
+  shownName: string;
+  entry: string;
+}
+
+/** 운영 접속마다 가린 이름과 가린 한 줄(prodAllowlistView와 같은 규칙). 형식이 틀리면 그 오류 문구다. */
+export function prodEntryViews(text: string, knownHosts: readonly string[] = []): ProdEntryView[] | string {
   const parsed = parseProdSetting(text);
-  if (parsed.error !== null) return { count: 0, entries: [], error: parsed.error };
-  if (parsed.entries.length === 0) return null;
+  if (parsed.error !== null) return parsed.error;
   const hosts = [
     ...parsed.entries.flatMap(({ host, username, password }) => [host, username, password ?? ""]),
     ...knownHosts.filter((host) => !/^(127\.0\.0\.1|0\.0\.0\.0|localhost)$/i.test(host)),
   ]
     .filter((value) => value !== "")
     .map((value) => value.toLowerCase());
-  const entries = parsed.entries.map(({ name, port, sid }) => `${shownName(name, hosts)} PROD ***:${port}/${shownSid(sid, hosts)}`);
-  return { count: entries.length, entries: entries.slice(0, PROD_SHOWN_LIMIT), error: null };
+  return parsed.entries.map(({ name, port, sid }) => {
+    const shown = shownName(name, hosts);
+    return { name, shownName: shown, entry: `${shown} PROD ***:${port}/${shownSid(sid, hosts)}` };
+  });
 }
 
 /**

@@ -3,8 +3,7 @@ import type { RunnerCommand } from "./adapter/allowlist.ts";
 import { parseEnvelope, type RunnerClient, type RunnerExit } from "./adapter/runner-client.ts";
 import { clampComposed, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./budget.ts";
 import { explainSystemError, isInstanceId, type ErpType } from "./contract.ts";
-import { PROD_SHOWN_LIMIT, prodAllowlistView } from "./db-lines.ts";
-import { prodNames } from "./settings-format.ts";
+import { PROD_SHOWN_LIMIT, prodAllowlistView, prodEntryViews, type ProdEntryView } from "./db-lines.ts";
 import type { Inspection, Scope, Ticket, Workspace } from "./monitor.ts";
 import {
   CLI_MISMATCH,
@@ -151,17 +150,25 @@ const PROD_INSTANCE = refuse(
 export const KEPT_UNKNOWN = "운영 DB 접속에 이름이 없는 context.xml Resource는 개발 DB 그대로 둡니다(기동 뒤 카드의 DB 줄에서 확인).";
 
 /**
- * 운영 확인 화면의 "개발 그대로" 줄. context.xml Resource 가운데 운영 접속에 이름이 없는 것(`FACTORY: 개발 DB 그대로`)과,
- * context.xml에 없어 쓰지 않을 운영 접속을 보인다. 이름을 모르면 일반 안내 한 줄이다. 운영으로 바뀌는 것이 하나도 없으면 null이다.
+ * 운영 확인 화면의 두 목록. targets는 context.xml에 같은 이름의 Resource가 있어 운영으로 바뀌는 운영 접속만,
+ * kept는 운영 접속에 이름이 없는 Resource(`FACTORY: 개발 DB 그대로`)와 context.xml에 없어 쓰지 않을 운영 접속이다.
+ * 운영 접속 이름은 가린 이름으로만 싣는다. Resource 이름을 모르면 운영 접속 전부와 일반 안내 한 줄이다.
+ * 운영으로 바뀌는 것이 하나도 없으면 null이다.
  */
-function keptResources(prod: readonly string[], resources: readonly string[] | null): string[] | null {
+function confirmLines(views: readonly ProdEntryView[], resources: readonly string[] | null): { targets: string[]; kept: string[] } | null {
   // 가려진 이름이 있으면 운영 접속 이름과 맞춰 볼 수 없다. 막지 않고 일반 안내만 보인다(CLI가 이름으로 다시 맞춘다).
-  if (resources === null || resources.some((name) => !/^[A-Za-z][\w/-]{0,63}$/.test(name))) return [KEPT_UNKNOWN];
-  if (!resources.some((name) => prod.includes(name))) return null;
-  return [
-    ...resources.filter((name) => !prod.includes(name)).map((name) => `${name}: 개발 DB 그대로`),
-    ...prod.filter((name) => !resources.includes(name)).map((name) => `${name}: context.xml에 없어 쓰지 않음`),
-  ];
+  if (resources === null || resources.some((name) => !/^[A-Za-z][\w/-]{0,63}$/.test(name))) {
+    return { targets: views.map(({ entry }) => entry), kept: [KEPT_UNKNOWN] };
+  }
+  const used = views.filter(({ name }) => resources.includes(name));
+  if (used.length === 0) return null;
+  return {
+    targets: used.map(({ entry }) => entry),
+    kept: [
+      ...resources.filter((name) => !views.some((view) => view.name === name)).map((name) => `${name}: 개발 DB 그대로`),
+      ...views.filter(({ name }) => !resources.includes(name)).map(({ shownName }) => `${shownName}: context.xml에 없어 쓰지 않음`),
+    ],
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -226,6 +233,7 @@ export function createActions(input: ActionsInput): Actions {
     command: RunnerCommand,
     prodDatabases: string | null = null,
     successNotice: string | null = null,
+    panelLaunch = false,
   ): ActionReply {
     const { workspaceKey, erpType: project } = workspace;
     const control = controlOf(instance, pending.has(workspaceKey));
@@ -237,7 +245,7 @@ export function createActions(input: ActionsInput): Actions {
     if (prodDatabases !== null && prodDatabases !== input.prodDatabases(project)) return PROD_LIST_CHANGED;
     const prodBlocked = prodDatabases === null ? null : (input.prodBlocked?.(project) ?? null);
     if (prodBlocked !== null) return refuse("PROD_SECRET_BLOCKED", prodBlocked);
-    const launched = client.launch(command, project, prodDatabases);
+    const launched = client.launch(command, project, prodDatabases, panelLaunch);
     if (!launched.ok) return refuse(launched.code, launched.message);
     const action: PendingAction = { actionId: randomUUID(), kind, workspaceKey };
     pending.set(workspaceKey, action);
@@ -296,7 +304,8 @@ export function createActions(input: ActionsInput): Actions {
         : kind === "restart"
           ? { kind, workspacePath: instance.workspacePath, instanceUuid: instance.instanceUuid, prod }
           : { kind, workspacePath: instance.workspacePath };
-    return launch(kind, instance, instance, command, prodDatabases);
+    // 팔레트(active) 실행은 패널 표를 받지 않는다. 운영 목록이 비면 CLI 직접 실행처럼 막힌다.
+    return launch(kind, instance, instance, command, prodDatabases, null, scope !== "active");
   }
 
   async function startAt(
@@ -324,6 +333,8 @@ export function createActions(input: ActionsInput): Actions {
         expectInstance: prod === null ? null : (prod.expectInstance ?? "none"),
       },
       prod?.databases ?? null,
+      null,
+      scope !== "active",
     );
   }
 
@@ -428,8 +439,9 @@ export function createActions(input: ActionsInput): Actions {
         ? requested === null && control === "start"
         : instance !== null && instance.prodDatabase && instance.instanceUuid === requested && ALLOWED.restart.includes(control);
     if (!fits) return STALE;
-    const kept = keptResources(prodNames(prodDatabases), input.contextResources?.(workspaceKey) ?? null);
-    if (kept === null) {
+    const views = prodEntryViews(prodDatabases, input.knownHosts?.() ?? []);
+    const lines = typeof views === "string" ? null : confirmLines(views, input.contextResources?.(workspaceKey) ?? null);
+    if (lines === null) {
       return refuse(
         "PROD_NO_MATCH",
         `작업트리 context.xml에 ${project} 운영 DB 접속과 이름이 같은 Resource가 없어 운영으로 바꿀 것이 없습니다. 설정 탭의 운영 DB 접속 이름을 context.xml의 Resource 이름과 같게 적으세요.`,
@@ -440,8 +452,9 @@ export function createActions(input: ActionsInput): Actions {
     const token = randomUUID();
     const expiresAt = input.now() + PROD_CONFIRM_SECONDS * 1_000;
     prodTickets.set(workspaceKey, { token, workspaceKey, project, kind, instanceUuid, expiresAt, prodDatabases });
-    input.announceProd({ requestId, workspaceKey, kind, instanceUuid: requested, token, targets: list.entries, kept, expiresInSeconds: PROD_CONFIRM_SECONDS });
-    return { ok: true, targets: list.entries, kept, expiresInSeconds: PROD_CONFIRM_SECONDS };
+    const { targets, kept } = lines;
+    input.announceProd({ requestId, workspaceKey, kind, instanceUuid: requested, token, targets, kept, expiresInSeconds: PROD_CONFIRM_SECONDS });
+    return { ok: true, targets, kept, expiresInSeconds: PROD_CONFIRM_SECONDS };
   }
 
   return {

@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs, promisify } from "node:util";
-import { isEnvelope, isInstanceState } from "../../plugin/src/contract.ts";
-import { configuredHosts, otrHome } from "../../src/config.ts";
+import { isEnvelope, isInstanceState, PROD_FINGERPRINTS_FILE, PROD_FINGERPRINTS_PENDING_FILE } from "../../plugin/src/contract.ts";
+import { configuredHosts, databaseFingerprint, otrHome, workspaceHosts } from "../../src/config.ts";
 import { isPortFree } from "../../src/ports.ts";
 import { splitCommandLine, takeSnapshot } from "../../src/process.ts";
 import { instancePaths, isProcessAlive } from "../../src/state.ts";
@@ -22,10 +22,12 @@ if (!values.workspace || !/^\d+$/.test(values.port ?? "")) {
 const workspace = path.resolve(values.workspace);
 const port = Number(values.port);
 const FIRST_SHUTDOWN_PORT = 18500;
+/** 차단 단계에 쓰는 가짜 운영 DB. 전용 홈의 운영 지문에만 더한다. */
+const FAKE_PROD = { host: "prod-e2e.fake.example", port: 1521, sid: "PRODE2E" };
 
 const bin = path.resolve(import.meta.dirname, "..", "..", "bin", "orca-tomcat-runner.mjs");
-// 사용자의 실제 인스턴스를 건드리지 않도록 설정 파일(config.json·운영 지문 prod-fingerprints.json)만 복사한 전용 홈을 쓴다.
-// 운영 지문이 없으면 CLI 직접 실행은 막히므로(운영 DB를 알아볼 기준이 없음) 플러그인이 남긴 지문 파일을 함께 복사한다.
+// 사용자의 실제 인스턴스를 건드리지 않도록 설정 파일(config.json·운영 지문 prod-fingerprints.json과 게시 미완료 표시)만 복사한 전용 홈을 쓴다.
+// 게시 미완료 표시까지 복사해 CLI가 사용자 홈과 같게 판정한다. 그 위에 가짜 운영 DB 지문을 더해 차단 단계를 늘 검증한다.
 const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-e2e-")));
 const devHosts = [];
 const outputs = [];
@@ -83,10 +85,16 @@ async function step(title, run) {
 
 let paths = null;
 try {
-  for (const file of ["config.json", "prod-fingerprints.json"]) {
+  for (const file of ["config.json", PROD_FINGERPRINTS_FILE, PROD_FINGERPRINTS_PENDING_FILE]) {
     if (fs.existsSync(path.join(otrHome(), file))) fs.copyFileSync(path.join(otrHome(), file), path.join(home, file));
   }
-  devHosts.push(...configuredHosts(home));
+  const fingerprintFile = path.join(home, PROD_FINGERPRINTS_FILE);
+  const published = fs.existsSync(fingerprintFile)
+    ? JSON.parse(fs.readFileSync(fingerprintFile, "utf8").replace(/^\uFEFF/, ""))
+    : { schemaVersion: 1, prodFingerprints: [], invalid: false };
+  published.prodFingerprints = [...published.prodFingerprints, databaseFingerprint(FAKE_PROD)];
+  fs.writeFileSync(fingerprintFile, JSON.stringify(published));
+  devHosts.push(...configuredHosts(home), ...workspaceHosts(workspace));
 
   await step("사전 확인: 워크트리 깨끗함, 포트 비점유", async () => {
     assert.equal(await gitStatus(), "");
@@ -107,7 +115,7 @@ try {
     fs.writeFileSync(
       fakeProd,
       `<Context><Resource name="HYPERTEXERP" type="javax.sql.DataSource" driverClassName="oracle.jdbc.OracleDriver"
-        url="jdbc:oracle:thin:@198.51.100.20:1521:prod" username="fake-user" password="fake-password"/></Context>`,
+        url="jdbc:oracle:thin:@${FAKE_PROD.host}:${FAKE_PROD.port}:${FAKE_PROD.sid}" username="fake-user" password="fake-password"/></Context>`,
     );
     await fail("PROD_DB_BLOCKED", "start", ...here, "--context-xml", fakeProd, "--port", String(port));
     assert.equal(fs.existsSync(paths.dir), false, "차단된 start가 인스턴스 폴더를 만들었다");

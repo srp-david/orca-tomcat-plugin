@@ -289,6 +289,17 @@ test("sync는 바뀐 화면만 옮기고 sfw_conf.xml이 운영을 가리키면 
   await failure("PROD_DB_BLOCKED", "sync", "--workspace", workspace);
   assert.equal(fs.readFileSync(path.join(app, "index.jsp"), "utf8"), "v2 changed");
   assert.equal(fs.readFileSync(deployedConf, "utf8"), safeConf);
+
+  // 지문 파일에 없고 이번 실행에 넘어온 운영 접속에만 있는 대상도 start·doctor처럼 막는다.
+  const PROD_B_HOST = "prod-b.fake.example";
+  write(
+    path.join(workspace, "src/main/webapp/WEB-INF/config/sfw_conf.xml"),
+    `<config><ud_connections><conn id="X" url="jdbc:oracle:thin:@${PROD_B_HOST}:1521:PRODB"/></ud_connections></config>`,
+  );
+  const onlyInSettings = await cliEnv(home, { OTR_PROD_DATABASES: `HYPERTEXERP=${PROD_B_HOST}:1521:PRODB|fake-b-user|${PROD_PASSWORD}` }, "sync", "--workspace", workspace, "--json");
+  const envelope = JSON.parse(onlyInSettings.stdout) as Envelope;
+  assert.equal(!envelope.ok && envelope.error.code, "PROD_DB_BLOCKED", onlyInSettings.stdout);
+  assert.equal(fs.readFileSync(deployedConf, "utf8"), safeConf);
 });
 
 test(

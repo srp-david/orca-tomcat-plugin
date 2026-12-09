@@ -253,7 +253,7 @@ describe("runner-client doctor", () => {
       { kind: "sync", workspacePath: WORKTREE },
       { kind: "stop", instanceId: ID },
     ] as const) {
-      assert.ok(runner.launch(command, "erp-gg").ok, command.kind);
+      assert.ok(runner.launch(command, "erp-gg", null, true).ok, command.kind);
     }
     for (const { args, options } of children) {
       const env = options.env as Record<string, string>;
@@ -284,7 +284,7 @@ describe("runner-client doctor", () => {
     }
   });
 
-  test("기동·재시작·동기화마다 새 일회용 패널 표를 만들어 값은 자식 환경에만, 해시 이름 파일은 OTR_HOME에 두고 끝나면 지운다", async () => {
+  test("패널에서 누른 기동·재시작·동기화마다 새 일회용 패널 표를 만들어 값은 자식 환경에만, 해시 이름 파일은 OTR_HOME에 두고 끝나면 지운다(팔레트 실행에는 없다)", async () => {
     const { children, runner, otrRoot } = client();
     const dir = path.join(otrRoot, "panel-launches");
     const commands = [
@@ -295,10 +295,15 @@ describe("runner-client doctor", () => {
       { kind: "stop", instanceId: ID },
     ] as const;
     const exits = commands.map((command) => {
-      const launched = runner.launch(command, "erp-gg");
+      const launched = runner.launch(command, "erp-gg", null, true);
       assert.ok(launched.ok, command.kind);
       return launched.exit;
     });
+    // 패널 실행이 아니면(팔레트) 표를 만들지 않는다.
+    const palette = runner.launch(commands[0], "erp-gg");
+    assert.ok(palette.ok);
+    assert.equal((children.at(-1)!.options.env as Record<string, string>).OTR_PANEL_LAUNCH, "");
+    exits.push(palette.exit);
     const values = children.slice(0, 3).map(({ options }) => (options.env as Record<string, string>).OTR_PANEL_LAUNCH!);
     assert.equal(new Set(values).size, 3, "실행마다 다른 값이다");
     const hashes = values.map((value) => createHash("sha256").update(value).digest("hex"));
@@ -1173,6 +1178,7 @@ describe("로컬 ERP 작업트리 선택", () => {
     assert.equal(await h.worker.command("stopCurrent"), "이 워크트리에서 기동한 Tomcat이 없습니다.");
     assert.match(String(await h.worker.command("startCurrent")), /요청을 보냈습니다/);
     assert.deepEqual(h.commandRuns.map(({ args }) => args.slice(1)), [["start", "--workspace", main, "--db-lists"]]);
+    assert.equal((h.commandRuns[0]!.options.env as Record<string, string>).OTR_PANEL_LAUNCH, "", "팔레트 실행에는 패널 표가 없다");
     assert.equal((await h.snapshot()).selected?.workspaceKey, workspaceKeyOf(feat));
   });
 
@@ -3677,6 +3683,7 @@ describe("운영 DB 조회 모드", () => {
     assert.ok((await h.worker.request("runner.start", startOf(dir))).ok);
     assert.equal(h.commandRuns[0]!.args.includes("--allow-prod"), false);
     assert.equal(envOf(h.commandRuns[0]!).OTR_PROD_DATABASES, "");
+    assert.match(envOf(h.commandRuns[0]!).OTR_PANEL_LAUNCH ?? "", /^[0-9a-f]{64}$/, "패널 기동에는 패널 표가 붙는다");
   });
 
   test("운영 확인은 사전 진단이 본 context.xml Resource 가운데 운영 접속에 이름이 없는 것을 개발 DB 그대로로 보이고, 0건 일치는 만들지 않는다", async () => {
@@ -3720,6 +3727,48 @@ describe("운영 DB 조회 모드", () => {
     const none = await h.worker.request("runner.armProd", { requestId: "none", workspaceKey: workspaceKeyOf(dir), kind: "start" });
     assert.equal(none.ok ? null : (none as ActionReply & { code: string }).code, "PROD_NO_MATCH", "운영으로 바뀌는 것이 없으면 확인을 만들지 않는다");
     assert.equal(announced(h).length, 1);
+  });
+
+  test("운영 확인 화면은 context.xml에 있는 운영 접속만 바꿀 대상으로 보이고, 쓰지 않는 운영 접속 이름은 가려서 보인다", async () => {
+    const { h, dir } = prodHarness(`${PROD}\nFAKEBLINK=prod-b.fake.example:1521:PRODB|fakeb|fake-b-pass`);
+    await h.start();
+    await h.worker.request("runner.visibility", { visible: true });
+    await h.snapshot();
+    const doctor = (resources: string[]) =>
+      JSON.stringify({
+        schemaVersion: 1,
+        ok: true,
+        command: "doctor",
+        data: {
+          id: "0123456789ab",
+          workspacePath: dir,
+          erpType: "erp-gg",
+          checks: [],
+          dbSummary: resources.map((name) => ({ name, source: "context.xml", target: "DEV ***:1521/dev" })),
+          dbConnectivity: "unverified",
+          environment: {
+            paths: (["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome"] as const).map((key) => ({ key, path: "C:\\t", source: "setting", ok: true, detail: "d", candidates: [] })),
+            ignoredDevLists: [],
+            prodCount: null,
+            prodFingerprints: 1,
+          },
+          contextResources: resources,
+        },
+      });
+    const answerDoctor = async (resources: string[]) => {
+      const run = h.doctorRuns.at(-1)!;
+      run.child.stdout.emit("data", Buffer.from(doctor(resources)));
+      run.child.emit("close", 0);
+      await h.snapshot();
+    };
+    await answerDoctor(["HYPERTEXERP"]);
+    const reply = await h.worker.request("runner.armProd", { requestId: "b", workspaceKey: workspaceKeyOf(dir), kind: "start" });
+    assert.ok(reply.ok, JSON.stringify(reply));
+    const [armed] = announced(h);
+    assert.deepEqual(armed!.targets, ["HYPERTEXERP PROD ***:1521/prod1"], "context.xml에 없는 운영 접속은 바꿀 대상이 아니다");
+    assert.deepEqual(armed!.kept, ["(이름 숨김): context.xml에 없어 쓰지 않음"], "계정이 든 이름은 가린다");
+    assert.deepEqual([(reply as { targets: string[] }).targets, (reply as { kept: string[] }).kept], [armed!.targets, armed!.kept]);
+    assert.ok(!JSON.stringify([armed, reply]).toLowerCase().includes("fakeb"));
   });
 
   test("확인한 한 번의 start에만 운영 목록과 --allow-prod를 붙이고, 확인은 다시 쓸 수 없다", async () => {

@@ -194,7 +194,6 @@ function isComposed(key: string, parent: string | null): boolean {
     (key === "value" && parent === "paths") ||
     key === "db" ||
     key === "targets" ||
-    key === "kept" ||
     (key === "entries" && parent === "prodAllowlist")
   );
 }

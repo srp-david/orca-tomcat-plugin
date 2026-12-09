@@ -20,6 +20,7 @@ import { prodFingerprints } from "../plugin/src/db-lines.ts";
 const DEV_HOST = "192.0.2.10";
 const PROD_HOST = "198.51.100.20";
 const PROD_DNS = "prod-db.fake.example";
+const PROD3_HOST = "prod3.fake.example";
 const PASSWORD = "fake-password";
 const PROD_FP = databaseFingerprint({ host: PROD_HOST, port: 1521, sid: "PROD1" });
 const DNS_FP = databaseFingerprint({ host: PROD_DNS, port: 1521, sid: "PRD" });
@@ -172,6 +173,28 @@ test("판정할 수 없는 형식이라도 운영 지문과 같은 대상이 보
   );
 });
 
+test("포트를 생략한 간이 접속·TNS 주소는 기본 포트 1521로 보고 운영 지문과 대조한다", () => {
+  for (const url of [
+    `jdbc:oracle:thin:@//${PROD_HOST}/PROD1`,
+    `jdbc:oracle:thin:@${PROD_HOST}/prod1.fake.example`,
+    `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_HOST}))(CONNECT_DATA=(SID=PROD1)))`,
+  ]) {
+    blockedWith("PROD_DB_BLOCKED", () => guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", url))));
+  }
+  blockedWith("PROD_DB_BLOCKED", () =>
+    guard(context(resource("HYPERTEXERP", DEV_URL)), sfw(`<ud_connections><conn id="D" url="jdbc:oracle:thin:@//${PROD_DNS}/PRD"/></ud_connections>`)),
+  );
+  assert.equal(guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", `jdbc:oracle:thin:@//${PROD_HOST}:1522/PROD1`))).dbMode, "dev");
+});
+
+test("TNS 주소는 ADDRESS마다 호스트와 포트를 짝지어, 다른 주소의 포트와 섞어 운영으로 오판하지 않는다", () => {
+  const mixed = `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_HOST})(PORT=1522))(ADDRESS=(PROTOCOL=TCP)(HOST=${DEV_HOST})(PORT=1521)))(CONNECT_DATA=(SID=PROD1)))`;
+  const report = guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", mixed)));
+  assert.equal(report.dbMode, "dev", "운영 호스트:1522와 개발 호스트:1521은 둘 다 운영 지문(운영 호스트:1521)이 아니다");
+  const failover = `jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS_LIST=(ADDRESS=(PROTOCOL=TCP)(HOST=${DEV_HOST})(PORT=1522))(ADDRESS=(PROTOCOL=TCP)(HOST=${PROD_HOST})(PORT=1521)))(CONNECT_DATA=(SID=PROD1)))`;
+  blockedWith("PROD_DB_BLOCKED", () => guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", failover))));
+});
+
 test("ResourceLink, DataSource가 아닌 Resource, 접속을 바꿀 수 있는 속성, 하위 요소는 경고하고 그대로 넘긴다", () => {
   for (const extra of [
     `<ResourceLink name="LINKED" global="LINKED" type="javax.sql.DataSource"/>`,
@@ -300,8 +323,8 @@ test("운영 기동에서도 운영 확인 화면에 없는 Resource·연결이 
   // 같은 운영 대상이지만 이름이 운영 접속에 없다(사람이 확인한 것은 HYPERTEXERP뿐).
   blockedWith("PROD_DB_BLOCKED", () => guardWith(prodStart(), context(resource("HYPERTEXERP", PROD_URL), resource("FACTORY", PROD_URL))));
   // 다른 프로젝트의 운영 DB(지문으로만 앎)
-  const otherProject = databaseFingerprint({ host: "198.51.100.30", port: 1521, sid: "PROD3" });
-  const other = context(resource("HYPERTEXERP", PROD_URL), resource("FACTORY", "jdbc:oracle:thin:@198.51.100.30:1521:PROD3"));
+  const otherProject = databaseFingerprint({ host: PROD3_HOST, port: 1521, sid: "PROD3" });
+  const other = context(resource("HYPERTEXERP", PROD_URL), resource("FACTORY", `jdbc:oracle:thin:@${PROD3_HOST}:1521:PROD3`));
   const error = blockedWith("PROD_DB_BLOCKED", () => guardWith(prodStart([PROD_ENTRY], new Set([PROD_FP, otherProject])), other));
   assert.match(JSON.stringify(error.details), /운영 확인 화면에 없는 접속/);
   blockedWith("PROD_DB_BLOCKED", () =>
@@ -337,10 +360,10 @@ test("플러그인과 CLI의 운영 지문 규칙이 같다(호스트·SID 대�
 
 test("지문은 모든 프로젝트 운영 접속의 합집합이라, 다른 프로젝트의 운영 DB를 가리켜도 막는다", () => {
   const ggProd = `HYPERTEXERP=${PROD_HOST}:1521:PROD1|fake-gg-user`;
-  const facProd = "HYPERTEXERP=198.51.100.30:1521:PROD3|fake-fac-user";
+  const facProd = `HYPERTEXERP=${PROD3_HOST}:1521:PROD3|fake-fac-user`;
   const union = new Set(prodFingerprints([ggProd, facProd])!.split(","));
   assert.equal(union.size, 2);
-  const facTarget = context(resource("HYPERTEXERP", "jdbc:oracle:thin:@198.51.100.30:1521:PROD3"));
+  const facTarget = context(resource("HYPERTEXERP", `jdbc:oracle:thin:@${PROD3_HOST}:1521:PROD3`));
   blockedWith("PROD_DB_BLOCKED", () => guardWith(DEV_ONLY(union), facTarget));
   const onlyOwn = new Set(prodFingerprints([ggProd])!.split(","));
   assert.equal(guardWith(DEV_ONLY(onlyOwn), facTarget).dbMode, "dev", "자기 프로젝트 지문만 쓰면 통과해 버린다(합집합이 필요한 까닭)");

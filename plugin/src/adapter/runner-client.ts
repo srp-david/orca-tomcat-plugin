@@ -44,8 +44,9 @@ export interface RunnerClient {
   /**
    * project는 대상 작업트리(또는 인스턴스)의 프로젝트다. 그 프로젝트의 경로만 CLI에 넘긴다.
    * prodDatabases는 사람이 패널에서 확인한 그 프로젝트의 운영 목록이다. 운영 start·restart에만 주고, 지금 설정을 다시 읽지 않는다.
+   * panelLaunch는 패널에서 사람이 누른 실행일 때만 true다. 그때만 일회용 패널 표를 붙인다(운영 목록이 비었을 때 CLI가 이 표로만 띄운다).
    */
-  launch(command: RunnerCommand, project: ErpType, prodDatabases?: string | null): LaunchResult;
+  launch(command: RunnerCommand, project: ErpType, prodDatabases?: string | null, panelLaunch?: boolean): LaunchResult;
 }
 
 export interface RunnerClientInput {
@@ -108,7 +109,7 @@ function settingsEnv(
   };
 }
 
-/** 운영 지문을 만들 수 없으면(운영 목록 형식 오류) DB 접속을 바꾸는 명령은 보내지 않는다. 이 명령들에는 일회용 패널 표도 붙인다. */
+/** 운영 지문을 만들 수 없으면(운영 목록 형식 오류) DB 접속을 바꾸는 명령은 보내지 않는다. 패널 실행이면 이 명령들에 일회용 패널 표도 붙인다. */
 const needsFingerprints = ({ kind }: RunnerCommand) => kind === "start" || kind === "restart" || kind === "sync";
 
 /**
@@ -166,7 +167,7 @@ export function createRunnerClient({
   policyBlocked = () => null,
 }: RunnerClientInput): RunnerClient {
   return {
-    launch(command, project, prodDatabases = null) {
+    launch(command, project, prodDatabases = null, panelLaunch = false) {
       const checked = runnerArgs(command);
       if (!checked.ok) return { ok: false, code: "REJECTED", message: checked.reason };
       const loaded = settings();
@@ -202,8 +203,8 @@ export function createRunnerClient({
       }
       const location = locate();
       if (!location.ok) return location;
-      // 표를 만들지 못하면 빈 값으로 보낸다. 운영 목록이 있으면 아무 영향이 없고, 비었으면 CLI가 직접 실행처럼 막는다(안전한 쪽).
-      const ticket = needsFingerprints(command) ? issuePanelLaunch(otrRoot) : null;
+      // 패널 실행이 아니거나 표를 만들지 못하면 빈 값으로 보낸다. 운영 목록이 있으면 아무 영향이 없고, 비었으면 CLI가 직접 실행처럼 막는다(안전한 쪽).
+      const ticket = panelLaunch && needsFingerprints(command) ? issuePanelLaunch(otrRoot) : null;
       const exit = new Promise<RunnerExit>((resolve) => {
         const chunks: Buffer[] = [];
         const piped = pipesStdout(command);
