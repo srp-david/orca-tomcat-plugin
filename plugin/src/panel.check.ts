@@ -1,5 +1,6 @@
 import { defineCheck } from "orca/testing";
 import { scenarios } from "./panel.fixtures.ts";
+import type { JsonValue } from "orca";
 import type { RunnerSnapshot } from "./protocol.ts";
 
 /** 설정 탭이 읽는 프로젝트별 플러그인 설정. 가짜 호스트만 쓰고, 운영 비밀번호는 설정에 두지 않는다. */
@@ -16,7 +17,7 @@ const SETTINGS = {
   "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
 };
 
-const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" = "run") => ({
+const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" = "run", remembered: Record<string, JsonValue> = {}) => ({
   requests: {
     "runner.snapshot": snapshot,
     "runner.refresh": snapshot,
@@ -24,8 +25,23 @@ const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" =
     "runner.visibility": null,
   },
   settings: SETTINGS,
-  ...(tab === "run" ? {} : { persisted: { plugin: { runnerTab: tab } } }),
+  ...(tab === "run" ? {} : { persisted: { plugin: { runnerTab: tab, ...remembered } } }),
 });
+
+const entry = (name: string, host: string, sid: string, username: string) => ({ name, host, port: 1521, sid, username });
+const importFile = (prodDatabases: JsonValue[]) =>
+  JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects: { "erp-gg": { prodDatabases } } }, null, 2);
+/** 설정 탭 가져오기 미리보기 중(패널 기억). base는 미리보기에서 본 erp-gg 운영 접속 글이다. */
+const importing = (text: string) => ({ settingsImport: { text, base: { "erp-gg": SETTINGS["erp-gg.prodDatabases"] } } });
+const IMPORT_PREVIEW = importing(
+  importFile([
+    entry("HYPERTEXERP", "prod-db.fake.example", "PROD1", "fake-u"),
+    entry("FACTORY", "moved-db.fake.example", "PROD2", "fake-v"),
+    entry("NEW", "new-db.fake.example", "NEW1", "fake-n"),
+  ]),
+);
+/** 비밀번호처럼 보이는 필드가 든 내용. 다시 열 때 거절하고 기억에서 비운다. */
+const IMPORT_ERROR = importing(importFile([{ ...entry("HYPERTEXERP", "prod-db.fake.example", "PROD1", "fake-u"), password: "fake-file-pass" }]));
 
 export default defineCheck({
   empty: scene(scenarios.empty),
@@ -56,4 +72,7 @@ export default defineCheck({
   "settings-tab-prod-list-empty": scene(scenarios["prod-list-empty"], "settings"),
   "legacy-dev-lists": scene(scenarios["legacy-dev-lists"]),
   "settings-tab-legacy-dev-lists": scene(scenarios["legacy-dev-lists"], "settings"),
+  "settings-tab-export": scene(scenarios["prod-running"], "settings"),
+  "settings-tab-import-preview": scene(scenarios["prod-running"], "settings", IMPORT_PREVIEW),
+  "settings-tab-import-error": scene(scenarios["prod-running"], "settings", IMPORT_ERROR),
 });
