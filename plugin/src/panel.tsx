@@ -107,10 +107,12 @@ const tab = atom<string>("runnerTab", "run", { persist: "plugin" });
 /**
  * 설정 탭의 정보성 안내(조작 결과·문제 상태와 상관없이 늘 보이는 설명). 닫거나 처음 보인 뒤 7일이 지나면 숨긴다.
  * 기억 값(플러그인 저장소)의 열쇠는 안내 이름과 글의 해시라, 글이 바뀌면 다시 보인다. 설정 값은 넣지 않는다.
+ * needsSettings인 안내는 설정을 읽어야 그려지는 설정 폼 안에 있다.
  */
 const TIPS = {
   sameValues: { close: "설정 값 설명 닫기", text: "Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다." },
   prodPurpose: {
+    needsSettings: true,
     close: "운영 DB 접속 설명 닫기",
     text: "운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.",
   },
@@ -512,10 +514,9 @@ export function tipKey(id: string, text: string): string {
 
 const keyOfTip = (id: TipId) => tipKey(id, TIPS[id].text);
 
-/** 지금 그릴 수 있는 안내. 안내를 그리는 쪽(Tip)과 처음 보인 때를 남기는 쪽이 함께 써서, 그리지 않은 안내는 7일을 세지 않는다. */
 function drawableTips(): TipId[] {
   if (tabOf(read(tab)) !== "settings" || read(snapshot) === null) return [];
-  return read(forms) === null ? ["sameValues", "transfer"] : ["sameValues", "prodPurpose", "transfer"];
+  return (Object.keys(TIPS) as TipId[]).filter((id) => read(forms) !== null || !("needsSettings" in TIPS[id]));
 }
 
 function keepCurrentTipsSeen(): void {
