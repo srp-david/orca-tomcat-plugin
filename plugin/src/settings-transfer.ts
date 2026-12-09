@@ -182,14 +182,14 @@ export function parseImport(raw: string): ParsedImport {
 export type ImportChange = "added" | "changed" | "same" | "removed";
 export type ImportRow = { name: string; change: ImportChange; dropsPassword: boolean };
 
-export function diffImport(current: string, incoming: readonly ProdEntry[], saved: ReadonlySet<string>): ImportRow[] {
+export function diffImport(current: string, incoming: readonly ProdEntry[], namesWithSavedPassword: ReadonlySet<string>): ImportRow[] {
   const before = prodTargets(current);
   const names = new Set(incoming.map(({ name }) => name));
   const rows = incoming.map(({ name, ...rest }): ImportRow => {
     const target = before.get(name);
     const change: ImportChange = target === undefined ? "added" : target === targetOf(rest) ? "same" : "changed";
-    return { name, change, dropsPassword: change === "changed" && saved.has(name) };
+    return { name, change, dropsPassword: change === "changed" && namesWithSavedPassword.has(name) };
   });
-  const removed = [...before.keys()].filter((name) => !names.has(name)).map((name): ImportRow => ({ name, change: "removed", dropsPassword: saved.has(name) }));
+  const removed = [...before.keys()].filter((name) => !names.has(name)).map((name): ImportRow => ({ name, change: "removed", dropsPassword: namesWithSavedPassword.has(name) }));
   return [...rows, ...removed];
 }
