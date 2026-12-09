@@ -332,7 +332,7 @@ export function setup(ctx: PanelContext): () => void {
     settings.onDidChange(() => void loadSettings()),
   );
   restoreImport();
-  if (read(tab) === "settings") noteTipsSeen();
+  if (read(tab) === "settings") keepCurrentTipsSeen();
   // 패널을 (다시) 열면 지난 명령의 안내는 지운 상태로 받는다.
   void load("runner.snapshot", { opened: true });
   void loadSettings();
@@ -512,7 +512,7 @@ function tipKey(id: TipId): string {
   return `${id}:${hash.toString(16).padStart(8, "0")}`;
 }
 
-function noteTipsSeen(): void {
+function keepCurrentTipsSeen(): void {
   const before = read(tipMemory);
   const now = Date.now();
   const next = Object.fromEntries((Object.keys(TIPS) as TipId[]).map((id) => [tipKey(id), before[tipKey(id)] ?? { firstSeen: now }]));
@@ -540,7 +540,7 @@ function Tip({ id }: { id: TipId }) {
 
 function showTab(value: TabKey): void {
   set(tab, value);
-  if (value === "settings") noteTipsSeen();
+  if (value === "settings") keepCurrentTipsSeen();
 }
 
 function notifyTransfer(notice: TransferNotice | null): void {
