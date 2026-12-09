@@ -130,7 +130,7 @@ function expectedProcess(home: string, state: InstanceState): ExpectedProcess {
   const paths = instancePaths(home, state.id);
   return {
     pid: state.pid,
-    javaExe: readLaunchRecord(paths)?.javaExe ?? javaExe(loadToolPaths(home, state.erpType).jdk8Home),
+    javaExe: readLaunchRecord(paths)?.javaExe ?? javaExe(loadToolPaths(home, state.erpType, process.env, state.workspacePath).jdk8Home),
     instanceUuid: state.instanceUuid,
     catalinaBase: paths.dir,
     shutdownPort: state.ports.shutdown,
@@ -230,7 +230,7 @@ function prepareStart(runtime: Runtime, options: StartOptions): PreparedStart {
   const workspace = detectWorkspace(options.workspace);
   const explicit = options.contextXml === null ? null : path.resolve(options.contextXml);
   const contextXml = resolveContextXml(workspace.path, explicit);
-  const config = loadConfig(runtime.home, workspace.erpType);
+  const config = loadConfig(runtime.home, workspace.erpType, process.env, workspace.path);
   if (options.allowProd && config.prodDatabases.length === 0) {
     throw new OtrError(
       "CONFIG_MISSING",
@@ -690,7 +690,7 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
   }
   // sync에는 운영 허용 인자가 없다. 운영 인스턴스에는 언제나 막는다.
   assertNotProdWithout(recorded, false, "동기화");
-  const setup = readSetup(runtime.home, workspace.erpType);
+  const setup = readSetup(runtime.home, workspace.erpType, process.env, workspace.path);
   const allowlist = requireAllowlist(setup);
   const prodFingerprints = requireProdFingerprints(setup);
   return withInstanceLock(runtime.home, workspace.id, async () => {
@@ -920,7 +920,7 @@ function allowlistLabel(home: string, source: Allowlist["source"]): string {
  */
 export function doctor(runtime: Runtime, options: { workspace: string }): Result<DoctorData> {
   const workspace = detectWorkspace(options.workspace);
-  const setup = readSetup(runtime.home, workspace.erpType);
+  const setup = readSetup(runtime.home, workspace.erpType, process.env, workspace.path);
   const environment = environmentOf(setup);
   let allowlist: Allowlist;
   let contextXml: string;

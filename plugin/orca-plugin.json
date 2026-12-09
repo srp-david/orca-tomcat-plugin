@@ -59,7 +59,7 @@
       {
         "key": "erp-gg.websquareHome",
         "title": "erp-gg · WebSquare 홈",
-        "description": "config\\websquare.xml이 있는 WebSquare 폴더의 절대 경로입니다. 자동 탐지하지 않으므로 지정해야 합니다. 비우면 config.json 값을 씁니다.",
+        "description": "config\\websquare.xml이 있는 WebSquare 폴더의 절대 경로입니다. 비우면 config.json 값, 그다음 자동 탐지입니다(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
         "type": "string",
         "default": ""
       },
@@ -103,7 +103,7 @@
       {
         "key": "erp-ggfac.websquareHome",
         "title": "erp-ggfac · WebSquare 홈",
-        "description": "config\\websquare.xml이 있는 WebSquare 폴더의 절대 경로입니다. 자동 탐지하지 않으므로 지정해야 합니다.",
+        "description": "config\\websquare.xml이 있는 WebSquare 폴더의 절대 경로입니다. 비우면 자동 탐지합니다(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
         "type": "string",
         "default": ""
       },

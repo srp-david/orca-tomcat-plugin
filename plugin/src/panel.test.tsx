@@ -361,10 +361,30 @@ describe("실행 환경 점검 (설정 탭)", () => {
     assertClean(view);
   });
 
-  test("경로 안내는 자동 탐지를 약속하지 않는다(WebSquare는 탐지하지 않는다)", async () => {
-    const { view } = await showSettings(scenarios["env-needs-setting"]);
-    assert.equal(shows(view, /자동 탐지합니다/), false);
-    assert.equal(view.find({ type: "Field", label: "WebSquare 홈" })?.props.description, "자동 탐지하지 않음");
+  const hintOf = (shown: TestPanel, label: string) => shown.find({ type: "Field", label })?.props.description;
+
+  test("경로 칸이 비었으면 그 작업트리의 자동 탐지 결과와 출처를 칸 설명으로 보인다", async () => {
+    const { view } = await showSettings(scenarios["websquare-detected"]);
+    await expand(view, "실행 경로");
+    assert.equal(hintOf(view, "WebSquare 홈"), "자동 탐지: C:\\example\\websquare_home (출처: .run/WEB.run.xml)");
+    assert.equal(hintOf(view, "Tomcat 7 홈"), "자동 탐지: C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0");
+    assert.equal(hintOf(view, "JDK 17 홈 (Gradle)"), "비우면 자동 탐지 (.jdks, jdk-17*)", "설정 값을 쓰는 칸은 탐지 방법을 보인다");
+    await view.type({ label: "erp-gg WebSquare 홈" }, "C:\\example\\mine");
+    assert.equal(hintOf(view, "WebSquare 홈"), "비우면 자동 탐지 (.run/WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수)", "사람이 입력하면 그 값이 우선이다");
+    assertClean(view);
+  });
+
+  test("자동 탐지에 실패하면 이유와 절대 경로 입력 안내를, 점검 결과가 없으면 탐지 방법을 보인다", async () => {
+    const failed = await showSettings(scenarios["env-needs-setting"]);
+    assert.equal(
+      hintOf(failed.view, "WebSquare 홈"),
+      "자동 탐지 실패: .run/WEB.run.xml에 -DWEBSQUARE_HOME이 없고 WEBSQUARE_HOME 환경 변수도 없습니다. 절대 경로를 입력하세요",
+    );
+    assert.equal(shows(failed.view, /자동 탐지합니다/), false);
+    await failed.view.unmount();
+    const { view } = await showSettings(scenarios.empty);
+    await expand(view, "실행 경로");
+    assert.equal(hintOf(view, "WebSquare 홈"), "비우면 자동 탐지 (.run/WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수)");
   });
 
   test("허용 목록이 두 곳에 있으면 config.json 목록을 쓰지 않는다고 알린다", async () => {
@@ -1161,7 +1181,8 @@ describe("탭 3개와 설정 탭 편집", () => {
     assert.equal(valueOfLabel(view, "개발 DB 허용 목록"), SETTINGS["erp-gg.devDatabases"]);
     assert.equal(valueOfLabel(view, "운영 DB 접속"), STRIPPED);
     assert.equal(JSON.stringify(view.tree()).includes("fake-legacy-pass"), false);
-    assert.match(String(view.find({ type: "Field", label: "JDK 8 홈" })?.props.description), /비우면 자동 탐지/);
+    assert.equal(view.find({ type: "Field", label: "JDK 8 홈" })?.props.description, "자동 탐지: C:\\Program Files\\Java\\jdk1.8.0_202", "빈 칸에는 자동 탐지 결과를 보인다");
+    assert.match(String(view.find({ type: "Field", label: "Tomcat 7 홈" })?.props.description), /비우면 자동 탐지/, "값이 있는 칸은 탐지 방법을 보인다");
     assert.ok(view.find({ type: "Text", text: "erp-gg 고친 칸 없음" }));
     assert.equal(view.find({ role: "button", text: "저장" })?.disabled, true, "바꾼 것이 없으면 저장할 수 없다");
     assertClean(view);

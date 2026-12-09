@@ -205,3 +205,117 @@ test("release 조회가 권한 오류로 실패하면 그 후보만 버전 미�
   assert.deepEqual([found.source, found.ok, found.candidates], ["none", false, [jdk]]);
   assert.match(found.detail, /버전을 확인하지 못해/);
 });
+
+/** IntelliJ가 공유 실행 설정으로 저장하는 모양. vmArgs는 XML 속성값으로 이스케이프해 넣는다. */
+function runConfig(workspace: string, vmArgs: string | null, extra = ""): void {
+  fs.mkdirSync(path.join(workspace, ".run"), { recursive: true });
+  const escaped = vmArgs?.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+  fs.writeFileSync(
+    path.join(workspace, ".run", "WEB.run.xml"),
+    `<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="WEB" type="#com.intellij.j2ee.web.tomcat.TomcatRunConfigurationFactory" factoryName="Local">
+${escaped === undefined ? "" : `    <option name="COMMON_VM_ARGUMENTS" value="${escaped}" />\n`}    <option name="UPDATE_ON_FRAME_DEACTIVATION" value="true" />
+${extra}  </configuration>
+</component>
+`,
+  );
+}
+
+/** 빈 탐지 위치와 작업트리 하나 */
+function websquareCase(name: string): { env: Record<string, string>; workspace: string; userHome: string; root: string } {
+  const { env, userHome } = machine(name);
+  const root = path.join(tmp, name);
+  const workspace = path.join(root, "erp-gg");
+  fs.mkdirSync(workspace, { recursive: true });
+  return { env, workspace, userHome, root };
+}
+
+const websquareOf = (env: Record<string, string>, workspace: string | null, config: Record<string, unknown> | null = null) =>
+  byKey(resolveToolPaths(env, config, null, workspace)).websquareHome!;
+
+test("WebSquare 홈은 작업트리 .run/WEB.run.xml의 -DWEBSQUARE_HOME에서 탐지하고 출처를 싣는다", () => {
+  const { env, workspace, root } = websquareCase("ws-found");
+  const home = install(path.join(root, "websquare home"), "websquare");
+  runConfig(workspace, `-Dgg.role=web "-DWEBSQUARE_HOME=${home}" -Dfile.encoding=UTF-8`);
+  const found = websquareOf(env, workspace);
+  assert.deepEqual([found.source, found.ok, found.path, found.origin, found.problem], ["detected", true, home, "run-config", undefined]);
+  assert.match(found.detail, /자동 탐지\(\.run\/WEB\.run\.xml\)/);
+
+  runConfig(workspace, `"-DWEBSQUARE_HOME=${home}"`, `    <option name="VM_PARAMETERS" value="-Xmx1g &quot;-DWEBSQUARE_HOME=${home}\\&quot;" />\n`);
+  assert.equal(websquareOf(env, workspace).path, home, "같은 값이 여러 번 있으면(끝 구분자만 달라도) 그 값이다");
+});
+
+test("WebSquare 홈 탐지는 $PROJECT_DIR$·$USER_HOME$ 매크로를 풀고, 풀 수 없는 매크로는 실패로 본다", () => {
+  const { env, workspace, userHome } = websquareCase("ws-macro");
+  const inProject = install(path.join(workspace, "websquare_home"), "websquare");
+  runConfig(workspace, "-DWEBSQUARE_HOME=$PROJECT_DIR$/websquare_home");
+  assert.deepEqual([websquareOf(env, workspace).ok, websquareOf(env, workspace).path], [true, inProject]);
+
+  const inHome = install(path.join(userHome, "ws"), "websquare");
+  runConfig(workspace, "-DWEBSQUARE_HOME=$USER_HOME$\\ws");
+  assert.deepEqual([websquareOf(env, workspace).ok, websquareOf(env, workspace).path], [true, inHome]);
+
+  runConfig(workspace, "-DWEBSQUARE_HOME=$MODULE_DIR$\\ws");
+  const unresolved = websquareOf({ ...env, WEBSQUARE_HOME: inHome }, workspace);
+  assert.deepEqual(
+    [unresolved.source, unresolved.ok, unresolved.path, unresolved.origin, unresolved.problem],
+    ["none", false, "$MODULE_DIR$\\ws", "run-config", "unresolved-macro"],
+    "실행 설정에 값이 있으면 틀려도 환경 변수로 넘어가지 않는다",
+  );
+  assert.match(unresolved.detail, /풀 수 없는 IntelliJ 매크로가 있습니다. 플러그인 설정에서 지정하세요/);
+});
+
+test("실행 설정 파일이 없거나 속성이 없으면 WEBSQUARE_HOME 환경 변수를 보고, 그것도 없으면 실패한다", () => {
+  const { env, workspace, root } = websquareCase("ws-missing");
+  const missing = websquareOf(env, workspace);
+  assert.deepEqual([missing.source, missing.ok, missing.path, missing.origin, missing.problem], ["none", false, null, undefined, "no-run-config"]);
+  assert.match(missing.detail, /\.run\/WEB\.run\.xml이 없고 WEBSQUARE_HOME 환경 변수도 없습니다/);
+  assert.equal(websquareOf(env, null).problem, "no-run-config", "작업트리를 모르면 실행 설정을 보지 않는다");
+
+  runConfig(workspace, "-Dgg.role=web -DWEBSQUARE_HOME_OLD=C:\\x", `    <!-- <option name="X" value="-DWEBSQUARE_HOME=C:\\commented" /> -->\n`);
+  assert.equal(websquareOf(env, workspace).problem, "no-property", "주석과 이름만 비슷한 속성은 보지 않는다");
+
+  const home = install(path.join(root, "ws-env"), "websquare");
+  const fromEnv = websquareOf({ ...env, websquare_home: ` ${home} ` }, workspace);
+  assert.deepEqual([fromEnv.source, fromEnv.ok, fromEnv.path, fromEnv.origin], ["detected", true, home, "env"]);
+});
+
+test("탐지한 WebSquare 홈 폴더가 없거나 config/websquare.xml이 없으면 실패로 본다", () => {
+  const { env, workspace, root } = websquareCase("ws-invalid");
+  const gone = path.join(root, "gone");
+  runConfig(workspace, `-DWEBSQUARE_HOME=${gone}`);
+  const noFolder = websquareOf(env, workspace);
+  assert.deepEqual([noFolder.source, noFolder.ok, noFolder.path, noFolder.problem], ["none", false, gone, "folder-missing"]);
+  assert.match(noFolder.detail, /\.run\/WEB\.run\.xml의 값\(.*gone\): 폴더가 없습니다/);
+
+  const empty = path.join(root, "empty");
+  fs.mkdirSync(empty);
+  runConfig(workspace, `-DWEBSQUARE_HOME=${empty}`);
+  assert.equal(websquareOf(env, workspace).problem, "marker-missing");
+
+  runConfig(workspace, "-DWEBSQUARE_HOME=relative\\ws");
+  assert.equal(websquareOf(env, workspace).problem, "not-absolute");
+
+  const a = install(path.join(root, "a"), "websquare");
+  const b = install(path.join(root, "b"), "websquare");
+  runConfig(workspace, `-DWEBSQUARE_HOME=${a}`, `    <option name="VM_PARAMETERS" value="-DWEBSQUARE_HOME=${b}" />\n`);
+  const two = websquareOf(env, workspace);
+  assert.deepEqual([two.ok, two.problem, two.candidates], [false, "ambiguous", [a, b]], "값이 여럿이면 고르지 않는다");
+
+  fs.writeFileSync(path.join(workspace, ".run", "WEB.run.xml"), "<component><broken></component>");
+  const broken = websquareOf({ ...env, WEBSQUARE_HOME: a }, workspace);
+  assert.deepEqual([broken.ok, broken.origin, broken.problem], [false, "run-config", "unreadable"], "읽지 못하면 값이 있었는지 몰라 환경 변수로 넘어가지 않는다");
+});
+
+test("WebSquare 홈은 사람이 입력한 값(플러그인 설정·config.json)이 자동 탐지보다 우선이다", () => {
+  const { env, workspace, root } = websquareCase("ws-given");
+  const detected = install(path.join(root, "detected"), "websquare");
+  const fromConfig = install(path.join(root, "config"), "websquare");
+  const fromSetting = install(path.join(root, "setting"), "websquare");
+  runConfig(workspace, `-DWEBSQUARE_HOME=${detected}`);
+  const set = websquareOf({ ...env, OTR_WEBSQUARE_HOME: fromSetting }, workspace, { websquareHome: fromConfig });
+  assert.deepEqual([set.source, set.path, set.origin], ["setting", fromSetting, undefined]);
+  assert.deepEqual([websquareOf(env, workspace, { websquareHome: fromConfig }).source, websquareOf(env, workspace, { websquareHome: fromConfig }).path], ["config.json", fromConfig]);
+  const wrong = websquareOf({ ...env, OTR_WEBSQUARE_HOME: path.join(root, "nowhere") }, workspace);
+  assert.deepEqual([wrong.source, wrong.ok], ["setting", false], "입력한 값이 틀려도 탐지로 넘어가지 않는다");
+});

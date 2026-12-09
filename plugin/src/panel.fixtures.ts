@@ -105,8 +105,13 @@ export function prodSecretsOf(patch: Partial<Record<ErpType, ProdSecretsView>> =
 
 export const ENV_READY: EnvironmentView = {
   paths: [
-    { label: "Tomcat 7 홈", value: "C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0 · 자동 탐지", ok: true },
-    { label: "JDK 8 홈", value: "C:\\Program Files\\Java\\jdk1.8.0_202 · 자동 탐지", ok: true },
+    {
+      label: "Tomcat 7 홈",
+      value: "C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0 · 자동 탐지",
+      ok: true,
+      auto: "자동 탐지: C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0",
+    },
+    { label: "JDK 8 홈", value: "C:\\Program Files\\Java\\jdk1.8.0_202 · 자동 탐지", ok: true, auto: "자동 탐지: C:\\Program Files\\Java\\jdk1.8.0_202" },
     { label: "JDK 17 홈 (Gradle)", value: "C:\\tools\\jdk-17 · 플러그인 설정", ok: true },
     { label: "WebSquare 홈", value: "C:\\tools\\websquare · 플러그인 설정", ok: true },
   ],
@@ -120,13 +125,33 @@ export const ENV_NEEDS_SETTING: EnvironmentView = {
       label: "Tomcat 7 홈",
       value: "자동 탐지 후보 2개라 고르지 않았습니다: C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0, C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0.109",
       ok: false,
+      auto: "자동 탐지 후보 2개라 고르지 않았습니다: C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0, C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0.109. 절대 경로를 입력하세요",
     },
     ENV_READY.paths[1]!,
     ENV_READY.paths[2]!,
-    { label: "WebSquare 홈", value: "자동 탐지하지 않습니다", ok: false },
+    {
+      label: "WebSquare 홈",
+      value: "자동 탐지 실패: .run/WEB.run.xml에 -DWEBSQUARE_HOME이 없고 WEBSQUARE_HOME 환경 변수도 없습니다",
+      ok: false,
+      auto: "자동 탐지 실패: .run/WEB.run.xml에 -DWEBSQUARE_HOME이 없고 WEBSQUARE_HOME 환경 변수도 없습니다. 절대 경로를 입력하세요",
+    },
   ],
   allowlist: { label: "개발 DB 허용 목록", value: "없음 · 플러그인 설정에 입력하거나 팀에서 받은 allowed-dev-databases.json을(를) .orca-tomcat-runner 폴더에 넣으세요", ok: false },
   ignored: [],
+};
+
+/** WebSquare 홈을 작업트리 실행 설정에서 자동 탐지한 점검. 가짜 경로만 쓴다. */
+export const ENV_WEBSQUARE_DETECTED: EnvironmentView = {
+  ...ENV_READY,
+  paths: [
+    ...ENV_READY.paths.slice(0, 3),
+    {
+      label: "WebSquare 홈",
+      value: "C:\\example\\websquare_home · 자동 탐지(.run/WEB.run.xml)",
+      ok: true,
+      auto: "자동 탐지: C:\\example\\websquare_home (출처: .run/WEB.run.xml)",
+    },
+  ],
 };
 
 export function selectedOf(
@@ -337,6 +362,7 @@ export const scenarios = {
       ENV_NEEDS_SETTING,
     ),
   }),
+  "websquare-detected": snapshot({ active: erp(null), selected: selectedOf(erp(null), DEV_READY, ENV_WEBSQUARE_DETECTED) }),
   "prod-running": snapshot({
     active: erp(instance({ prodDatabase: true, db: "HYPERTEXERP · PROD ***:1521/prod1" })),
     prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["운영 조회 PROD ***:1521/prod1"], error: null } }),

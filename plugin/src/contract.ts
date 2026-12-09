@@ -165,14 +165,45 @@ export const TOOL_PATH_ENV: Readonly<Record<ToolKey, string>> = {
 export const PATH_SOURCES = ["setting", "config.json", "detected", "none"] as const;
 export type PathSource = (typeof PATH_SOURCES)[number];
 
+/**
+ * WebSquare 홈 자동 탐지의 출처. 작업트리의 IntelliJ 실행 설정(.run/WEB.run.xml의 -DWEBSQUARE_HOME) → WEBSQUARE_HOME 환경 변수 순서다.
+ * 앞 출처에 값이 있으면 틀려도 뒤로 넘어가지 않는다.
+ */
+export const DETECT_ORIGINS = ["run-config", "env"] as const;
+export type DetectOrigin = (typeof DETECT_ORIGINS)[number];
+/** 작업트리 기준으로 본 IntelliJ 실행 설정 파일 */
+export const WEBSQUARE_RUN_CONFIG = ".run/WEB.run.xml";
+export const WEBSQUARE_HOME_ENV = "WEBSQUARE_HOME";
+
+/**
+ * WebSquare 홈 자동 탐지 실패 이유. no-run-config·no-property는 두 출처 모두 값이 없을 때다.
+ * 나머지는 origin 출처에서 찾은 값을 쓸 수 없는 이유다.
+ */
+export const DETECT_PROBLEMS = [
+  "no-run-config",
+  "no-property",
+  "unreadable",
+  "ambiguous",
+  "unresolved-macro",
+  "not-absolute",
+  "folder-missing",
+  "marker-missing",
+] as const;
+export type DetectProblem = (typeof DETECT_PROBLEMS)[number];
+
 export interface ToolPathCheck {
   key: ToolKey;
+  /** 자동 탐지가 값을 찾았지만 쓸 수 없으면(ok false) 찾은 값을 싣는다. */
   path: string | null;
   source: PathSource;
   ok: boolean;
   detail: string;
   /** 자동 탐지가 둘 이상 찾아 고르지 않은 후보 */
   candidates: string[];
+  /** 작업트리 설정·환경 변수에서 탐지한 값의 출처(websquareHome). 이 키가 생기기 전의 CLI는 싣지 않는다. */
+  origin?: DetectOrigin;
+  /** websquareHome 자동 탐지 실패 이유 */
+  problem?: DetectProblem;
 }
 
 /** 플러그인 설정의 개발 DB 허용 목록. 한 줄에 `이름=host:port:SID`. 빈 값은 설정하지 않은 것이다. */
@@ -448,7 +479,9 @@ function isToolPathCheck(value: unknown): value is ToolPathCheck {
     (PATH_SOURCES as readonly unknown[]).includes(value.source) &&
     typeof value.ok === "boolean" &&
     typeof value.detail === "string" &&
-    isStringArray(value.candidates)
+    isStringArray(value.candidates) &&
+    (value.origin === undefined || (DETECT_ORIGINS as readonly unknown[]).includes(value.origin)) &&
+    (value.problem === undefined || (DETECT_PROBLEMS as readonly unknown[]).includes(value.problem))
   );
 }
 

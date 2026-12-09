@@ -1259,8 +1259,14 @@ const PATH_HINTS: Record<(typeof TOOL_KEYS)[number], string> = {
   tomcatHome: "비우면 자동 탐지 (Tomcat 7.*)",
   jdk8Home: "비우면 자동 탐지 (jdk1.8*)",
   gradleJdkHome: "비우면 자동 탐지 (.jdks, jdk-17*)",
-  websquareHome: "자동 탐지하지 않음",
+  websquareHome: "비우면 자동 탐지 (.run/WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수)",
 };
+
+/** 칸이 비었고 이 프로젝트 작업트리의 점검 결과가 있으면 자동 탐지 결과를, 아니면 탐지 방법을 보인다. */
+function pathHint(key: (typeof TOOL_KEYS)[number], draft: string, environment: EnvironmentView | null): string {
+  const auto = draft.trim() === "" ? environment?.paths[TOOL_KEYS.indexOf(key)]?.auto : undefined;
+  return auto ?? PATH_HINTS[key];
+}
 
 /** 운영 JNDI 이름 하나의 비밀번호 칸. 저장된 비밀번호는 다시 보이지 않고 저장 여부만 보인다. */
 function PasswordRow({ project, name, saved, edit, usable, busy }: { project: Project; name: string; saved: boolean; edit: string | null | undefined; usable: boolean; busy: boolean }) {
@@ -1449,6 +1455,7 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
   const stored = savedNames(baseline.prodDatabases, secrets);
   const names = prodNames(draft.prodDatabases);
   const found = problemsOf(state, project, form);
+  const environment = environmentFor(state, project);
   const pathErrors = TOOL_KEYS.filter((key) => errors[key] !== undefined).length;
   const pathCount = TOOL_KEYS.filter((key) => draft[key].trim() !== "").length;
   const devLines = draft.devDatabases.split(/\r?\n/).filter((line) => line.trim() !== "" && !line.trim().startsWith("#")).length;
@@ -1464,7 +1471,7 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
       >
         <Stack gap="sm">
           {TOOL_KEYS.map((key) => (
-            <Field key={key} label={TOOL_LABELS[key]} description={PATH_HINTS[key]} error={errors[key]}>
+            <Field key={key} label={TOOL_LABELS[key]} description={pathHint(key, draft[key], environment)} error={errors[key]}>
               <Input
                 label={`${project} ${TOOL_LABELS[key]}`}
                 labelHidden

@@ -12,7 +12,7 @@ import { locateCli } from "./adapter/cli-locator.ts";
 import { createRunnerClient } from "./adapter/runner-client.ts";
 import { SUCCESS_NOTICE_SECONDS, createActions, type Actions } from "./actions.ts";
 import { createMonitor, type Monitor } from "./monitor.ts";
-import type { DoctorEnvironment, InstanceState, ToolKey } from "./contract.ts";
+import type { DoctorEnvironment, InstanceState, ToolKey, ToolPathCheck } from "./contract.ts";
 import {
   CLI_MISMATCH,
   type ActionReply,
@@ -1610,7 +1610,7 @@ describe("DB 사전 진단", () => {
         { ...tomcat!, path: null, source: "none", ok: false, detail: leak, candidates: ["C:\\PF\\Tomcat 7.0", "C:\\PF\\Tomcat 7.0.109"] },
         { ...jdk8!, path: "relative", source: "config.json", ok: false, detail: leak },
         { ...jdk17!, path: null, source: "config.json", ok: false, detail: leak },
-        { ...websquare!, path: null, source: "none", ok: false, detail: leak },
+        { ...websquare!, path: "C:\\ws\\gone", source: "none", ok: false, detail: leak, origin: "run-config", problem: "folder-missing" },
       ],
     });
     const snapshot = await answer(h, 0, JSON.stringify(output));
@@ -1626,8 +1626,14 @@ describe("DB 사전 진단", () => {
       "자동 탐지 후보 2개라 고르지 않았습니다: C:\\PF\\Tomcat 7.0, C:\\PF\\Tomcat 7.0.109",
       "config.json 값을 쓸 수 없습니다(절대 경로가 아니거나 필수 파일이 없음): relative",
       "config.json에서 경로를 읽지 못했습니다(문자열이 아니거나 파일이 깨짐)",
-      "자동 탐지하지 않습니다",
+      "자동 탐지 실패: .run/WEB.run.xml의 값(C:\\ws\\gone): 폴더가 없습니다",
     ]);
+    assert.deepEqual(items.map(({ auto }) => auto), [
+      "자동 탐지 후보 2개라 고르지 않았습니다: C:\\PF\\Tomcat 7.0, C:\\PF\\Tomcat 7.0.109. 절대 경로를 입력하세요",
+      undefined,
+      undefined,
+      "자동 탐지 실패: .run/WEB.run.xml의 값(C:\\ws\\gone): 폴더가 없습니다. 절대 경로를 입력하세요",
+    ], "설정·config.json 값을 쓰면 자동 탐지 결과를 싣지 않는다");
     assert.equal(JSON.stringify(snapshot.selected).includes(leak), false);
 
     await h.worker.request("runner.refresh");
@@ -1640,6 +1646,41 @@ describe("DB 사전 진단", () => {
       "자동 탐지 후보의 release에서 버전을 확인하지 못해 고르지 않았습니다: C:\\jdks\\openjdk-17",
       "후보 하나는 여럿과 다른 사유다",
     );
+  });
+
+  test("WebSquare 홈 자동 탐지는 출처와 함께 보이고, 실패하면 이유와 입력 안내를 싣는다", async () => {
+    const h = harness();
+    const dir = oneErp(h);
+    await h.start();
+    await shown(h);
+    const [tomcat, jdk8, jdk17, websquare] = environment().paths;
+    const output = JSON.parse(doctorOk(dir));
+    output.data.environment = environment({
+      paths: [tomcat!, jdk8!, jdk17!, { ...websquare!, path: "C:\\example\\websquare_home", source: "detected", ok: true, origin: "run-config" }],
+    });
+    const found = reportOf(await answer(h, 0, JSON.stringify(output))).paths[3]!;
+    assert.deepEqual(found, {
+      label: "WebSquare 홈",
+      value: "C:\\example\\websquare_home · 자동 탐지(.run/WEB.run.xml)",
+      ok: true,
+      auto: "자동 탐지: C:\\example\\websquare_home (출처: .run/WEB.run.xml)",
+    });
+    const cases: [Partial<ToolPathCheck>, string][] = [
+      [{ path: null, problem: "no-run-config" }, "자동 탐지 실패: .run/WEB.run.xml이 없고 WEBSQUARE_HOME 환경 변수도 없습니다"],
+      [{ path: null, problem: "no-property" }, "자동 탐지 실패: .run/WEB.run.xml에 -DWEBSQUARE_HOME이 없고 WEBSQUARE_HOME 환경 변수도 없습니다"],
+      [{ path: "$MODULE_DIR$\\ws", origin: "run-config", problem: "unresolved-macro" }, "자동 탐지 실패: .run/WEB.run.xml의 값($MODULE_DIR$\\ws): 풀 수 없는 IntelliJ 매크로가 있습니다"],
+      [{ path: "C:\\example\\other", origin: "env", problem: "marker-missing" }, "자동 탐지 실패: WEBSQUARE_HOME 환경 변수의 값(C:\\example\\other): config\\websquare.xml이 없어 WebSquare 홈이 아닙니다"],
+      [
+        { path: null, origin: "run-config", problem: "ambiguous", candidates: ["C:\\example\\a", "C:\\example\\b"] },
+        "자동 탐지 실패: .run/WEB.run.xml의 -DWEBSQUARE_HOME 값이 여러 개라 고르지 않았습니다: C:\\example\\a, C:\\example\\b",
+      ],
+    ];
+    for (const [at, [patch, text]] of cases.entries()) {
+      await h.worker.request("runner.refresh");
+      output.data.environment = environment({ paths: [tomcat!, jdk8!, jdk17!, { ...websquare!, source: "none", ok: false, detail: "x", ...patch }] });
+      const failed = reportOf(await answer(h, at + 1, JSON.stringify(output))).paths[3]!;
+      assert.deepEqual([failed.value, failed.auto, failed.ok], [text, `${text}. 절대 경로를 입력하세요`, false], text);
+    }
   });
 
   test("DB 판정이 실패해도 error.details의 점검을 싣고, 모양이 틀리거나 없으면 싣지 않는다", async () => {

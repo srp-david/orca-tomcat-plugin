@@ -93,7 +93,8 @@ async function cliEnv(
   ...args: string[]
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   // Windows는 이름의 대소문자만 다른 변수 중 정렬상 앞선 것을 쓰므로 덮어쓸 이름은 먼저 지운다.
-  const replaced = new Set(["OTR_HOME", ...Object.keys(extra)].map((name) => name.toUpperCase()));
+  // 개발 PC의 WEBSQUARE_HOME이 WebSquare 홈 자동 탐지에 섞이지 않게 물려주지 않는다.
+  const replaced = new Set(["OTR_HOME", "WEBSQUARE_HOME", ...Object.keys(extra)].map((name) => name.toUpperCase()));
   const inherited = Object.entries(process.env).filter(([name]) => !replaced.has(name.toUpperCase()));
   const child = spawn(process.execPath, [path.join(root, "bin", "orca-tomcat-runner.mjs"), ...args], {
     env: { ...Object.fromEntries(inherited), OTR_HOME: otrHome, ...extra },
@@ -564,6 +565,35 @@ test("경로가 틀리거나 정해지지 않으면 doctor는 플러그인 설�
   const unset = await envelopeOf(otrHome, rest, "start", "--workspace", workspace, "--no-build");
   assert.ok(!unset.ok);
   assert.deepEqual([unset.error.code, unset.error.details?.key], ["CONFIG_MISSING", "websquareHome"]);
+  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
+});
+
+test("WebSquare 홈 설정이 비어 있으면 doctor·start가 작업트리 .run/WEB.run.xml에서 같은 값을 탐지해 쓴다", async () => {
+  const { otrHome } = teamMachine("team-ws-detect", TEAM_ALLOWLIST);
+  const workspace = fakeErp("team-ws-detect");
+  write(
+    path.join(workspace, ".run", "WEB.run.xml"),
+    `<component name="ProjectRunConfigurationManager"><configuration name="WEB"><option name="COMMON_VM_ARGUMENTS" value="-DWEBSQUARE_HOME=${tools("websquare")} -Dfile.encoding=UTF-8" /></configuration></component>`,
+  );
+  const { OTR_WEBSQUARE_HOME: _websquare, ...rest } = TOOL_SETTINGS;
+  const doctor = await envelopeOf(otrHome, rest, "doctor", "--workspace", workspace);
+  assert.ok(doctor.ok, JSON.stringify(doctor));
+  const websquare = (doctor.data as Required<DoctorData>).environment.paths[3]!;
+  assert.deepEqual([websquare.source, websquare.ok, websquare.path, websquare.origin], ["detected", true, tools("websquare"), "run-config"]);
+  assert.deepEqual(
+    (doctor.data as DoctorData).checks.find((check) => check.name === "websquareHome"),
+    { name: "websquareHome", ok: true, detail: `${tools("websquare")} (자동 탐지)` },
+  );
+
+  // 운영 목록 없이 --allow-prod를 주면 start는 경로를 모두 정한 뒤에 멈춘다. WebSquare 홈 때문에 막히지 않았다는 뜻이다.
+  const started = await envelopeOf(otrHome, rest, "start", "--workspace", workspace, "--no-build", "--allow-prod");
+  assert.ok(!started.ok);
+  assert.deepEqual([started.error.code, started.error.details?.kind], ["CONFIG_MISSING", "prod"], JSON.stringify(started.error));
+  fs.rmSync(path.join(workspace, ".run"), { recursive: true });
+  const unset = await envelopeOf(otrHome, rest, "start", "--workspace", workspace, "--no-build");
+  assert.ok(!unset.ok);
+  assert.deepEqual([unset.error.code, unset.error.details?.key], ["CONFIG_MISSING", "websquareHome"]);
+  assert.match(unset.error.message, /\.run\/WEB\.run\.xml이 없고 WEBSQUARE_HOME 환경 변수도 없습니다/);
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
 });
 

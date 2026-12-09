@@ -137,7 +137,7 @@ test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
   );
 });
 
-test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 탐지하는 경로는 비우면 자동 탐지한다고 알린다", async () => {
+test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 비우면 자동 탐지한다고 알린다", async () => {
   const { TOOL_KEYS } = await import("../plugin/src/contract.ts");
   const settings = manifest.contributes.settings as { key: string; title: string; description: string }[];
   for (const project of ["erp-gg", "erp-ggfac"]) {
@@ -145,7 +145,7 @@ test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 탐�
     assert.deepEqual(paths.map(({ key }) => key), TOOL_KEYS.map((key) => `${project}.${key}`));
     for (const { key, description, title } of paths) {
       assert.match(title, new RegExp(`^${project} · `), key);
-      if (!key.endsWith("websquareHome")) assert.match(description, /비우면 자동 탐지/, key);
+      assert.match(description, key.endsWith("websquareHome") ? /비우면 .*자동 탐지.*\.run\\WEB\.run\.xml의 -DWEBSQUARE_HOME/ : /비우면 자동 탐지/, key);
     }
   }
   const legacy = settings.filter(({ key }) => (TOOL_KEYS as readonly string[]).includes(key));

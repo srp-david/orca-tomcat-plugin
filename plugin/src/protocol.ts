@@ -110,8 +110,11 @@ export type DbPreflight = {
   warnings: string[];
 };
 
-/** doctor가 본 경로·허용 목록 한 줄. value는 worker가 구조화된 값으로 만든 글이다. */
-export type EnvironmentItem = { label: string; value: string; ok: boolean };
+/**
+ * doctor가 본 경로·허용 목록 한 줄. value는 worker가 구조화된 값으로 만든 글이다.
+ * auto는 경로를 자동 탐지로 정하려 했을 때(설정·config.json 값이 없음) 그 결과 글이다. 설정 칸이 비었을 때 칸 설명으로 보인다.
+ */
+export type EnvironmentItem = { label: string; value: string; ok: boolean; auto?: string };
 
 /** 패널에서 읽기만 하는 실행 환경 점검. 고치는 곳은 플러그인 설정과 팀 허용 목록 파일이다. */
 export type EnvironmentView = {

@@ -137,6 +137,11 @@ test("doctor의 environment는 네 경로를 정해진 순서로, 출처는 정�
   assert.equal(doctor({ ...validEnvironment(), paths: paths.toReversed() }), false);
   assert.equal(doctor({ ...validEnvironment(), paths: [{ ...paths[0], source: "guess" }, ...paths.slice(1)] }), false);
   assert.equal(doctor({ ...validEnvironment(), paths: [{ ...paths[0], path: null, candidates: ["C:\\a", 1] }, ...paths.slice(1)] }), false);
+  const websquare = (patch: Record<string, unknown>) => doctor({ ...validEnvironment(), paths: [...paths.slice(0, 3), { ...paths[3], ...patch }] });
+  assert.equal(websquare({ origin: "run-config" }), true, "자동 탐지 출처는 없어도 되고(이전 CLI) 있으면 정해진 값이다");
+  assert.equal(websquare({ ok: false, source: "none", origin: "env", problem: "folder-missing" }), true);
+  assert.equal(websquare({ origin: ".idea/workspace.xml" }), false);
+  assert.equal(websquare({ ok: false, source: "none", problem: "guess" }), false);
   const allowlist = validEnvironment().allowlist as Record<string, unknown>;
   for (const bad of [
     { source: "other.json" },

@@ -356,8 +356,11 @@ export function projectEnv(env: Env, erpType: ErpType): Env {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !scoped.has(name.toUpperCase())));
 }
 
-/** 경로·허용 목록·config.json이 틀려도 던지지 않는다. 판정은 쓰는 쪽이 한다. 프로젝트 표시가 작업트리와 다를 때만 던진다. */
-export function readSetup(home: string, erpType: ErpType, source: Env = process.env): Setup {
+/**
+ * 경로·허용 목록·config.json이 틀려도 던지지 않는다. 판정은 쓰는 쪽이 한다. 프로젝트 표시가 작업트리와 다를 때만 던진다.
+ * workspacePath는 WebSquare 홈을 탐지할 작업트리다. null이면 작업트리 실행 설정을 보지 않는다.
+ */
+export function readSetup(home: string, erpType: ErpType, source: Env = process.env, workspacePath: string | null = null): Setup {
   const env = projectEnv(source, erpType);
   // config.json은 erp-gg의 경로·목록이다. 다른 프로젝트는 읽지 않는다(경로는 자동 탐지로 시작한다).
   const config = erpType === LEGACY_PROJECT ? caught(() => readConfigFile(home)) : null;
@@ -366,7 +369,7 @@ export function readSetup(home: string, erpType: ErpType, source: Env = process.
   const allowlist = caught(() => loadAllowlist(home, env, raw, configError, erpType));
   return {
     configError,
-    paths: resolveToolPaths(env, raw, configError === null ? null : configError.message),
+    paths: resolveToolPaths(env, raw, configError === null ? null : configError.message, workspacePath),
     allowlist,
     allowlistSource: allowlist instanceof OtrError ? failedSource(home, env, raw, configError, erpType) : allowlist.source,
     prod: caught(() => loadProdAllowlist(env)),
@@ -424,12 +427,12 @@ export function requireProdFingerprints({ prodFingerprints }: Setup): ReadonlySe
   return prodFingerprints;
 }
 
-export function loadToolPaths(home: string, erpType: ErpType, env: Env = process.env): ToolPaths {
-  return requireToolPaths(readSetup(home, erpType, env));
+export function loadToolPaths(home: string, erpType: ErpType, env: Env = process.env, workspacePath: string | null = null): ToolPaths {
+  return requireToolPaths(readSetup(home, erpType, env, workspacePath));
 }
 
-export function loadConfig(home: string, erpType: ErpType, env: Env = process.env): Config {
-  const setup = readSetup(home, erpType, env);
+export function loadConfig(home: string, erpType: ErpType, env: Env = process.env, workspacePath: string | null = null): Config {
+  const setup = readSetup(home, erpType, env, workspacePath);
   const allowlist = requireAllowlist(setup);
   return {
     ...requireToolPaths(setup),

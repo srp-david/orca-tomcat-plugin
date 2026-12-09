@@ -46,6 +46,7 @@ export default defineCheck({
   "instances-tab-cleanup": scene(scenarios.cleanup, "instances"),
   "settings-tab": scene(scenarios["prod-running"], "settings"),
   "settings-tab-needs-setting": scene(scenarios["env-needs-setting"], "settings"),
+  "settings-tab-websquare-detected": scene(scenarios["websquare-detected"], "settings"),
   "settings-tab-keyring-unavailable": scene(scenarios["prod-keyring-unavailable"], "settings"),
   "multi-project-picker": scene(scenarios["multi-project"]),
   "multi-project-prod-blocked": scene(scenarios["multi-project-prod-blocked"]),
