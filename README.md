@@ -1,455 +1,175 @@
-# orca-tomcat-runner
+<h1 align="center">orca-tomcat-runner</h1>
 
-IntelliJ 없이 ERP 작업트리마다 따로 격리한 로컬 Tomcat 7을 빌드·기동·확인·중지하는 CLI와, 그 CLI를 Orca에서 다루는 로컬 dev 플러그인입니다.
+<p align="center">
+  <a href="https://github.com/srp-david/orca-tomcat-plugin/releases"><img src="https://img.shields.io/badge/Releases-GitHub-2563eb?style=flat-square&logo=github" alt="GitHub Releases" /></a>
+  <img src="https://img.shields.io/badge/OS-Windows-0078D6?style=flat-square" alt="Windows" />
+  <img src="https://img.shields.io/badge/Node.js-24%2B%20%C2%B7%20Zero%20Deps-339933?style=flat-square" alt="Node.js 24+ Zero Deps" />
+  <img src="https://img.shields.io/badge/ERP-erp--gg%20%C2%B7%20erp--ggfac%20%C2%B7%20erp--dcode-4f46e5?style=flat-square" alt="ERP Projects" />
+  <img src="https://img.shields.io/badge/Orca-Local%20Plugin-0ea5e9?style=flat-square" alt="Orca Local Plugin" />
+</p>
 
-## 무엇을 해 주나
+<h2 align="center">IntelliJ 없이, 작업트리마다 격리된 로컬 Tomcat 7.</h2>
 
-- **여러 ERP 프로젝트:** `erp-gg` · `erp-ggfac` · `erp-dcode` 세 프로젝트의 작업트리를 기동합니다. 경로·운영 접속·운영 비밀번호는 프로젝트마다 따로 둡니다(JNDI 이름은 같아도 운영 DB가 다르기 때문입니다). `erp-dcode`(S-Framework 1.0)는 인스턴스 복사본의 `web.xml`·`sfw_conf.xml` 경로만 치환해 원본 작업트리를 건드리지 않고 띄웁니다.
-- **작업트리별 격리 Tomcat:** 작업트리마다 `CATALINA_BASE`를 따로 만들고, Gradle 증분 빌드 결과와 webapp을 그 안에 복사해 Tomcat 7을 띄웁니다. 여러 작업트리를 동시에 띄워도 포트·로그·세션·WebSquare 홈이 섞이지 않습니다.
-- **원본 작업트리 무오염:** 원본 ERP 저장소의 추적 파일과 `META-INF/context.xml`은 건드리지 않습니다. Tomcat은 복사본만 봅니다.
-- **운영 DB 차단:** 기동 전에 작업트리 DB 설정(`context.xml`·`sfw_conf.xml`)을 모든 프로젝트의 운영 DB 접속과 대조해, 같은 DB가 있으면 JVM을 띄우지 않습니다. 그 밖의 DB(형식을 판정할 수 없는 접속 포함)는 개발 DB로 보고 띄우며 카드에 "개발 DB(운영 목록에 없음)"로 보입니다. 운영 데이터 조회 확인이 꼭 필요할 때만 플러그인 설정의 운영 접속으로 패널에서 두 번 확인하고 띄울 수 있습니다([운영 DB 조회 모드](#운영-db-조회-모드)). 작업트리 `context.xml`은 개발용 그대로 두고 고치지 않습니다.
-- **두 가지 쓰는 법:** 독립 CLI 런처 `orca-tomcat-runner`(1안, Node.js 24, 외부 런타임 의존성 0)와 Orca 로컬 dev 플러그인 `tomcat-runner`(3안)입니다. 플러그인은 CLI를 호출하는 얇은 UI입니다.
+<p align="center">
+  로컬 ERP(<code>erp-gg</code> · <code>erp-ggfac</code> · <code>erp-dcode</code>) 작업트리마다 독립된 <code>CATALINA_BASE</code>를 만들어 빌드·기동·동기화·중지를 한 번에 처리하는 무의존성 CLI와 Orca 플러그인입니다.<br />
+  원본 작업트리를 오염시키지 않고 여러 브랜치를 동시에 띄우며, 전 프로젝트 운영 DB 지문 가드로 실수 접속을 사전에 차단합니다.
+</p>
 
-![원본 작업트리, DB 가드, 인스턴스 폴더, Tomcat JVM의 관계](docs/images/instance-layout.svg)
+<h3 align="center">
+  <a href="#시작하기">빠른 시작</a> ·
+  <a href="#주요-기능">주요 기능</a> ·
+  <a href="#상세-문서">상세 문서</a> ·
+  <a href="https://github.com/srp-david/orca-tomcat-plugin/releases">릴리스 →</a>
+</h3>
 
-Tomcat 설치본(`CATALINA_HOME`)은 모든 인스턴스가 함께 쓰고, `CATALINA_BASE`는 `~/.orca-tomcat-runner/instances/<워크트리 해시 12자>/`에 작업트리마다 하나씩 둡니다. DB 접속 설정은 DB 가드를 통과한 것만 인스턴스에 들어갑니다.
+<p align="center">
+  <img src="docs/images/instance-layout.svg" alt="원본 작업트리, DB 가드, 인스턴스 폴더, Tomcat JVM의 관계" width="820" />
+</p>
 
-## 빠른 시작
+---
 
-Windows 기준입니다. Node.js 24 이상, JDK 8(Tomcat 실행), JDK 17(Gradle 실행), Tomcat 7 설치본, WebSquare 홈 폴더가 필요합니다. Orca 플러그인으로 쓰는 팀원은 [팀원 처음 설정](#팀원-처음-설정)부터 보세요. 아래는 CLI만 쓰는 순서입니다.
+## 주요 기능
 
-1. **설정 준비:** 플러그인 설정에 운영 DB 접속을 적어 두면 플러그인이 `~/.orca-tomcat-runner/prod-fingerprints.json`(운영 지문)을 남깁니다. **운영 접속이 하나도 없으면 운영 DB를 알아볼 기준이 없어 CLI 직접 `start`·`restart`·`sync`는 막힙니다**(`CONFIG_MISSING`, [DB 가드](#db-가드)). 경로가 자동으로 잡히지 않으면 `config.json`에 경로를 적습니다([설정](#설정)). `config.json`은 `erp-gg` 몫입니다. `erp-ggfac`·`erp-dcode`를 CLI로만 쓰려면 [프로젝트별 설정과 하위 호환](#프로젝트별-설정과-하위-호환)을 보세요.
-2. **점검:** 대상 작업트리에서 경로·운영 지문·DB 접속을 점검합니다. Tomcat은 띄우지 않습니다.
+<table>
+  <tr>
+    <td width="46%" valign="top">
+      <h3>Orca 4탭 패널 UI</h3>
+      <p>
+        Orca 사이드바 패널의 <strong>실행 · 인스턴스 · 설정 · 공유</strong> 4개 탭에서 기동, 빠른 동기화, 삭제된 작업트리 인스턴스 정리, 팀원 설정 공유까지 한 화면에 처리합니다.
+        <code>실행</code> 탭은 작업트리별 DB 사전 진단과 한국어 오류 가이드를 버튼 위에 바로 보여 주며, <code>설정</code> 탭의 운영 DB·고급 경로 구역은 문제가 없으면 깔끔하게 접혀 있습니다.
+      </p>
+      <p><a href="docs/cli-and-plugin.md#orca-플러그인-plugin">패널·동작 상세 보기 →</a></p>
+    </td>
+    <td width="54%" valign="middle">
+      <img src="docs/images/plugin-architecture.svg" alt="패널·상태바, worker 모듈, CLI, 인스턴스 상태의 관계" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="46%" valign="top">
+      <h3>3개 ERP 통합 &amp; 작업트리별 격리</h3>
+      <p>
+        <code>erp-gg</code> · <code>erp-ggfac</code>(S-Framework 3.1.0)와 <code>erp-dcode</code>(S-Framework 1.0)를 하나의 런처에서 지원합니다.
+        작업트리마다 <code>~/.orca-tomcat-runner/instances/&lt;해시 12자&gt;/</code>와 포트를 분리해 원본 Git 파일·<code>context.xml</code>을 건드리지 않고 여러 브랜치를 동시에 실행합니다.
+      </p>
+      <p><a href="docs/cli-and-plugin.md#지원-범위">프로젝트별 지원 범위 보기 →</a></p>
+    </td>
+    <td width="54%" valign="top">
+      <ul>
+        <li><strong>원본 무오염:</strong> 링크/정션 없이 복사 배포, 원본 <code>META-INF/context.xml</code> 불변</li>
+        <li><strong>포트 자동 격리:</strong> HTTP <code>18080~18179</code> · Shutdown <code>18500~18599</code> · JDWP <code>15005~15104</code> (모두 <code>127.0.0.1</code> 바인드)</li>
+        <li><strong><code>erp-dcode</code> 자동 치환:</strong> 인스턴스 복사본의 <code>web.xml</code>·<code>sfw_conf.xml</code> 7곳 경로만 치환하고 <code>log/</code> 폴더 생성</li>
+        <li><strong>QA 봇 지원:</strong> 3개 프로젝트 모두 로컬 QA에서 별도 승인 없이 자동 기동·종료</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="46%" valign="top">
+      <h3>운영 DB 자동 차단 + 2단계 조회 모드</h3>
+      <p>
+        기동 전 작업트리 DB 설정을 모든 프로젝트 운영 DB 지문(SHA-256 합집합)과 대조해 일치하면 JVM 기동 전에 <code>PROD_DB_BLOCKED</code>로 차단합니다.
+        운영 데이터 확인이 꼭 필요할 때만 OS 키링 보관함(<code>secrets:own</code>)과 패널 2단계 확인(60초)으로 임시 조회 모드를 켤 수 있으며, 모든 출력은 CLI·worker 2중 관문으로 마스킹합니다.
+      </p>
+      <p><a href="docs/security-and-prod-mode.md">보안·DB 가드·남은 위험 보기 →</a></p>
+    </td>
+    <td width="54%" valign="top">
+      <ul>
+        <li><strong>전 프로젝트 지문 가드:</strong> 다른 프로젝트 운영 DB를 가리켜도 차단, 지문 0건이면 CLI·에이전트 직접 기동 차단</li>
+        <li><strong>평문 비밀번호 0건:</strong> OS 키링(<code>prodPasswords.&lt;프로젝트&gt;</code>)에만 보관, 설정 파일·내보내기·출력 미포함</li>
+        <li><strong>일부만 운영 허용:</strong> 지정한 Resource만 운영으로 치환하고 나머지는 개발 DB 유지</li>
+        <li><strong>자동 정리:</strong> 중지·실패·재기동 전 인스턴스의 운영 <code>hypertexERP.xml</code> 즉시 삭제</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="46%" valign="top">
+      <h3>증분 빌드 &amp; 빠른 동기화</h3>
+      <p>
+        화면·JSP·XML·쿼리 등 <code>src/main/webapp</code> 파일만 수정했다면 <code>sync</code>로 실행 중인 JVM을 유지한 채 1~2초 만에 반영합니다.
+        Java 클래스나 JAR가 바뀐 경우에만 <code>restart</code>로 Gradle 증분 빌드 후 재기동하며, <code>upload/</code>·<code>doc/</code> 등 런타임 폴더는 <code>seed</code> 정책으로 보호합니다.
+      </p>
+      <p><a href="docs/cli-and-plugin.md#동기화와-다시-시작-sync--start-스테이징-정책">스테이징·기동 흐름 보기 →</a></p>
+    </td>
+    <td width="54%" valign="middle">
+      <img src="docs/images/start-flow.svg" alt="start 명령의 단계: DB 가드, 포트 할당, Gradle 빌드, 배포 복사, Tomcat 설정 작성, JVM 기동, 준비 확인" width="100%" />
+    </td>
+  </tr>
+</table>
 
-   ```text
-   node <이 저장소>/bin/orca-tomcat-runner.mjs doctor --workspace <erp-gg · erp-ggfac · erp-dcode 작업트리>
-   ```
+---
 
-3. **기동:** 빌드·복사·기동·준비 확인까지 한 번에 합니다. 끝나면 `http://127.0.0.1:<포트>/hypertexERP/` 주소를 알려 줍니다.
+## 시작하기
 
-   ```text
-   node <이 저장소>/bin/orca-tomcat-runner.mjs start --workspace <erp-gg · erp-ggfac · erp-dcode 작업트리>
-   ```
+> **준비물:** `Windows` · `Node.js 24+` · `JDK 8` (Tomcat) · `JDK 17` (Gradle) · `Tomcat 7` · `WebSquare 홈`
 
-4. **확인·중지:** `status`로 상태를 보고, `stop`으로 끕니다.
+### 1단계 · 저장소 받기 & Orca 로컬 플러그인 불러오기
 
-Node는 `node_modules` 아래의 TypeScript를 실행하지 않으므로 전역 설치 대신 이 저장소의 절대 경로로 실행합니다. 에이전트 도구에서 띄울 때는 먼저 [Windows Job Object와 `--foreground`](#windows-job-object와---foreground)를 읽어 주세요.
-
-## 팀원 처음 설정
-
-Orca 플러그인으로 쓰는 팀원 기준입니다. JSON을 손으로 만들 필요는 없습니다.
-
-1. **플러그인 설치:** 이 저장소를 받아 Orca에서 `plugin/`을 로컬 dev 플러그인으로 불러옵니다.
-2. **팀에서 받은 설정 넣기:**
-   - 팀에서 받은 `context.xml`을 각 프로젝트(`erp-gg`, `erp-ggfac`, `erp-dcode`) **메인 checkout**의 `src/main/webapp/META-INF/context.xml`에 넣습니다. 개발 DB를 가리키는 파일이어야 합니다.
-   - 운영 DB 접속을 프로젝트마다 적습니다. Tomcat 패널 **설정** 탭 위쪽에서 프로젝트를 고르고 "운영 DB 접속"을 펼쳐 `JNDI이름=host:port:SID|계정`을 한 줄에 하나씩 적은 뒤 비밀번호 칸에 비밀번호를 넣고 저장합니다([운영 DB 조회 모드](#운영-db-조회-모드)). 팀에서 내보낸 설정 파일을 받았으면 **공유** 탭의 **가져오기**에 붙여넣어 운영 접속을 한 번에 넣고, 설정 탭에서 비밀번호만 입력하면 됩니다([설정 내보내기·가져오기](#설정-내보내기가져오기-팀원-배포)). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이 됩니다(예전 개발 DB 허용 목록은 더 이상 쓰지 않습니다).
-3. **경로는 안 잡힐 때만 지정:** 실행 탭에서 그 프로젝트의 작업트리를 고르면 설정 탭의 "실행 경로 (고급)"이 경로마다 값과 출처를 보여 줍니다. 경로를 정하지 못하면 실행 탭 카드 위쪽에 안내와 「설정 열기」 버튼이 뜹니다. 그 경로만 설정 탭 "실행 경로 (고급)"에 절대 경로로 넣고 저장합니다. 빈 칸 아래에는 그 작업트리에서 자동 탐지한 경로와 출처(예: `자동 탐지: C:\example\websquare_home (출처: .run/WEB.run.xml)`) 또는 탐지하지 못한 이유가 보입니다. WebSquare 홈은 작업트리의 IntelliJ 실행 설정에서 찾으므로 보통 지정하지 않아도 됩니다.
-
-설정 탭의 값은 Orca 설정 → 플러그인 화면의 Tomcat Runner 설정(`erp-gg · …`, `erp-ggfac · …`, `erp-dcode · …` 칸)과 같은 값이라 어느 쪽에서 고쳐도 같습니다. 그 화면에는 프로젝트마다 운영 DB 접속 → 경로 4개(`erp-gg` 묶음 → `erp-ggfac` 묶음 → `erp-dcode` 묶음, 각 5칸) 다음에 `공통 · …`(상태 확인 간격, CLI 경로, Node.js 경로, 3칸) 순서로 **18칸**이 있습니다. Orca 매니페스트에는 칸을 묶는 속성이 없어 제목 앞머리와 순서로 묶어 보입니다. 운영 비밀번호만 Orca 암호화 보관함에 프로젝트별로 따로 둡니다([운영 DB 조회 모드](#운영-db-조회-모드)).
-
-각 프로젝트의 `.worktreeinclude`가 Orca로 새 작업트리를 만들 때 메인 checkout의 `context.xml`을 복사해 줍니다. **이 복사는 Orca로 만든 작업트리에서만 일어납니다.** IntelliJ나 `git worktree`로 만든 작업트리에는 `context.xml`을 직접 넣어야 합니다. 런처는 다른 checkout의 `context.xml`을 대신 쓰지 않습니다.
-
-## 명령
-
-```text
-node bin/orca-tomcat-runner.mjs <명령> [옵션]
-
-doctor   [--workspace <dir>] [--json]
-start    [--workspace <dir>] [--port <n>] [--debug [port]] [--no-build] [--allow-prod] [--instance <uuid|none>]
-         [--context-xml <file>] [--timeout <sec>] [--foreground] [--json]
-stop     [--workspace <dir> | --id <hash>] [--force] [--timeout <sec>] [--json]
-restart  [--workspace <dir>] [--no-build] [--allow-prod] [--instance <uuid>] [--json]
-status   [--workspace <dir> | --all] [--json]
-sync     [--workspace <dir>] [--json]
-remove   --id <hash> [--instance <uuid>] [--json]
+```powershell
+git clone https://github.com/srp-david/orca-tomcat-plugin.git
+orca plugin dev load .\orca-tomcat-plugin\plugin
 ```
 
-| 명령 | 하는 일 |
+### 2단계 · 개발용 `context.xml` 배치 & 운영 DB 목록 가져오기
+
+1. 각 프로젝트(`erp-gg` · `erp-ggfac` · `erp-dcode`) **메인 checkout**의 `src/main/webapp/META-INF/context.xml`에 팀의 개발용 `context.xml`을 넣습니다(Orca 새 작업트리 생성 시 `.worktreeinclude`로 자동 복사).
+2. Tomcat 패널 **공유** 탭 → **가져오기**에 팀에서 받은 운영 DB 접속 JSON을 붙여넣고 저장합니다(비밀번호는 포함되지 않음).
+3. 운영 조회 모드가 필요한 경우에만 **설정** 탭에서 프로젝트별 운영 비밀번호를 OS 키링 보관함에 입력합니다.
+
+### 3단계 · 작업트리 선택 후 기동
+
+1. Tomcat 패널 **실행** 탭에서 작업트리를 고르고 **기동**을 누릅니다.
+2. Tomcat 7 · JDK 8 · JDK 17 · WebSquare 홈(`.run/WEB.run.xml`)은 자동 탐지되며, 잡히지 않는 경로만 **설정** 탭의 **실행 경로 (고급)**에 절대 경로로 지정하면 됩니다.
+
+> [!NOTE]
+> **MSSQL 등 비-Oracle DB 주의:** 비-Oracle 접속(`MSSQL_TEST`, `DUZON_ACTION` 등)은 Oracle `host:port:SID` 운영 지문으로 차단되지 않으므로, 작업트리 `context.xml`·`sfw_conf.xml`은 반드시 개발용 접속만 유지하세요.
+>
+> 초기 설정 상세, `config.json`, 경로 자동 탐지 규칙과 CLI 단독 빠른 시작은 [초기 설정 및 공유 가이드](docs/getting-started.md)를 참고하세요.
+
+---
+
+## CLI 요약
+
+Orca 없이 터미널에서도 동일한 CLI를 직접 실행할 수 있습니다(`--json` 지원, 종료 코드 `0` 성공 / `1` 실패 / `2` 인자 오류).
+
+| 명령 | 역할 |
 |---|---|
-| `doctor` | 작업트리 종류, 경로 4개(값·출처·통과), 운영 지문(건수), `context.xml`, DB 가드(`erp-dcode`는 경로 치환 대상 메모리 사전 점검 포함)를 점검합니다. 운영 지문이 없어도 막지 않고 알립니다. Tomcat은 띄우지 않습니다. |
-| `start` | 빌드하고 인스턴스 폴더에 복사한 뒤 Tomcat을 띄우고 준비될 때까지 기다립니다. |
-| `stop` | 소유권을 확인한 뒤 Tomcat을 정상 종료합니다. `--id`로 워크트리가 지워진 인스턴스도 끌 수 있습니다. |
-| `restart` | 끄고 다시 `start`합니다. |
-| `status` | 현재 작업트리, 또는 `--all`로 모든 인스턴스의 상태를 보여 줍니다. |
-| `sync` | 인스턴스 폴더에 화면·JSP·쿼리 같은 webapp 파일만 다시 맞춥니다. JVM은 그대로 둡니다. |
-| `remove` | 작업트리가 지워지고 Tomcat이 중지된 인스턴스의 폴더 하나를 지웁니다([삭제된 작업트리 인스턴스 정리](#삭제된-작업트리-인스턴스-정리)). |
+| `doctor` | 작업트리 종류·경로 4개·운영 지문·`context.xml`·DB 가드 사전 점검 (Tomcat 미기동) |
+| `start` | DB 가드 확인 → Gradle 빌드 → 인스턴스 복사 → Tomcat 7 기동 및 준비 확인 |
+| `sync` | 실행 중인 JVM 유지한 채 `src/main/webapp` 화면·JSP·쿼리 파일만 빠르게 동기화 |
+| `restart` | 직전 포트·디버그·`--context-xml` 설정으로 중지 후 재빌드·재기동 |
+| `stop` | PID·실행경로·`-Dotr.instance`·리스너 소유권 검증 후 정상 종료 (`--id` 지원) |
+| `status` | 현재 작업트리 또는 `--all` 전체 인스턴스 상태 조회 |
+| `remove` | 작업트리가 삭제되고 중지된 인스턴스 폴더(`--id <hash>`) 안전 정리 |
 
-- `--workspace`를 생략하면 현재 폴더를 씁니다.
-- `start`는 빌드 300초와 준비 확인 120초(`--timeout`으로 변경)를 따로 잽니다. `--no-build`면 빌드를 건너뜁니다.
-- `--port`를 주지 않으면 HTTP 포트를 자동으로 고릅니다. 직전에 쓰던 포트가 비어 있으면 다시 씁니다. `--debug`는 JDWP를 켜고, 포트를 생략하면 자동으로 고릅니다.
-- `--context-xml`로 작업트리 밖의 `context.xml`을 명시할 수 있습니다. 명시하지 않으면 작업트리의 `src/main/webapp/META-INF/context.xml`만 씁니다.
-- `--json`은 stdout에 문서 하나만 내고 진행 문구는 stderr로 보냅니다. 종료 코드는 성공 0, 실패 1, 인자 오류 2입니다.
-- `--db-lists`(이전 플러그인은 `--split-settings`)는 Orca 플러그인이 `doctor`·`start`·`restart`·`sync`에 붙이는 호환 표시입니다. 동작은 바뀌지 않으므로 터미널에서는 쓸 필요가 없습니다.
-- `--instance`는 플러그인이 `restart`(확인한 인스턴스 UUID), 운영 `start`(확인 때 본 기록의 UUID, 없었으면 `none`), `remove`(정리를 확인한 인스턴스 UUID)에 붙여, 잠금 안의 기록이 그대로일 때만 실행하게 합니다. 바뀌었거나 재시작할 인스턴스가 그사이 이미 중지됐으면 끄거나 띄우거나 지우기 전에 `INSTANCE_CHANGED`로 멈춥니다.
-- `--allow-prod`는 패널에서 운영 기동을 확인했을 때 플러그인이 붙입니다. 운영 접속은 플러그인만 넘기므로 터미널에서 이 인자만 주면 `CONFIG_MISSING`으로 멈춥니다([운영 DB 조회 모드](#운영-db-조회-모드)).
-- 플러그인은 패널에서 누른 `start`·`restart`·`sync`마다 일회용 패널 표(`OTR_PANEL_LAUNCH`)를 붙여, 운영 지문이 비어 있을 때 패널 실행과 CLI 직접 실행을 구분합니다(팔레트 명령에는 붙이지 않음, [DB 가드](#db-가드)).
-
-### `start`가 하는 일
-
-![start 명령의 단계: DB 가드, 포트 할당, Gradle 빌드, 배포 복사, Tomcat 설정 작성, JVM 기동, 준비 확인](docs/images/start-flow.svg)
-
-각 단계의 `phase`는 `state.json`에 그대로 기록되므로 `status`와 플러그인이 진행 상황을 읽을 수 있습니다. DB 가드는 인스턴스 잠금을 잡기 전에 돌기 때문에, 막히면 포트도 잡지 않고 끝납니다.
-
-## 동기화와 다시 시작
-
-어느 쪽을 쓸지는 무엇을 바꿨는지로 정합니다.
-
-| 바꾼 것 | 쓸 명령 | 이유 |
-|---|---|---|
-| 화면·JSP·쿼리 등 `src/main/webapp` 파일 | `sync` | 실행 중인 JVM을 그대로 두고 파일만 맞춥니다. |
-| Java 클래스, jar | `restart` | JVM이 잡고 있는 클래스와 jar는 `sync`가 바꾸지 않습니다. |
-
-- `sync`는 한 번이라도 `start`한 작업트리에서만 됩니다. `src/main/webapp`을 맞추고, `WEB-INF/config/sfw_conf.xml`은 DB 가드로 다시 검사한 뒤 검사본을 배포합니다. `erp-dcode`는 `start`·`sync` 모두 경로를 치환한 `WEB-INF/web.xml`과 `WEB-INF/config/sfw_conf.xml`을 인스턴스 복사본에만 배포하며, 원본의 고정 경로가 치환본을 덮어쓰지 않도록 webapp 동기화(`syncWebapp`)에서 `WEB-INF/web.xml`도 건너뜁니다.
-- `restart`는 직전 포트·디버그·`--context-xml` 설정을 다시 씁니다. 새 설정이 DB 가드에 막히면 실행 중인 서버를 끄기 전에 멈춥니다. `--no-build`를 주지 않으면 빌드도 다시 합니다.
-
-`sync`(그리고 `start`의 webapp 복사)는 경로마다 정책을 다르게 적용합니다(`src/staging.ts`). 경로는 `src/main/webapp` 기준이며 대소문자를 가리지 않습니다.
-
-| 경로 | 정책 | 동작 |
-|---|---|---|
-| 아래에 없는 모든 파일 (`doc/template/` 포함) | source | 원본과 같게 맞추고, 원본에 없는 파일은 지웁니다. 수정 시각과 크기로 비교합니다. |
-| `upload/`, `doc/`, `ui/js/language/`, `WEB-INF/xfw/`, `WEB-INF/log/` | seed | 앱이 실행 중에 쓰는 곳입니다. 원본이 더 새로울 때만 덮어쓰고, 지우지 않습니다. |
-| `WEB-INF/classes/`, `WEB-INF/lib/`, `WEB-INF/config/sfw_conf.xml` (`erp-dcode`는 `WEB-INF/web.xml` 포함) | ignore | webapp 동기화가 다루지 않습니다. classes와 jar는 `start`·`restart`가, `sfw_conf.xml`(과 `erp-dcode`의 `web.xml`)은 검사·치환본으로 따로 배포합니다. |
-| `META-INF/context.xml` | 배포 안 함 | 복사하지 않습니다. DB 접속은 검사를 통과한 `Resource`만 인스턴스의 Context 설정에 넣습니다. |
-| 심볼릭 링크·정션 | 거부 | 복사본에 쓸 때 원본이 바뀌지 않도록, 원본 안에서 링크를 만나면 `STAGING_FAILED`로 멈춥니다. |
-
-`start`는 여기에 더해 `WEB-INF/classes`를 빌드 결과로 통째 교체하고 `work/`(JSP 캐시)를 비우며, jar는 `WEB-INF/lib`와 `libs/`에서 모읍니다(`servlet-api-2.4.jar` 제외).
-
-## 삭제된 작업트리 인스턴스 정리
-
-작업트리를 지워도 인스턴스 폴더(`~/.orca-tomcat-runner/instances/<id>/`, 보통 200~270MB)는 남습니다. 자동으로는 지우지 않고, 패널의 **정리** 버튼이나 `remove` 명령으로 하나씩 지웁니다.
-
-- **정리 대상:** 작업트리 폴더가 없고(패널의 "작업트리 없음") Tomcat이 중지된 인스턴스만입니다. 패널은 상태가 `stopped`·`stale`·`failed`이고 기록된 JVM이 살아 있지 않으며 작업 중이 아닌 기록을 정리 대상으로 봅니다. 실행 중·기동 중·확인 불가(`unknown`)이거나 작업트리가 남아 있는 인스턴스는 대상이 아닙니다.
-- **표시:** 정리 대상 행에 `정리 대상 · 용량` 배지가, 인스턴스 탭 제목 아래에 정리 대상 개수와 합계 용량이 나옵니다. 용량은 worker가 정리 대상 폴더만 링크(정션 포함)를 따라가지 않고 계산해 기록(UUID·갱신 시각)이 바뀔 때까지 재사용합니다. 계산 중에는 "용량 확인 중", 폴더가 링크이거나 내부 항목을 읽지 못하면 "용량 확인 불가"로 보이며(합계 제외), CLI `status`에는 용량을 싣지 않습니다.
-- **버튼 동작:** 행의 **정리**를 누르면 worker가 대상 여부를 다시 확인해 확인 토큰을 누른 패널에만 보냅니다(`runner.removeArmed`). 패널 안 확인 상자에서 **폴더 지우기**를 누른 뒤 3초 안에 **정말 지우기**를 한 번 더 눌러야 실행합니다(브라우저 확인 창 미사용). 토큰은 해당 패널에서 60초 안에 한 번만 쓸 수 있고, 토큰이 없거나 다른 패널에서 `runner.remove`를 부르면 CLI를 띄우지 않습니다.
-- **지우는 것:** 해당 인스턴스 폴더 하나(`app/`, `conf/`, `logs/`·`log/`, `state.json` 등)만 지웁니다. 작업트리, 다른 인스턴스, `OTR_HOME`의 설정·지문 파일(`config.json`·`prod-fingerprints.json` 등)은 건드리지 않습니다. 되돌릴 수 없으므로 필요한 로그는 먼저 옮기세요.
-- **CLI가 잠금 안에서 다시 보는 것:** `remove`는 인스턴스 잠금을 잡은 뒤(다른 명령이 쥐고 있으면 최대 10초 대기, 폴더는 새로 만들지 않아 이미 지워졌으면 `INSTANCE_NOT_FOUND`) 아래를 재검증하고 하나라도 어긋나면 지우지 않습니다.
-  - `--instance`와 기록의 UUID 일치(`INSTANCE_CHANGED`).
-  - 기록된 작업트리 경로 부재(`WORKSPACE_PRESENT`, 상대 경로·권한 오류로 확인 불가면 남아 있는 것으로 간주).
-  - 이 인스턴스의 JVM 부재(`ALREADY_RUNNING`, 프로세스 조회·소유권 확인 불가나 명령행을 읽을 수 없는 `java.exe`가 있으면 `OWNERSHIP_UNKNOWN`). 기록 상태·PID와 무관하게 `-Dotr.instance`를 단 `java.exe`가 있으면(PID 기록 전 기동 포함) 지우지 않습니다.
-  - 대상이 `OTR_HOME/instances/` 바로 아래의 정상 폴더인지(`UNSAFE_PATH`, `OTR_HOME`·`instances`·인스턴스 폴더가 링크/정션이거나 실제 경로·`state.json`의 `instanceDir`과 다르면 잠금 생성 전에도 거부).
-- **지우는 방법:** 먼저 같은 `instances/` 안의 숨은 이름(`.removing-<id>-<uuid>`)으로 이동합니다. 파일 잠금으로 이동하지 못하면 하나도 지우지 않고 `REMOVE_FAILED`로 끝납니다. 재시도마다 작업트리·경로 조건을 다시 보며, 이동 직후 작업트리가 다시 생겼으면 원위치로 되돌리고 취소합니다(`WORKSPACE_PRESENT`). 이동 뒤에는 내부 링크(정션 포함)를 따라가지 않고 링크 자체만 지우며 읽기 전용 파일도 정리합니다. 중간 실패 시 `REMOVE_FAILED`와 함께 남은 숨은 폴더 경로를 알리며, 패널과 `status`는 숨은 폴더를 인스턴스로 보지 않습니다.
-- **운영 DB 모드 인스턴스:** 운영으로 떴던 기록(`dbMode: "prod"`)도 조건이 맞으면 정리 대상입니다. 확인 상자에 운영 기록이라는 안내가 나오고, 폴더 안에 남은 운영 접속 설정(`conf/Catalina/localhost/hypertexERP.xml`)과 운영으로 뜬 동안의 로그도 함께 지워집니다.
-- **주의:** 작업트리가 빠진 외장·네트워크 드라이브에 있으면 그 드라이브가 연결되지 않은 동안 "없음"으로 보여 정리 대상이 될 수 있습니다. 지워지는 것은 인스턴스 사본뿐이고 다음 `start`가 다시 만들지만, 드라이브를 연결한 뒤 정리하세요.
-
-```text
-node <이 저장소>/bin/orca-tomcat-runner.mjs remove --id <hash> [--instance <uuid>]
+```powershell
+node <저장소>/bin/orca-tomcat-runner.mjs doctor --workspace <ERP 작업트리>
+node <저장소>/bin/orca-tomcat-runner.mjs start  --workspace <ERP 작업트리>
+node <저장소>/bin/orca-tomcat-runner.mjs sync   --workspace <ERP 작업트리>
 ```
 
-## 설정
+전체 옵션(`--port`, `--debug`, `--no-build`, `--foreground`, `--instance`, `--allow-prod` 등)과 Windows Job Object 주의사항은 [CLI 레퍼런스 및 플러그인 가이드](docs/cli-and-plugin.md)에서 확인하세요.
 
-설정은 성격에 따라 나눠 둡니다. 경로 4개·운영 접속·운영 비밀번호는 **프로젝트마다 따로** 둡니다. 실제 값은 이 저장소에 넣지 않습니다. 아래 폴더는 모두 `~/.orca-tomcat-runner/`(`OTR_HOME`으로 변경) 기준입니다.
+---
 
-| 설정 | 성격 | 두는 곳 |
-|---|---|---|
-| 운영 DB 접속 | 운영 DB 차단 기준이자 운영 조회 확인용. 프로젝트마다 적음 | 이름·호스트·계정은 패널 설정 탭(= 플러그인 설정 `<프로젝트>.prodDatabases`)에, 비밀번호는 Orca 암호화 보관함(OS 키링)의 `prodPasswords.<프로젝트>`에만 저장합니다(파일 미저장). 모든 프로젝트 접속의 지문 합집합은 `prod-fingerprints.json`에 남습니다 |
-| 경로 4개 | 사람·PC·프로젝트마다 다름 | 패널 설정 탭 "실행 경로 (고급)"(= 플러그인 설정 `<프로젝트>.tomcatHome` 등). `erp-gg`는 CLI만 쓰면 `config.json`. 비우면 자동 탐지 |
-| `context.xml` | 팀 공용. 저장소에 없음 | 작업트리의 `src/main/webapp/META-INF/context.xml` |
+## 상세 문서
 
-### 프로젝트별 설정과 하위 호환
-
-- **플러그인 설정 키:** `erp-gg.tomcatHome`처럼 `<프로젝트>.<칸>` 형식입니다. 프로젝트별 칸은 `prodDatabases`·`tomcatHome`·`jdk8Home`·`gradleJdkHome`·`websquareHome` 5개이며, 공통 3개(`pollIntervalSeconds`·`cliPath`·`nodePath`)를 더해 매니페스트에 **18칸**을 선언합니다(`devDatabases` 칸은 폐기). 패널 설정 탭은 위쪽에서 고른 프로젝트 칸만 보이고 저장도 그 프로젝트 몫만 합니다(기본 선택은 실행 탭의 작업트리 프로젝트).
-- **예전 전역 설정·보관함·개발 DB 목록 정리 (owner 결정 2026-12-09):**
-  - **전역 설정 칸 → `erp-gg.*`:** 다중 프로젝트 이전의 전역 칸(`tomcatHome`·`jdk8Home`·`gradleJdkHome`·`websquareHome`·`prodDatabases`, 매니페스트 비선언)은 `erp-gg` 몫입니다. worker가 설정을 읽을 때 `erp-gg` 칸이 비어 있으면 예전 값을 복사·재읽기 검증 뒤 예전 칸이 그대로일 때만 비웁니다(이미 같으면 예전 칸만 비움, 실패 시 다음 읽기에서 재시도). 둘 다 값이 다르면 `erp-gg` 칸을 쓰고 설정 탭에 충돌을 알립니다. 예전 값을 가져오려면 `erp-gg` 칸을 비우고 저장합니다(**운영 DB 접속 칸을 비우면 저장된 `erp-gg` 운영 비밀번호도 지워지므로 재입력 필요**). 예전 운영 접속이 미이전·충돌 상태면 `erp-gg` 운영 기동을 막고 예전 값도 운영 지문 합집합에 넣습니다(형식 오류 시 모든 DB 정책 명령 차단).
-  - **예전 보관함 키 `prodPasswords` → `prodPasswords.erp-gg`:** 새 키에 사람이 저장한 이름은 유지하고 나머지만 복사본 표시와 함께 합친 뒤, 재읽기 검증과 예전 키 원문 확인을 거쳐 예전 키를 지우고 표시를 걷어 내며 `storage`의 `legacyVaultMigrated`에 완료 기록을 남깁니다(완료 후에는 예전 키를 다시 보지 않음). 완료 전 예전 키가 사라진 복사본은 삭제하고, 완료 기록을 읽지 못하거나 이전이 실패하거나 예전 운영 접속이 미이전·충돌 상태면 `erp-gg` 운영 기동과 비밀번호 저장을 막고 다음에 재시도합니다(다른 프로젝트는 영향 없음). 예전 키 내용이 깨져 있으면 그대로 두고 설정 탭에서 `erp-gg` 비밀번호를 재입력하면 됩니다.
-  - **폐기된 개발 DB 허용 목록:** 남은 `<프로젝트>.devDatabases`·`devDatabases` 설정 값은 worker가 읽을 때 화면 안내 없이 빈 문자열로 비웁니다(비우지 못하면 로그만 남기고 다음 읽기에서 재시도, 기동 판정 무관). `allowed-dev-databases.json`과 `config.json`의 `allowedDevDatabases`도 CLI가 기동 판정에 쓰지 않으며(`doctor` 경고로만 알림) 출력 호스트 가림에만 참고합니다(파일 자동 삭제 안 함).
-  - **남은 위험 (예전 값·보관함 이전, owner 결정 2026-12-09):**
-    - 복사본 표시 제거 쓰기와 완료 기록 쓰기가 동시에 실패하면 다음 읽기에서 복사본이 지워질 수 있습니다(`erp-gg` 운영 기동이 막히며 비밀번호 재입력으로 복구; 지운 비밀번호가 되살아나는 쪽으로는 실패하지 않음).
-    - Orca 설정·보관함에는 조건부 쓰기가 없어, 예전 값을 마지막으로 다시 읽은 뒤 비우기까지의 아주 짧은 사이 다른 화면이 예전 칸을 바꾸면 그 값은 사라질 수 있습니다(예전 칸은 설정 화면에 비노출).
-    - 업데이트 전 플러그인과 같은 보관함을 동시에 쓸 때만 생기는 두 경우(두 경우 모두 운영 기동 두 단계 확인은 그대로 거침):
-      1. **R10 · 완료 기록을 읽지 못한 채 예전 키가 사라진 경우:** 이전 도중 업데이트 전 플러그인이 예전 키를 지우고 원본 재읽기가 실패해 복사본이 남은 상태에서 다음 읽기에 완료 기록까지 읽지 못하면 복사본 비밀번호가 운영 기동에 쓰일 수 있습니다. 설정 탭에서 지우거나 재입력하면 바로잡힙니다.
-      2. **R11 · 완료 기록 쓰기만 실패한 경우:** 이전·예전 키 삭제·복사본 표시 제거가 끝난 뒤 완료 기록 쓰기만 실패한 상태에서, 설정 탭에서 비밀번호를 지운 뒤 업데이트 전 플러그인이 예전 키를 다시 만들면 지운 비밀번호가 다시 옮겨 들어올 수 있습니다. 설정 탭에서 다시 지우면 됩니다.
-- **`config.json`·`OTR_*` 환경 변수(하위 호환은 `erp-gg` 기준):**
-  - `config.json`(경로)은 `erp-gg`에만 씁니다. `erp-ggfac`·`erp-dcode`는 읽지 않으므로 경로는 그 프로젝트 설정 → 자동 탐지 순서입니다.
-  - worker는 대상 작업트리(또는 인스턴스) 프로젝트의 값만 `OTR_TOMCAT_HOME`·`OTR_JDK8_HOME`·`OTR_GRADLE_JDK_HOME`·`OTR_WEBSQUARE_HOME`(운영 기동이면 `OTR_PROD_DATABASES`)로 넘기고 `OTR_SETTINGS_PROJECT`에 그 프로젝트를 적습니다. CLI는 작업트리에서 판정한 프로젝트와 다르면 `CONFIG_INVALID`로 멈춥니다.
-  - `OTR_SETTINGS_PROJECT` 없이 터미널에서 `OTR_*`를 직접 주면 `erp-gg` 값으로 봅니다. `erp-ggfac`·`erp-dcode`를 CLI로만 쓰려면 `OTR_SETTINGS_PROJECT=erp-ggfac` 또는 `OTR_SETTINGS_PROJECT=erp-dcode`를 함께 지정하세요.
-  - 운영 지문(`OTR_PROD_FINGERPRINTS`, `prod-fingerprints.json`)은 **모든 프로젝트 운영 접속의 합집합**입니다. 한 프로젝트의 작업트리가 다른 프로젝트 운영 DB를 가리켜도 차단하며, 한 프로젝트라도 운영 접속 형식이 틀리면 모든 프로젝트의 DB 정책 명령을 막고 고칠 프로젝트를 알립니다.
-  - `start`·`restart`·`doctor`·`sync`의 `--db-lists` 호환 표시를 모르는 이전 CLI는 `INVALID_ARGUMENT`로, `erp-ggfac`·`erp-dcode`를 모르는 이전 CLI는 `UNSUPPORTED_YET`으로 거절하며 패널은 `cliPath` 갱신을 안내합니다.
-
-### 경로
-
-| 키 | 뜻 | 자동 탐지 위치 |
-|---|---|---|
-| `tomcatHome` | 함께 쓰는 Tomcat 7 설치본(`CATALINA_HOME`). `bin/bootstrap.jar`·`bin/tomcat-juli.jar`가 있어야 합니다. | `C:\Program Files\Apache Software Foundation\Tomcat 7.*` |
-| `jdk8Home` | Tomcat JVM을 띄울 JDK 8(`bin/java.exe`). | `C:\Program Files\Java\jdk1.8*` |
-| `gradleJdkHome` | Gradle wrapper를 실행할 JDK 17(`bin/java.exe`). | `~/.jdks/*17*`, `C:\Program Files\Eclipse Adoptium\jdk-17*`, `C:\Program Files\Java\jdk-17*` (폴더에 `release`가 있으면 `JAVA_VERSION`이 17인 것만) |
-| `websquareHome` | 원본 WebSquare 홈(`config/websquare.xml` 필요). `config/`·`license/`를 인스턴스마다 복사해 씁니다. | 대상 작업트리 `.run\WEB.run.xml`의 `-DWEBSQUARE_HOME` → `WEBSQUARE_HOME` 환경 변수 (아래 참고) |
-
-경로마다 아래 순서로 정합니다.
-
-1. **플러그인 설정(그 프로젝트 칸):** worker가 `OTR_TOMCAT_HOME`·`OTR_JDK8_HOME`·`OTR_GRADLE_JDK_HOME`·`OTR_WEBSQUARE_HOME` 자식 환경 변수로 CLI에 넘깁니다. 빈 값은 설정하지 않은 것입니다. 터미널에서 CLI를 쓸 때 같은 변수를 직접 줘도 됩니다([프로젝트별 설정과 하위 호환](#프로젝트별-설정과-하위-호환)).
-2. **`config.json`(`erp-gg`만):** 같은 이름의 키. 키가 없거나 빈 문자열일 때만 설정하지 않은 것으로 봅니다(`null` 같은 다른 값은 실패). `config.json`이 깨져 읽을 수 없으면 탐지로 넘어가지 않고 실패합니다.
-3. **자동 탐지:** 위 위치에서 필수 파일이 있는 폴더를 찾습니다. 정션·디렉터리 링크도 후보로 보고, 같은 설치를 가리키는 별칭은 하나로 칩니다. JDK 17은 `release`가 없으면 이름만으로, 있으면 `JAVA_VERSION`의 주 버전(`17.0.9`·`17-ea`는 17)으로 가립니다. `release`가 있는데 버전을 읽지 못하면 후보가 하나여도 고르지 않습니다.
-
-- 앞 순서에 값이 있으면 그 값이 틀려도 다음 순서로 넘어가지 않고 실패합니다. 잘못 넣은 경로 대신 다른 JDK·Tomcat이 조용히 쓰이지 않게 하려는 것입니다.
-- 자동 탐지 후보가 둘 이상이면 고르지 않습니다. `doctor`와 패널이 후보를 보여 주고, 설정에서 지정하라고 안내합니다.
-- **WebSquare 홈 자동 탐지:** 설치 폴더를 뒤지지 않고 대상 작업트리의 설정에서 찾습니다. `doctor`·`start`·`restart`가 같은 곳(`src/tool-paths.ts`)에서 탐지하고, 패널은 `doctor` 결과의 출처(`origin`)·실패 이유(`problem`)를 받아 보입니다.
-  1. 작업트리 `.run\WEB.run.xml`(IntelliJ 공유 실행 설정)의 속성값에 든 `-DWEBSQUARE_HOME=…`. 큰따옴표로 묶은 값도 읽고, 주석 안의 값은 보지 않습니다. `$PROJECT_DIR$`(작업트리)·`$USER_HOME$`(사용자 폴더) 매크로는 풀고, 다른 매크로가 남으면 실패입니다. 같은 값이 여러 번 있는 것은 괜찮고, 다른 값이 둘 이상이면 고르지 않습니다.
-  2. 실행 설정 파일이 없거나 `-DWEBSQUARE_HOME`이 없을 때만 `WEBSQUARE_HOME` 환경 변수.
-  - 찾은 값은 절대 경로이고, 폴더가 있고, `config\websquare.xml`이 있어야 씁니다. 실행 설정에 값이 있는데 쓸 수 없거나 파일을 읽지 못하면 환경 변수로 넘어가지 않고 실패합니다. `.idea\workspace.xml`은 보지 않습니다(ERP 저장소들은 `.run\WEB.run.xml`을 Git으로 공유합니다).
-- 경로를 정하지 못하면 `start`·`restart`는 `CONFIG_MISSING`(찾지 못함·후보 여럿) 또는 `CONFIG_INVALID`(값이 틀림)로 멈춥니다. 경로는 모두 절대 경로여야 합니다.
-
-### DB 가드
-
-개발 기동(`start`·`restart`·`sync`, `doctor`도 같은 판정)은 **운영 지문과 같은 DB만 막습니다.** 개발 DB 허용 목록은 없습니다.
-
-| 작업트리 DB 설정의 접속 | 일반(개발) 기동 | 패널의 운영 기동 |
-|---|---|---|
-| 운영 지문(모든 프로젝트 운영 접속)과 같은 Oracle `host:port:SID` | `PROD_DB_BLOCKED`로 막음 | 운영 접속에 같은 이름·대상으로 있는 `context.xml` Resource만 운영. 그 밖에 운영 DB를 가리키면 `PROD_DB_BLOCKED` |
-| 운영 지문과 다른 Oracle `host:port:SID` | 개발 DB로 띄움(`DEV ***:포트/sid`) | 운영 접속에 이름이 없는 Resource는 작업트리 값(개발) 그대로, 확인 화면·카드에 "FACTORY: 개발 DB 그대로"처럼 보임 |
-| 판정할 수 없는 형식(서비스 이름 `//host:port/svc`, TNS 기술자, `factory` 같은 속성, `ResourceLink`, DataSource가 아닌 Resource 등) | 그 안에서 운영 지문과 같은 `host:port:SID`(서비스 이름은 그대로와 첫 마디)가 보이면 막고, 아니면 경고하고 개발로 띄움(`DEV 판정 불가`) | 운영으로 바꿀 Resource가 이 형식이면 `URL_UNRECOGNIZED`로 막음 |
-| 운영 접속과 이름이 같은 Resource가 하나도 없음 | — | `CONFIG_INVALID`로 막음(운영으로 바뀌는 것이 없음) |
-
-- **운영 지문이 하나도 없을 때(모든 프로젝트 운영 접속 0건):** 운영 DB를 알아볼 기준이 없습니다. 패널에서 누른 기동·재시작·동기화는 "운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다" 경고를 보이고 띄웁니다. 명령 팔레트의 기동·재시작과 에이전트·CLI 직접 실행(QA 봇의 `node bin/orca-tomcat-runner.mjs start …` 등)은 `CONFIG_MISSING`(`details.kind: "prod"`)으로 막고 패널 설정 탭에 운영 DB 접속을 적으라고 안내합니다. `doctor`는 막지 않고 같은 경고를 보입니다.
-- **패널 실행과 CLI 직접 실행을 가르는 법:** worker가 실행마다 임의 값(32바이트)을 만들어 자식 환경 변수 `OTR_PANEL_LAUNCH`로만 넘기고, 그 값의 SHA-256 16진수 이름으로 `OTR_HOME/panel-launches/`에 빈 파일을 만듭니다. CLI는 값의 해시와 이름이 같은 파일을 지울 수 있을 때만(한 번) 패널 실행으로 봅니다. 자식이 끝나면 worker가 남은 파일을 지웁니다. 값은 worker 메모리와 자식 환경에만 있어 에이전트가 쉽게 흉내 내지 못합니다(같은 계정의 의도적 우회는 아래 남은 위험).
-- 지문을 읽지 못하거나(깨진 지문 파일, 갱신 중 표시, 형식 오류) 형식이 틀리면 판정하지 않고 `CONFIG_INVALID`로 막습니다(아래 [운영 DB 조회 모드](#운영-db-조회-모드)).
-- 이 판정은 기동 전 미리보기(패널의 사전 진단)와 실제 기동(CLI) 모두 같은 코드(`src/db-guard.ts`)가 합니다.
-- 개발 DB 호스트는 별도 목록 설정이 없으므로, CLI는 명령 대상 작업트리의 `context.xml`·`sfw_conf.xml`(과 `--context-xml` 파일)에서 읽히는 호스트(Oracle뿐 아니라 MSSQL JDBC URL의 `//authority`·`serverName`/`server` 속성 및 주석 처리된 Resource 포함)를 수집해 출력·오류·로그 발췌에서 가립니다. 남은 예전 개발 목록 파일·설정의 호스트도 가림에 계속 참고합니다.
-
-### `config.json` (CLI만 쓸 때, 선택)
-
-CLI만 쓰는 사람은 예전처럼 `config.json`에 경로를 둘 수 있습니다. 파일이 없어도 됩니다. 예전 `allowedDevDatabases` 키가 남아 있어도 쓰지 않습니다.
-
-```json
-{
-  "schemaVersion": 1,
-  "tomcatHome": "C:\\Program Files\\Apache Software Foundation\\Tomcat 7.0",
-  "jdk8Home": "C:\\Program Files\\Java\\<jdk1.8>",
-  "gradleJdkHome": "C:\\Users\\<user>\\.jdks\\<temurin-17>",
-  "websquareHome": "C:\\<path>\\websquare_home"
-}
-```
-
-인스턴스는 `~/.orca-tomcat-runner/instances/<워크트리 해시 12자>/`에 만들고 `state.json`에 상태를 기록합니다. shutdown 토큰은 그 폴더의 `conf/server.xml`과 `shutdown.secret`에만 있습니다.
-
-### 설정 내보내기·가져오기 (팀원 배포)
-
-팀원에게 프로젝트별 운영 DB 접속 목록을 나눠 줄 때 씁니다. Tomcat 패널 **공유** 탭(설정 탭 오른쪽)에 있습니다.
-
-- **넣는 것:** 운영 DB 접속 항목(JNDI 이름·호스트·포트·SID·계정)만 넣습니다. **운영 비밀번호와 경로 4개(Tomcat·JDK 8·JDK 17·WebSquare 홈)는 포함되지 않습니다.** 보관함의 비밀번호, 설정 글에 남은 예전 형식(`…|계정|비밀번호`)·주석 줄의 비밀번호, 주석 줄도 넣지 않습니다. 비밀번호는 각자 보관함에 두고, 경로는 PC마다 다르기 때문입니다.
-- **내보내기:** "내보낼 프로젝트"에서 전체 프로젝트 또는 프로젝트 하나를 고르고 **내보내기**를 누르면 Orca 저장 창이 열립니다. 저장된 값으로 만들고, 저장하지 않은 편집이 있으면 포함되지 않는다고 알립니다. 운영 접속이 없는 프로젝트는 빼고, 형식이 틀린 프로젝트는 이유(줄 번호)와 함께 뺍니다. 남는 것이 없으면 파일을 만들지 않습니다. 플러그인은 저장 경로를 알 수 없어 제안한 파일 이름(`tomcat-runner-settings-all.json`, `tomcat-runner-settings-<프로젝트>.json`)만 보입니다.
-- **내용 보기(메신저로 보내기):** Orca 패널 API에는 클립보드가 없어 「내용 복사」 대신 **내용 보기**를 둡니다. 누르면 「내보내기」가 저장하는 것과 글자 그대로 같은 내용이 패널 안 칸에 보이고, 칸을 눌러 모두 선택(Ctrl+A)해 복사하면 메신저로 붙여 보낼 수 있습니다. **내용 닫기**로 닫고, 보인 내용은 어디에도 기억하지 않습니다. 받은 쪽은 그 글을 그대로 가져오기에 붙여넣으면 됩니다.
-- **가져오기:** 받은 파일을 텍스트 편집기로 열어 내용을 모두 복사한 뒤 **가져오기**를 펼쳐 입력 칸에 붙여넣고 **미리보기**를 누릅니다. Orca 플러그인 패널 API에는 파일 열기 창이 없어(저장 창 `files.saveAs`만 있음) 붙여넣기로 가져옵니다.
-  - 미리보기는 프로젝트별로 JNDI 이름마다 **새로 생김·바뀜·그대로·지워짐**과, 저장하면 지워질 보관함 비밀번호를 보입니다. 미리보기만으로는 설정·보관함·운영 지문이 바뀌지 않습니다.
-  - 미리보기 안의 **확인하고 저장**을 눌러야 저장하고, **취소**로 닫을 수 있습니다. 저장은 설정 탭 저장과 같은 저장 토큰(그 패널에만 보냄)으로만 되므로 `orca plugin dev request`로 `runner.importSettings`를 불러도 저장되지 않습니다.
-  - 파일에 있는 프로젝트는 운영 접속 목록 전체를 파일의 목록으로 **바꿉니다**(합치지 않습니다). 그래서 지금 설정에만 있는 이름은 지워집니다. 파일에 없는 프로젝트와 경로 4개는 그대로입니다. 접속 대상(호스트·포트·SID·계정)이 같은 이름의 보관함 비밀번호는 남고, 대상이 바뀌거나 빠진 이름의 비밀번호는 지웁니다. 주석 줄은 남지 않습니다.
-  - worker가 붙여넣은 원문을 같은 규칙으로 다시 검사합니다. 미리보기 뒤 다른 화면에서 해당 프로젝트 운영 접속이 바뀌었거나 예전 비밀번호를 아직 옮기지 못한 프로젝트가 하나라도 있으면 저장하지 않습니다. 쓰는 도중 실패하면 일부만 저장됐을 수 있음을 프로젝트와 함께 알립니다. 모두 저장한 뒤 설정 재읽기에 실패하면 성공으로 알리지 않고 운영 지문이 아직 갱신되지 않았을 수 있음을 안내하므로 이때는 Orca를 다시 시작하세요.
-  - 저장 뒤에는 "운영 비밀번호는 각자 설정 탭에서 입력하세요"가 보이고, 비밀번호가 없는 운영 접속은 비밀번호 칸에 **없음**으로 보입니다. 운영 지문 파일은 가져온 접속을 포함한 모든 프로젝트의 합집합으로 다시 씁니다.
-  - **거절하는 내용:** 64 KiB(UTF-8) 초과(정규화 기준 포함), JSON 아님, `format`·`version` 불일치, 알 수 없는 프로젝트·필드, 비밀번호성 필드(`password`·`pwd`·`pw`·`secret`·`token`·`비밀번호`·`암호` 등, 대소문자·깊이 무관), 칸에 끼운 `|` 뒤 값(예전 형식 비밀번호), 운영 접속이 빈 프로젝트, 칸 형식 오류(운영 접속 줄과 같은 규칙), 같은 프로젝트 내 중복 JNDI 이름. 오류 안내에는 프로젝트·칸 이름·항목 번호만 싣고 값(호스트·계정·비밀번호)은 싣지 않으며, 거절한 내용은 저장소·설정·로그에 남기지 않습니다. 미리보기 중인 정규 JSON만 패널 재열기 복원용으로 임시 보관하며, 다시 열면 최신 설정으로 재검사하고 저장·취소·거절 시 비웁니다.
-- **파일 모양(형식 버전 1):**
-
-  ```json
-  {
-    "format": "orca-tomcat-runner.settings",
-    "version": 1,
-    "projects": {
-      "erp-gg": {
-        "prodDatabases": [
-          { "name": "HYPERTEXERP", "host": "prod-db.fake.example", "port": 1521, "sid": "PROD1", "username": "fake-u" }
-        ]
-      }
-    }
-  }
-  ```
-
-## 운영 DB 조회 모드
-
-운영 데이터가 화면에서 조회되는지 확인해야 할 때만 쓰는 모드입니다. **앱은 읽기 전용이 아닙니다.** 운영 DB로 띄운 화면에서 저장·삭제하거나 로그인하면 운영 데이터가 실제로 바뀝니다. 조회를 확인했으면 바로 중지하세요.
-
-1. Tomcat 패널의 **설정** 탭에서 프로젝트를 고르고 "운영 DB 접속"에 그 프로젝트의 운영 접속을 한 줄에 하나씩 20건 이하로 적습니다(Orca 설정의 `<프로젝트>.prodDatabases`와 같은 값입니다). 프로젝트마다 JNDI 이름이 같아도 운영 DB와 계정이 다르므로 섞어 적지 않습니다. 운영 기동은 고른 작업트리의 프로젝트 접속·비밀번호만 씁니다. CLI는 파일에서 운영 항목을 읽지 않습니다. 여기 적은 접속은 운영 조회 기동에 쓰일 뿐 아니라, 모든 프로젝트의 개발 기동에서 운영 DB를 막는 기준(운영 지문)이 됩니다.
-
-   ```text
-   # JNDI이름=host:port:SID|계정
-   HYPERTEXERP=<운영 호스트>:1521:<운영 SID>|<계정>
-   FACTORY=<운영 호스트>:1521:<운영 SID>|<계정>
-   ```
-
-   - 이름은 작업트리 `context.xml`의 Resource 이름과 같아야 합니다. 운영 접속에 이름이 없는 Resource는 운영 기동에서도 작업트리 값(개발 DB) 그대로 둡니다. 이름이 같은 Resource가 하나도 없으면 운영으로 바뀌는 것이 없어 `CONFIG_INVALID`로 막습니다.
-   - **비밀번호는 줄에 적지 않습니다.** 줄을 적으면 이름마다 비밀번호 칸(가려지는 입력 칸)이 생깁니다. 입력하고 저장하면 Orca 플러그인 암호화 보관함(`secrets`, OS 키링)의 그 프로젝트 키(`prodPasswords.<프로젝트>`)에 이름별로 저장되고, 패널에는 다시 보이지 않고 "저장됨" 여부만 보입니다. 바꾸려면 새 비밀번호를 입력하고, 지우려면 **지우기**를 누른 뒤 저장합니다. 목록에서 뺀 이름의 비밀번호는 저장할 때 보관함에서도 지웁니다. 비밀번호는 입력한 그대로(앞뒤 공백 포함) 보관하며 줄바꿈은 넣을 수 없습니다.
-   - 비밀번호가 없는 이름이 하나라도 있으면 운영 DB로 기동하지 않고, 설정 탭에 몇 건이 없는지 보입니다.
-   - **예전 형식에서 옮기기:** 설정에 예전 형식(`…|계정|비밀번호`)이 남아 있으면 플러그인이 처음 읽을 때 비밀번호를 보관함으로 옮기고 설정에서는 비밀번호 부분만 지웁니다. 주석 처리한 예전 줄의 비밀번호도 설정에서 지우지만 보관함으로 옮기지는 않습니다(주석 줄을 운영 접속으로 살리지 않습니다). 이름·호스트·포트·SID에 오타가 있어도 `이름=…:…|계정|비밀번호` 모양(첫 `|` 앞 접속 대상에 `:`가 있음)의 주석이면 같게 다룹니다(설정에서 지우고, 출력에서 가리고, 설정 탭에서 새로 적으면 거절합니다). `# 설명 | 메모`나 `# mode=manual | retry=2`처럼 이 모양이 아닌 설명 주석은 `|`가 있어도 그대로 둡니다. 옮기는 사이 다른 화면에서 운영 접속을 바꾸면 옛 글로 덮어쓰지 않고 바뀐 글로 다시 옮깁니다. 옮기지 못하면(보관함 쓰기 실패, 형식 오류 등) 설정의 비밀번호를 쓰지 않고 운영 기동을 막으며 이유를 설정 탭에 보입니다. 옮기지 못한 동안 설정 탭은 운영 접속 칸을 저장하지 않아 옮길 원본을 잃지 않습니다.
-   - 보관함의 비밀번호는 저장할 때의 접속 대상(호스트·포트·SID·계정)에 묶입니다. 이름이 같아도 대상이 바뀐 줄에는 붙지 않고 "없음"으로 보여 비밀번호를 다시 입력해야 합니다. 어느 화면에서든 형식이 맞는 목록에서 빠졌거나 대상이 바뀐 이름의 비밀번호는 보관함에서도 지웁니다. 목록 형식이 틀린 동안에는 지우지 않습니다.
-   - 비밀번호를 입력하는 동안 다른 화면에서 그 이름의 접속 대상이 바뀌면, 설정 탭은 그 이름의 비밀번호 입력(지우기 포함)을 버리고 다시 입력하라고 알립니다. 저장을 누른 뒤에 바뀌면 worker가 저장하지 않고 알립니다. 운영 접속 칸을 직접 고친 경우에는 바뀐 접속이 화면에 보이므로 입력을 그대로 둡니다. 예전 비밀번호를 아직 옮기지 못한 동안에는 운영 접속과 비밀번호를 저장하지 않습니다.
-   - 비밀번호에 줄바꿈(`\r`·`\n`·U+2028·U+2029)과 NUL 글자는 넣을 수 없습니다. CLI 운영 줄과 자식 환경 변수에 담을 수 없기 때문입니다.
-   - **보관함을 쓸 수 없는 PC:** Orca가 보관함 보호 상태를 `unavailable`(OS 키 저장소 없음 등)로 알리거나 상태를 확인하지 못하면, 운영 비밀번호를 저장하지 않고 설정에 남은 비밀번호도 쓰지 않습니다(평문으로 되돌아가지 않습니다). 운영 기동 버튼을 막고 이유를 설정 탭에 보입니다. 개발 기동은 그대로 됩니다.
-   - **남은 위험: 설정 탭 저장의 드문 경쟁·실패 상황(owner 결정 2026-12-09).** 아래 경우는 항목마다 적은 조건에서 생깁니다. 대부분 다른 화면의 동시 변경, 보관함·설정 쓰기 실패, 예전 비밀번호 옮기기 재시도가 겹칠 때입니다. owner가 받아들이기로 했습니다. 비밀번호가 다른 접속에 붙거나 화면·출력에 드러나는 경우는 없습니다.
-     1. 경로와 비밀번호를 함께 저장하는 사이(보관함 쓰기 도중) 다른 화면이 같은 경로를 바꾸면, 그 경로는 설정 탭의 값으로 덮어써집니다.
-     2. 보관함 정리(목록에서 뺀 이름의 비밀번호 삭제)가 실패한 뒤 같은 이름·같은 접속 대상을 다시 넣으면, 지우려던 예전 비밀번호를 다시 씁니다. 삭제 실패는 플러그인 로그에만 남습니다.
-     3. 보관함에 쓴 직후 설정을 다시 읽는 데 실패하면 보관함을 되돌리지 않고 저장 요청이 오류로 끝납니다. 비밀번호는 접속 대상에 묶여 있어 다른 접속에는 붙지 않습니다.
-     4. 예전 비밀번호를 옮기는 도중 같은 이름의 접속이 원래 접속으로 돌아오면, 그 접속에 이미 있던 보관값이 지워져 "없음"이 되고 운영 기동이 막힙니다. 다시 입력하면 됩니다.
-     5. 다른 화면이 예전 형식 비밀번호를 줄에 적은 직후, 플러그인이 그 변경을 읽기 전에 설정 탭에서 운영 접속 칸을 저장하면 그 비밀번호는 보관함으로 옮겨지지 않고 사라집니다. 비밀번호 칸에 다시 입력하면 됩니다.
-     6. 고치던 경로를 다른 화면이 바꾼 뒤 직접 처음 값으로 되돌리면, 칸에는 처음 값이 보이지만 실제 설정은 다른 화면의 값입니다. 패널을 다시 열면 맞춰집니다.
-     7. 운영 접속 칸에서 호스트 등을 고치는 동안에는 새 접속에 비밀번호가 없어도 "저장됨"과 **지우기**가 보입니다. 저장하면 대상이 바뀐 이름은 "없음"이 됩니다.
-     8. 예전 값 충돌을 풀려고 `erp-gg` 운영 DB 접속 칸을 비우고 저장하면 그 프로젝트의 저장된 운영 비밀번호가 지워져 다시 입력해야 합니다.
-     9. 가져오기 미리보기를 기억한 패널을 다시 열 때 첫 설정 읽기가 실패하면, 기억된 값의 정리가 설정을 읽을 때까지 미뤄집니다. 이 판 이전의 개발 중 형식으로 기억된 값이 있었다면 그때까지 저장소에 남습니다(worker로 새로 보내지는 않습니다).
-     10. 패널이 설정을 한 번 읽은 뒤 다시 읽기에 실패하면, 지난 설정 기준의 가져오기 미리보기와 **확인하고 저장**이 그대로 눌립니다. 실제 저장은 worker가 지금 설정과 다르면 충돌로 거절하므로 잘못 저장되지는 않습니다. 거절 안내를 받으면 **미리보기**를 다시 누릅니다.
-2. 작업트리 `context.xml`은 늘 개발용 그대로 둡니다. 바꿔 넣지 않습니다.
-3. 패널에서 **운영 DB로 기동**을 누르면 확인 화면에 운영으로 바꿀 Resource가 `HYPERTEXERP PROD ***:포트/sid`처럼 호스트·계정·비밀번호 없이 한 줄씩, 그 아래 작업트리 값 그대로 둘 Resource가 `FACTORY: 개발 DB 그대로`처럼, `context.xml`에 없는 운영 접속이 `이름: context.xml에 없어 쓰지 않음`(호스트·계정이 든 이름은 가림)처럼 나옵니다(사전 진단이 본 `context.xml` Resource 이름 기준. 진단 전이면 일반 안내 한 줄). 60초 안에 **운영 DB로 기동 확인**을 한 번 더 눌러야 기동합니다. 브라우저 확인 창은 쓰지 않습니다. 운영으로 뜬 뒤 카드에는 `운영 DB(확인 필요): HYPERTEXERP · 개발 DB 그대로: FACTORY`가 보입니다.
-
-- **운영 접속 설정은 기동할 때 만듭니다.** 확인한 운영 `start`·`restart`에서만 CLI가 작업트리의 개발용 `context.xml`을 틀로 삼아, 이름이 같은 Resource의 `url`·`username`·`password`만 설정의 운영 값으로 바꾼 설정을 메모리에서 만들고, 그 결과를 DB 가드로 다시 검사한 뒤 인스턴스 폴더의 Tomcat 설정(`conf/Catalina/localhost/hypertexERP.xml`)에 씁니다. 작업트리 파일은 바뀌지 않습니다.
-- **인스턴스 폴더의 Tomcat 설정에는 운영 접속 정보(계정·비밀번호 포함)가 들어갑니다.** 기록의 모드와 상관없이 중지할 때, 기동이 실패해 JVM이 남지 않았을 때, 포그라운드(`--foreground`)로 띄운 JVM이 스스로 끝났을 때 이 파일을 지웁니다. 다음 기동은 빌드 전에 이전 파일부터 지우고 작업트리의 개발 `context.xml`로 다시 만듭니다. 운영으로 띄운 채 오래 두지 마세요.
-  - 패널의 운영 기동은 분리 실행이라, JVM이 중지 없이 스스로 끝나면 이 파일이 다음 중지나 기동 전까지 남습니다. 패널에 **운영 기록 정리**가 보이면 눌러 지우세요(`stop`과 같습니다).
-- **허용 조건:** 운영 접속은 설정의 운영 항목(`OTR_PROD_DATABASES`)과 이번 실행의 `--allow-prod`가 둘 다 있어야 만듭니다. 목록 없이 인자만 있으면 `CONFIG_MISSING`이고, 인자 없이 목록만 있으면 작업트리의 개발 접속 그대로 검사합니다(작업트리 `context.xml`이 운영을 가리키면 `PROD_DB_BLOCKED`). 플러그인은 패널에서 확인한 `start`·`restart` 한 번에만 둘을 함께 넘기고, 다른 명령과 팔레트 명령, Gradle·Tomcat 자식 프로세스에는 운영 값을 넘기지 않습니다.
-- **일부만 운영이어도 띄웁니다(owner 결정 2026-12-09).** 운영 접속에 이름이 없는 `context.xml` Resource와 `sfw_conf.xml`의 직접 연결은 작업트리 값(개발) 그대로 둡니다. 어느 것이 운영이고 개발인지는 확인 화면, 기동 경고, `state.json`의 `dbSummary`(`PROD …`/`DEV …`), 카드의 DB 줄에 보입니다. 다만 운영 확인 화면에 없는 Resource·연결이 운영 DB(이 프로젝트 운영 접속이나 다른 프로젝트 운영 지문)를 가리키면 `PROD_DB_BLOCKED`로 막고, 운영으로 바꿀 Resource가 판정할 수 없는 모양이면 `URL_UNRECOGNIZED`로 막습니다. 운영 접속과 이름이 같은 Resource가 하나도 없으면 `CONFIG_INVALID`입니다.
-- **작업트리가 운영을 가리키면 막습니다.** `doctor`·일반 `start`·`sync` 모두 작업트리 `context.xml`과 `sfw_conf.xml`을 검사합니다. `sync`는 지금 작업트리 기본 위치의 `context.xml`과, 지난 기동에 `--context-xml`로 지정한 파일이 있으면 그 파일까지 검사하고, 검사한 그 `sfw_conf.xml`만 복사합니다. 운영 항목 원문 대신 항목별 지문(소문자 `host:port:sid`의 SHA-256)으로 판정합니다. 플러그인은 모든 DB 정책 명령에 지문을 `OTR_PROD_FINGERPRINTS`로 넘기고, 설정을 읽거나 바꿀 때마다 `~/.orca-tomcat-runner/prod-fingerprints.json`에도 남깁니다. CLI는 둘을 합쳐 보므로, 에이전트가 CLI를 직접 불러도 작업트리 `context.xml`·`sfw_conf.xml`이 가리키는 운영 DB는 `PROD_DB_BLOCKED`로 막힙니다. 지문이 하나도 없으면 CLI 직접 실행 자체를 막습니다([DB 가드](#db-가드)). 지문은 운영 허용의 근거가 되지 않습니다.
-  - 운영 항목 형식이 틀리면 지문 파일에 그렇게 남아 CLI가 DB 접속을 판정하지 않고(`CONFIG_INVALID`), 플러그인도 기동·재시작·동기화를 보내지 않습니다.
-  - 플러그인은 지문을 바꾸기 전에 갱신 중 표시(`prod-fingerprints.pending`)를 따로 만들고, 바꾼 뒤에만 지웁니다. 표시가 남아 있으면 CLI는 DB 접속을 판정하지 않습니다(`CONFIG_INVALID`). 다른 프로그램이 지문 파일을 열어 두어 바꾸지 못해도 이전 지문을 믿지 않습니다.
-  - 지문 파일을 쓰지 못하면(폴더 권한, 링크된 `OTR_HOME`, 다른 프로그램이 연 파일 등) 몇 번 다시 한 뒤, 플러그인은 그 설정으로 DB 정책 명령을 보내지 않고 이유를 알립니다. 그리고 지문 파일도 그 자리에 덮어써 `invalid`로 표시해 보고, 게시될 때까지 30초마다 다시 씁니다. Orca가 열려 있으면 권한이 돌아온 뒤 설정을 다시 저장하지 않아도, 첫 재게시가 **성공한 때** 맞춰집니다. 갱신 중 표시를 만들지 못하고 기존 지문 파일의 `invalid` 덮어쓰기도 실패한 경우에만 이전 지문이 유효하게 남습니다. 그 경우는 아래 "에이전트와 운영 모드"의 남은 위험을 보세요.
-  - 플러그인을 쓰지 않는(지문 파일이 없는) 사람은 CLI `start`·`restart`·`sync`가 `CONFIG_MISSING`으로 막힙니다. 플러그인 설정에 운영 접속을 적어 지문을 남기거나 패널에서 기동하세요.
-- **확인한 그대로만 실행합니다.** 확인 토큰은 발급할 때의 운영 항목과 인스턴스 기록에 묶입니다. 실행 직전까지 설정의 운영 항목이 바뀌면 `PROD_LIST_CHANGED`로, 확인 뒤 다른 기동이 기록을 남기면 worker는 `PROD_UNCONFIRMED`로, CLI는 잠금 안에서 `--instance`로 대조해 `INSTANCE_CHANGED`로 멈춥니다. 재시작할 인스턴스가 바뀌거나 먼저 중지돼도 `INSTANCE_CHANGED`입니다. 확인 화면은 1단계를 누른 그 패널에만 뜹니다.
-- 운영으로 뜬 인스턴스는 `state.json`에 `dbMode: "prod"`로 기록되고, `status`에는 "운영 DB 조회 모드" 줄이, 패널에는 빨간 "운영 DB" 배지가, 상태바에는 `포트 · 운영 DB`가 나옵니다. 기동에 실패해 JVM이 남지 않으면 운영 표시를 지웁니다.
-- 작업트리를 지운 운영 기록도 중지돼 있으면 정리 대상이고, 정리하면 폴더 안에 남은 운영 접속 설정과 로그도 함께 지워집니다([삭제된 작업트리 인스턴스 정리](#삭제된-작업트리-인스턴스-정리)).
-- 운영 인스턴스에는 `sync`와 운영 허용 없는 `restart`를 `PROD_MODE_REQUIRED`로 막습니다. 다시 띄우려면 패널의 **운영 DB로 재시작**을 같은 두 단계로 확인합니다. `stop`은 언제나 됩니다. JVM이 없는데 운영 표시가 남은 기록은 패널의 **운영 기록 정리**로 새로 띄우지 않고 정리합니다.
-- **출력에는 운영 값을 싣지 않습니다.** 가리는 값은 알려진 DB 호스트(운영 접속, 명령 대상 작업트리 DB 설정의 호스트, 남은 예전 개발 목록)와 운영 계정·비밀번호이고, 규칙은 셋입니다(owner 결정 2026-12-08).
-  1. 운영 계정·비밀번호는 글자 일부로 들어 있어도, 다른 변형·절단보다 먼저 가립니다. 공백·탭이 든 비밀번호도 통째로 가려집니다.
-  2. DB 호스트는 단어 경계 단위로만 가립니다. 다른 단어에 붙은 경우(`hypertexERP` 안의 `erp` 등)는 가리지 않습니다(아래 남은 위험).
-  3. DB 요약의 이름·SID 칸(운영 확인 목록 포함)은 알려진 호스트나 운영 계정·비밀번호가 글자 일부로라도 들어 있으면 그 칸을 통째로 가립니다. 모드·포트는 남깁니다.
-
-  가리는 곳은 두 관문입니다.
-  - **CLI(`src/redact.ts`의 `redact`):** CLI 출력(JSON·진행 메시지), CLI가 내는 오류와 `state.json`의 `lastError`, 로그 발췌가 지납니다. 로그 발췌는 가린 뒤에 다듬습니다. CLI는 그 실행이 받은 값만 압니다. 일반 명령에는 운영 원문을 넘기지 않으므로, 이때 CLI가 아는 호스트는 남은 예전 목록과 명령 대상 작업트리 DB 설정(`context.xml`·`sfw_conf.xml`·`--context-xml`)에서 읽은 것입니다.
-  - **플러그인 worker(`plugin/src/output-mask.ts`):** 패널 이벤트·요청 응답, 팔레트 명령 결과, 상태바, worker 로그가 지납니다. worker는 운영 설정과 남은 예전 개발 목록(설정 값·파일)을 모두 알므로, CLI가 모르는 운영 계정명이 이름에 섞여 있어도 화면에는 남지 않습니다. 표시용 원본을 먼저 가린 뒤 제어 문자 정리·길이 제한·전송량 계산을 합니다. 패널이 되돌려 보내는 식별자(작업트리 키·인스턴스 ID·UUID·토큰)와 상태 값은 가리지 않고, 표시 URL은 러너가 만든 정규 URL(`http://127.0.0.1:그 인스턴스 포트/hypertexERP/`)일 때만 그대로 둡니다.
-  - 오류·로그 같은 자유 문자열은 원래 문자열 전체에 1·2번 규칙을 적용합니다. DB 요약 대상(`DEV ***:포트/SID`)은 모드·포트를 검증한 뒤 SID 칸만 3번 규칙으로 보고 다시 조립하므로, 호스트가 `dev`여도 모드 표시가 남고 포트가 사라지지 않습니다. 이름 칸이 가려졌으면 패널은 "(이름 숨김)"으로 보입니다. 로컬 주소(`127.0.0.1`·`localhost`)는 가리지 않습니다.
-  - `state.json`의 경로 필드(작업트리·인스턴스·로그 경로)는 중지·재시작이 그 값으로 동작하므로 가리지 않습니다(아래 남은 위험).
-
-   운영 값은 Gradle·Tomcat과 소유권 점검용 PowerShell 등 CLI가 띄우는 자식 프로세스에 넘기지 않습니다. 인스턴스 폴더의 Tomcat·Gradle 로그 파일은 원본 그대로이므로, 운영으로 띄운 동안 앱이 접속 정보를 로그에 쓰면 그대로 남습니다. 로그를 밖으로 옮기거나 붙여 넣지 마세요.
-
-### 에이전트와 운영 모드 (owner 결정 2026-12-08)
-
-- **에이전트가 평소처럼 쓰면 운영으로 켜지지 않습니다.** CLI를 직접 부르면 운영 항목이 없어 `--allow-prod`를 줘도 `CONFIG_MISSING`입니다. 확인 토큰은 worker가 열린 패널에만 보내고 요청 응답에는 싣지 않으므로, 패널 요청을 흉내 내는 `orca plugin dev request`로 `runner.armProd`를 불러도 토큰을 받지 못합니다. 모든 프로젝트 운영 접속이 비어 있으면 에이전트·CLI 직접 실행은 개발 기동도 막힙니다(운영 DB를 알아볼 기준이 없음, [DB 가드](#db-가드)).
-- **에이전트는 설정 탭으로 설정을 바꾸지 못합니다.** 저장 토큰도 저장을 누른 패널에만 보내므로, `orca plugin dev request`로 `runner.saveSettings`를 불러도 저장되지 않습니다. CLI는 여전히 운영 목록·비밀번호를 파일에서 읽지 않고, 에이전트(QA 봇 포함)가 CLI를 직접 부르면 운영 지문 판정을 그대로 받습니다.
-- **같은 Windows 계정 안의 의도적 우회는 보호 범위 밖입니다.** 운영 값을 직접 적어 `OTR_PROD_DATABASES`와 `--allow-prod`를 함께 주거나, 패널 개발자 도구로 토큰을 읽는 경우가 그렇습니다. 같은 계정 안에서는 사람의 확인을 증명할 방법이 없어, owner가 이 한계를 받아들이기로 정했습니다. 이 모드는 실수와 평소 자동화를 막는 장치이고, 같은 계정 안의 권한 경계가 아닙니다.
-- **남은 위험: 지문 파일이 늦게 맞춰지는 구간(owner 결정 2026-12-08).** 다음 조건이 모두 겹치면 CLI를 직접 부른 실행이 이전 운영 지문으로 판정합니다. 그래서 작업트리 DB 설정이 가리키는 새 운영 대상을 개발로 볼 수 있습니다.
-  1. `~/.orca-tomcat-runner`에 갱신 중 표시를 만들 수 없고 기존 지문 파일도 덮어쓸 수 없는 동안(상위 폴더에서 상속된 권한 등) 플러그인 설정의 운영 항목을 바꿉니다. 새 파일 생성만 막히고 기존 파일 덮어쓰기는 되면 `invalid` 표시가 남아 CLI가 판정을 멈추므로 이 조건에 해당하지 않습니다.
-  2. Orca를 닫은 채로 폴더 권한이 돌아옵니다.
-  3. Orca를 다시 열기 전에 CLI를 직접 부릅니다.
-
-  폴더에 쓸 수 없는 동안에는 CLI도 기동 잠금을 만들지 못해 `start`가 JVM을 띄우기 전에 멈춥니다. owner가 이 구간을 받아들이기로 했습니다.
-
-  Orca가 열려 있는 경우에도, 1번 조건 아래 운영 항목을 바꾼 뒤 폴더 권한이 돌아오고 플러그인의 재게시가 처음 성공하기 전(30초 간격으로 다시 시도하며, 쓰기가 또 실패하거나 타이머가 늦으면 더 걸립니다)에 CLI를 직접 부르면 같은 판정이 일어납니다. owner가 이 구간도 같은 남은 위험으로 받아들였습니다. 권한 문제를 고쳤으면 Orca를 열어 두고, 패널의 DB 사전 진단에서 "운영 DB 지문 파일을 쓰지 못해…" 안내가 사라진 것을 확인한 뒤 CLI를 쓰세요. 지문 파일의 수정 시각만으로는 알 수 없습니다. 실패할 때도 `invalid` 표시를 쓰며 시각이 바뀌기 때문입니다.
-- **남은 위험: `state.json`의 경로에 남는 값(owner 결정 2026-12-08).** 운영 계정명이나 알려진 DB 호스트가 Windows 사용자 폴더 이름이나 작업트리 이름의 일부와 같으면, `state.json`의 작업트리·인스턴스·로그 경로에 그 글자가 그대로 남습니다. 디스크의 경로는 중지·재시작·패널 대조에 실제 값이 필요해 가리지 않습니다. 패널 화면은 worker가 가리지만, CLI는 그 호출이 아는 값만 가리므로 운영 원문을 받지 않는 일반 `status` 등의 CLI 출력에는 운영 설정에만 있는 계정명이 경로 안에 보일 수 있습니다. owner가 이 경우를 받아들이기로 했습니다. 운영 계정명을 사용자 폴더·작업트리 이름과 다르게 두세요.
-- **남은 위험: 다른 단어에 붙은 호스트(owner 결정 2026-12-08).** 오류·로그 같은 자유 문장에서는 DB 호스트를 단어 경계 단위로만 가립니다. 호스트 이름이 다른 글자와 붙어 한 단어를 이루면(예: 호스트 `db01`이 `db01-dept`나 `mydb01`처럼 쓰인 경우) 그 문장에서는 가려지지 않습니다. 정상 URL(`hypertexERP`) 같은 일반 단어를 지키려고 owner가 이 경우를 받아들였습니다. DB 요약의 이름·SID 칸은 이 경우에도 칸째 가립니다. 운영 계정·비밀번호는 이 예외 없이 글자 일부로도 가립니다.
-- **남은 위험: doctor 실행 중 DB 설정 파일 교체(owner 결정 2026-12-08, 2026-12-09 갱신).** CLI는 시작할 때 남은 예전 목록 파일과 명령 대상 작업트리의 DB 설정을 읽어 가릴 호스트를 정하고, 명령이 설정을 다시 읽습니다. 그 사이에 그 파일을 새 호스트가 든 파일로 바꾸면, 그 한 번의 출력에서는 새 호스트가 이름·SID 안에 섞여 있을 때 가려지지 않을 수 있습니다. 다음 실행부터는 새 파일로 가립니다.
-- **남은 위험: 개발 DB 허용 목록 제거 후의 판정(owner 결정 대기).** 개발 기동은 운영 지문과 같은 DB만 막습니다. 아래는 막지 못하거나 일부러 띄우는 경우입니다.
-  1. **운영 지문에 없는 운영 DB:** 설정의 운영 DB 접속에 적지 않은 운영 DB(같은 DB의 다른 SID·다른 포트·별칭 호스트 포함)는 개발로 보고 띄웁니다. 운영 DB 접속은 운영 DB마다 빠짐없이 적어야 합니다.
-  2. **판정할 수 없는 형식:** 서비스 이름·TNS 기술자·`factory` 속성·하위 요소 등은 그 안에서 운영 지문과 같은 `host:port:SID`(서비스 이름은 그대로와 점 앞 첫 마디)를 찾을 때만 막고(포트를 생략한 간이 접속·TNS 주소는 1521로 보고, TNS는 ADDRESS마다 호스트·포트를 짝짓습니다), 그 밖에는 경고 후 개발로 띄웁니다. 별칭(TNS 이름만), 환경 변수 치환(`${…}`), 다른 드라이버로 운영에 붙는 정의는 알아보지 못합니다.
-  3. **MSSQL 등 비-Oracle 운영 DB:** **MSSQL 운영 DB는 Oracle `host:port:SID` 운영 지문으로 막을 수 없습니다.** `sfw_conf.xml`의 `MSSQL_TEST`, `context.xml`의 `DUZON_ACTION` 등 비-Oracle 접속은 개발 기동에서 판정 불가(`DB_UNVERIFIED`) 경고 후 그대로 기동되므로, 운영 DB를 가리키지 않는지 작업트리 DB 설정을 직접 확인해야 합니다.
-  4. **운영 목록이 비었을 때의 패널 기동:** 모든 프로젝트 운영 접속이 0건이면 패널 기동은 경고만 하고 띄웁니다(팔레트 명령은 막습니다). 패널 요청을 흉내 내는 `orca plugin dev request runner.start`도 worker를 거치므로 같은 경고 후 띄워집니다(개발 모드 플러그인에서만 가능).
-  5. **패널 표 흉내:** 일회용 패널 표는 같은 Windows 계정에서 코드를 읽고 해시 이름 파일과 환경 변수를 함께 만들면 흉내 낼 수 있습니다. 실수로 지나가지 않게 하는 장치이지 의도적 우회를 막지는 못합니다(같은 계정 안의 의도적 우회는 위와 같이 보호 범위 밖).
-  6. **개발 호스트 가림:** 개발 DB 목록이 없어져 CLI는 명령 대상 작업트리의 DB 설정에서 읽히는 호스트만 가립니다. 다른 작업트리나 지난 기동 이후 바뀐 설정의 호스트가 `state.json`·로그 문장에 섞이면 가려지지 않을 수 있습니다(패널은 IP·`UnknownHostException` 같은 일반 패턴도 가립니다).
-
-## 안전 원칙
-
-1. **원본 ERP 작업 트리 무오염:** 대상 ERP 저장소의 추적 파일이나 `META-INF/context.xml`을 수정하지 않습니다. 링크 없이 복사해 배포하고, 앱이 쓰는 `upload/`·`doc/`·`ui/js/language/`도 복사본입니다. Gradle은 저장소 안의 ignore된 `build/`·`.gradle/`에 씁니다.
-2. **운영 DB 차단(운영 지문):** 작업트리 DB 설정(`context.xml`·`sfw_conf.xml`)이 모든 프로젝트 운영 DB 접속의 지문과 같으면 JVM 기동 전 차단합니다. 운영 지문이 하나도 없으면 에이전트·CLI 직접 실행을 막고 패널 기동만 경고 후 띄웁니다. 운영 DB는 패널에서 두 번 확인한 기동에서만, 플러그인 설정의 운영 접속에 이름·대상이 같은 Resource만 운영으로 바꿔 허용합니다. 워크트리에 `context.xml`이 없어도 다른 checkout의 것을 쓰지 않습니다. *(참고: DB 가드는 외부 HTTP/메일/리포트 연동까지 차단하지 않습니다.)*
-3. **로컬 바인드 및 안전한 종료:** HTTP(`18080~18179`)·Shutdown(`18500~18599`)·JDWP(`15005~15104`) 모두 `127.0.0.1`에 바인드하며, 종료 신호 전송 전에 PID·실행경로·`-Dotr.instance`·리스너 소유권을 검증합니다. 확인되지 않으면 `stale` 또는 `unknown`으로 보고하고 신호를 보내지 않습니다. 강제 종료는 `--force`를 준 때에만, 정상 종료를 먼저 시도하고 소유권을 다시 확인한 PID 하나에만 합니다. shutdown 포트가 이 프로세스의 것으로 확인되지 않으면(이미 닫힌 경우 포함) `--force`도 거부합니다.
-
-`webReady`는 화면이 응답한다는 뜻이고 DB 접속은 확인하지 않습니다(`dbConnectivity: "unverified"`).
-
-## Windows Job Object와 `--foreground`
-
-`start`는 기본으로 JVM을 detached로 띄우므로 CLI가 끝나도 Tomcat이 남습니다. 그러나 CLI를 실행한 셸이 `KILL_ON_JOB_CLOSE` Job Object에 묶여 있으면 **그 셸이 끝날 때 detached JVM도 OS가 함께 종료합니다.** 에이전트의 비대화형 셸 도구에서 실제로 확인한 동작입니다.
-
-- 서버를 오래 쓰려면 Orca 터미널이나 일반 PowerShell처럼 계속 살아 있는 곳에서 `start`하세요.
-- 에이전트 도구에서는 기동·확인·중지를 한 프로세스 안에서 이어서 실행하거나, 백그라운드 명령으로 `start --foreground`를 쓰세요.
-- `--foreground`는 JVM이 끝날 때까지 CLI가 기다립니다. Ctrl+C(SIGINT)·SIGTERM을 받으면 준비 중에는 기동을 중단하고(`INTERRUPTED`) 띄운 JVM을 정리하며, 준비된 뒤에는 같은 소유권 확인을 거쳐 정상 종료합니다. 다른 터미널의 `stop`도 그대로 동작합니다.
-- Windows에서 다른 프로세스가 kill로 보낸 SIGINT·SIGTERM은 핸들러를 거치지 않고 CLI를 바로 끝냅니다. 밖에서 멈출 때는 `stop`을 쓰세요.
-- 함께 종료된 인스턴스는 다음 `status`에서 `stale`로 보이며 그대로 다시 `start`할 수 있습니다.
-
-## Orca 플러그인 (`plugin/`)
-
-Orca 상태바와 오른쪽 사이드바 패널에서 로컬 `erp-gg` · `erp-ggfac` · `erp-dcode` 세 프로젝트 작업트리의 Tomcat을 다룹니다. 빌드 단계와 npm 의존성이 없고 `plugin/` 밖 파일을 import하지 않습니다.
-
-![패널·상태바, worker 모듈, CLI, 인스턴스 상태의 관계](docs/images/plugin-architecture.svg)
-
-### 화면과 명령
-
-패널은 탭 넷(**실행**·**인스턴스**·**설정**·**공유**)으로 나뉩니다. 마지막으로 본 탭은 다음에 패널을 열 때도 남습니다.
-
-| 탭 | 보이는 것(위→아래) |
+| 문서 | 다루는 내용 |
 |---|---|
-| **실행** | 작업트리 선택기와 새로고침(한 줄) → 고른 작업트리 카드(제목은 작업트리, 설명은 `프로젝트 · 브랜치`) → 상태 배지·URL → **기동을 막는 문제와 명령 결과 안내**(버튼보다 위) → 일반 버튼(기동·디버그 기동 또는 동기화·재시작·중지·브라우저 열기) → 구분선 아래 운영 버튼(운영 DB로 기동·재시작, 운영 기록 정리)과 그 프로젝트 운영 접속 요약(`erp-ggfac 운영 접속 1/2`) → 운영 기동 두 단계 확인(운영으로 바꿀 Resource와 개발 DB 그대로 둘 Resource) → **자세히**(포트·PID·DB·로그, 기본 접힘). |
-| **인스턴스** | 제목(`인스턴스 N · 실행 중 M`)과 새로고침 → 정리 대상 합계 → 이 탭에서 누른 명령의 결과 → 프로젝트별 묶음(state.json의 실제 `erpType` 기준, 묶음 머리에 실행 중 수). 행 배지는 상태와 보조 표시 하나(운영 DB, `정리 대상 · 용량`, 작업트리 없음, 조회 실패 중 하나)만 둡니다. 다른 탭의 안내는 되풀이하지 않습니다. |
-| **설정** | 프로젝트 고르기(상태 요약 `erp-gg · 운영 접속 2건 · 비밀번호 2/2`, 경로 문제가 있으면 `· 경로 문제 1곳`, 고친 칸 수) → 예전 설정 이전 문제(있을 때만) → 운영 목록이 비었다는 경고(있을 때만) → **운영 DB 접속**(접속 줄과 이름별 비밀번호 칸, 문제가 없으면 접힘 — 접힌 헤더에 건수·비밀번호 저장 수·보관함 상태·오류 여부·편집 건수 요약, 새 형식 오류·비밀번호 누락·검증 실패·외부 변경 시 자동 펼침) → **실행 경로 (고급)**(쓰는 경로 4개의 값·출처와 입력 칸, 문제가 없으면 접힘) → 고친 칸 수와 되돌리기·저장. 상시 안내 문단은 실제로 그려진 안내만 ×로 닫거나 7일이 지나면 숨깁니다(글이 바뀌면 다시 보임). 오류·경고·결과 안내는 그대로 유지합니다. |
-| **공유** | 제목(설정 내보내기·가져오기) → 내보낼 프로젝트 선택·내보내기·내용 보기(복사용 칸) → 접힌 **가져오기**(붙여넣기 칸·미리보기·확인하고 저장) → 결과·오류 안내. 상시 안내 문단은 ×로 닫거나 7일이 지나면 숨깁니다. |
+| [docs/getting-started.md](docs/getting-started.md) | 팀원 처음 설정 상세, CLI 단독 빠른 시작, 경로 자동 탐지(`.run/WEB.run.xml`), 프로젝트별 설정·예전 값 이전, `config.json`, 설정 내보내기·가져오기(`공유` 탭) |
+| [docs/security-and-prod-mode.md](docs/security-and-prod-mode.md) | 안전 원칙, DB 가드 판정표, 운영 DB 조회 모드, CLI·worker 2중 출력 마스킹, 에이전트 보호 범위, 수용된 남은 위험 전체(R10/R11 · 설정 탭 10건 · 지문 지연 · MSSQL 미차단 등) |
+| [docs/cli-and-plugin.md](docs/cli-and-plugin.md) | CLI 전체 옵션, `start`/`sync` 스테이징 정책, 삭제된 작업트리 인스턴스 정리, Windows Job Object/`--foreground`, Orca 4탭 패널 상세, `erp-dcode` 지원 범위, QA 봇 자동 기동 범위, 저장소 구성·검증 |
 
-- **작업트리 선택기:** Orca에 열린 로컬 ERP 작업트리를 프로젝트 이름 머리(고를 수 없는 옵션) 아래에 들여 씁니다. ERP가 아닌 작업공간(봇 채팅 등)에 있어도 고를 수 있고, 고른 작업트리는 `storage:own`에 기억합니다. ERP 작업트리 탭으로 옮기면 선택도 따라갑니다.
-- **패널 버튼:** 기동(디버그 포함)·재시작·동기화·중지는 패널에서 고른 작업트리를 대상으로 합니다. 그 프로젝트의 운영 DB 접속을 설정했으면 구분선 아래에 **운영 DB로 기동**(운영 인스턴스에는 **운영 DB로 재시작**)이 나오고, 가린 대상을 보여 준 뒤 한 번 더 확인해야 실행합니다. JVM이 없는데 운영 표시가 남은 기록에는 **운영 기록 정리**가 나옵니다([운영 DB 조회 모드](#운영-db-조회-모드)).
-- **인스턴스 정리:** 작업트리가 지워지고 중지된 인스턴스에는 `정리 대상 · 용량` 배지와 **정리** 버튼이, 인스턴스 탭 제목 아래에는 정리 대상 개수와 합계 용량이 나옵니다. 정리는 패널 안에서 두 단계로 더 확인해야 실행합니다([삭제된 작업트리 인스턴스 정리](#삭제된-작업트리-인스턴스-정리)).
-- **운영 DB 표시:** 운영으로 뜬 인스턴스의 JVM이 살아 있거나(실패·확인 불가 상태 포함) 뜨는 중이면 카드와 인스턴스 목록에 빨간 "운영 DB" 배지와, 카드에는 어느 Resource가 운영이고 개발인지(`운영 DB(확인 필요): HYPERTEXERP · 개발 DB 그대로: FACTORY`)와 바로 중지하라는 안내가, 상태바에는 실행 중일 때 `포트 · 운영 DB`가 나옵니다. JVM이 없는 기록에는 보이지 않습니다.
-- **명령 팔레트:** `Tomcat: Start / Start (JDWP Debug) / Stop / Restart in current worktree`는 지금 활성인 워크트리를, `Tomcat: Refresh status`는 전체 상태를 다룹니다.
-- **상태바:** 누르면 패널을 열기만 합니다.
-- **명령 결과 안내:** 실행 탭 명령 결과는 카드에, 인스턴스 탭의 중지·정리 결과는 인스턴스 탭에 표시합니다.
-  - 기동·재시작 실패가 상태 파일에 남았으면 안내는 실패만 알리고 자세한 내용은 카드의 마지막 오류에 보입니다. 상태 파일 기록 **전에** 실패하면(DB 가드 차단 등) worker가 해당 작업트리에 `doctor`를 바로 재실행해 카드 위쪽에 원인을 보이고, 중지·동기화·정리 실패에는 CLI 이유를 그대로 보입니다.
-  - 성공 안내는 10초 뒤 자동으로 사라지고, 실패·즉시 거절 안내는 닫기(×)·새로고침(**다시 점검** 포함)·패널 재열기로 지웁니다(상태 파일의 마지막 오류는 카드에 유지).
-- **기동 전 점검과 오류 안내:** 고른 작업트리에 `doctor --json`을 돌립니다(실제 차단은 `start` 시 CLI가 다시 판정).
-  - 정상이면 카드에 `개발 DB`(또는 `DB 확인 중…`) 배지와 `개발 DB(운영 목록에 없음): HYPERTEXERP, FACTORY` 한 줄을 보입니다(판정 불가 접속은 `판정 불가(개발로 봄): sfw_conf.xml의 MSSQL_TEST`처럼 파일·이름을 함께 표시, 가려진 이름은 `(이름 숨김)`).
-  - 차단 문제가 있으면 버튼 위에 한국어 제목, `[프로젝트] 파일·JNDI 이름·설정 칸·줄 번호별 원인과 해결법`, `오류 코드`를 띄우고 설정 문제면 **「<프로젝트> 설정 열기」** 버튼을 제공합니다(예: `PROD_DB_BLOCKED`, `URL_UNRECOGNIZED`, `CONFIG_MISSING`, `RENDER_FAILED`의 `erp-dcode` 파일·치환 항목 안내). 운영체제 영문 오류(`EBUSY` 등)는 한국어 설명을 앞에 붙입니다.
-  - 기동을 막지 않는 경고(보조 JNDI 누락, 판정 불가 접속, 전체 운영 접속 비어 있음)는 "DB 설정 경고"로 보입니다. 이름·파일 부품은 CLI가 가린 구조에서만 조립하며, `context.xml`·`sfw_conf.xml`·`WEB-INF/web.xml`·`config.json`·`allowed-dev-databases.json`의 수정 시각·크기와 프로젝트 설정이 그대로면 이전 결과를 재사용합니다.
-- **설정 탭 — 운영 DB 접속 및 실행 경로 (고급):** 두 구역 모두 문제가 없으면 접혀 있습니다. 운영 DB 접속 구역은 접힌 헤더 요약에 건수·비밀번호 저장 수(보관함 상태·편집 건수 포함)를 보이고, 형식 오류·비밀번호 누락·보관함 불가·저장 검증 실패 등 문제가 있으면 자동으로 펼쳐 이유와 입력 칸을 보여 줍니다. 실행 경로 (고급)은 실행 탭에서 고른 작업트리가 같은 프로젝트일 때 `doctor` 결과로 경로 4개의 값·출처(플러그인 설정 / config.json / 자동 탐지 / 없음)를 표시합니다(문제 있을 때만 자동 펼침). **다시 점검**으로 `doctor`를 다시 실행합니다.
-- **설정 탭 — 편집:** 고른 프로젝트의 경로 4개와 운영 DB 접속(`JNDI이름=host:port:SID|계정`), 이름별 비밀번호 칸을 편집합니다.
-  - 틀린 칸 아래에는 `[프로젝트] 칸 이름 N번째 줄…` 이유만 보이며(줄 내용 미노출), 오류가 하나라도 있으면 저장하지 않습니다.
-  - **저장**은 고친 칸만 보내 worker가 CLI와 같은 형식 검사 후 해당 프로젝트의 설정 칸과 보관함 키만 저장하고 `doctor`를 다시 돌립니다(다른 프로젝트 값과 다른 화면에서 바뀐 다른 칸은 보존, 고치던 칸 자체가 밖에서 바뀌면 충돌 알림). 보관함 저장 뒤 설정 쓰기 실패·충돌 시 보관함을 되돌립니다. **되돌리기**는 고른 프로젝트의 편집 중인 값을 현재 설정으로 되돌립니다.
-- **Orca 컴포넌트로 대신한 것:** 선택기에 그룹(`optgroup`)이 없어 고를 수 없는 머리 옵션과 넓은 빈칸으로 들여 씁니다. 점선 구분은 `Separator`로, 설정 칸 오류는 `Field`의 `error`로, 구역 접기는 `Collapsible`로 대신합니다. 모달이 없어 확인 단계는 패널 안 안내로 둡니다.
+---
 
-### 동작 원칙
+## 개발 및 검증
 
-- 상태는 `state.json`과 PID·loopback 응답으로 판단하고, 폴링할 때 CLI를 띄우지 않습니다. 패널이 보이면 `pollIntervalSeconds`(기본 10초, 5~120초)마다, 보이지 않으면 그 3배(최소 30초)마다 읽고, `state.json`이 바뀌면 바로 다시 읽습니다.
-- CLI는 변경 명령(`start`·`restart`·`sync`·`stop`·`remove`)과 DB 배지용 `doctor`에만 `node.exe` + `orca-tomcat-runner.mjs`로 실행합니다. `doctor`는 패널에서 작업트리를 고르거나 새로고침할 때, 그리고 패널이 보이는 동안 선택이 바뀌거나 패널을 열 때 돌고(운영 지문 재게시가 성공했을 때도 패널이 보이면 바로, 닫혀 있으면 다음에 열 때 돕니다), 10초 안에 끝나지 않으면 그 자식만 끝냅니다. 상태 폴링과 팔레트 새로고침에서는 돌리지 않습니다.
-- `start`·`restart`는 파이프 없이 분리해 띄우므로 worker가 다시 떠도 이어집니다. 플러그인이 꺼져도 CLI와 JVM을 끝내지 않습니다. 단, worker가 `KILL_ON_JOB_CLOSE` Job Object에 묶여 있으면 위 "Windows Job Object와 `--foreground`"의 조건대로 OS가 함께 끝낼 수 있습니다.
-- 실제 Orca에서 `erp-gg` 작업트리를 플러그인으로 기동하면 정상 동작하고, Tomcat을 켠 채 패널을 닫았다 다시 열어도 Tomcat이 계속 살아 있는 것을 확인했습니다(2026-12-04). Orca를 재시작하거나 플러그인을 다시 불러온 경우의 생존은 아직 확인하지 않았습니다.
-- 설정 탭 저장(`runner.saveSettings`)과 가져오기 저장(`runner.importSettings`)은 1단계(`runner.armSettings`)에서 worker가 `runner.settingsArmed` 이벤트로 해당 패널에만 보낸 일회용 토큰(60초)이 있어야 실행되므로, `orca plugin dev request` 같은 비패널 호출로는 설정을 바꿀 수 없습니다. 편집 칸은 패널이 플러그인 설정을 직접 읽어 채우므로, 운영 DB 접속·경로 설정 원문이 worker 요청 응답에 실리지 않습니다.
-- 워크트리를 지워도 인스턴스는 자동으로 지우지 않고 "작업트리 없음"으로 표시합니다. 중지된 것은 "정리 대상"으로 표시하고, 사람이 패널에서 확인한 정리 요청 한 번에만 `remove`를 부릅니다. 정리 확인 토큰은 worker가 발급해 `runner.removeArmed` 이벤트로 1단계를 누른 패널에만 보내고 그 패널의 요청에만 쓰며, 60초가 지나거나 한 번 쓰면 사라집니다.
-- 기동은 로컬 `erp-gg` · `erp-ggfac` · `erp-dcode` 작업트리에서만 됩니다. 원격·WSL·확인되지 않는 작업공간에서는 실행하지 않습니다.
-- 명령은 실행 직전에 대상을 다시 대조합니다. 누른 뒤 선택이나 활성 워크트리가 바뀌었으면 실행하지 않고 다시 누르라고 알립니다.
-- Orca의 `workspace.list`는 경로가 1,024자를 넘는 행을 빼고 `truncated`로 답합니다. 이때는 활성 대상을 추측하지 않으며, 이미 실행 중인 인스턴스는 목록에서 조회와 중지만 지원합니다.
-- 상태 홈은 worker가 하나로 정해 조회와 CLI 실행에 함께 씁니다. Orca는 부모 셸의 임의 환경 변수를 worker에 넘기지 않으므로, 터미널에서 `OTR_HOME`을 바꿔 쓰더라도 Orca 데스크톱에서는 기본 `~/.orca-tomcat-runner`를 씁니다.
-- CLI는 설정의 `cliPath`, 비어 있으면 이 저장소의 `bin/`에서 찾습니다. Node는 설정의 `nodePath`를 쓰고, 비어 있으면 `PATH`, `C:\Program Files\nodejs` 순서로 찾습니다.
-- 자식 환경 변수 전달: 대상 프로젝트의 경로 4개(`OTR_TOMCAT_HOME` 등)와 `OTR_SETTINGS_PROJECT`를 모든 CLI 호출에 넘기며, 빈 값도 명시해 Orca 부모 환경의 같은 변수가 CLI에 닿지 않게 합니다. 운영 DB 접속(`OTR_PROD_DATABASES`)은 패널에서 두 단계 확인한 운영 `start`·`restart`에만 넘기고, 그 밖에는 빈 값을 넘깁니다. 모든 DB 정책 명령에는 전체 프로젝트 운영 지문 합집합(`OTR_PROD_FINGERPRINTS`)을, 패널에서 누른 `start`·`restart`·`sync`에는 일회용 패널 표(`OTR_PANEL_LAUNCH`)를 함께 넘깁니다(확인 토큰 `runner.prodArmed`는 열린 패널에만 발급, 60초·1회용). 경로·운영 접속이 바뀌면 `doctor`를 다시 실행합니다.
-- CLI 버전 호환: DB 정책 명령(`doctor`·`start`·`restart`·`sync`)에는 `--db-lists`를 붙여 이를 모르는 이전 CLI를 `INVALID_ARGUMENT`로, `erp-ggfac`·`erp-dcode`를 모르는 이전 CLI를 `UNSUPPORTED_YET`으로 걸러내며 패널은 `cliPath` 갱신을 안내합니다. `stop`·`remove`에는 붙이지 않으며, `remove`를 모르는 이전 CLI는 `INVALID_ARGUMENT`로 거절됩니다. 새 CLI가 쓴 `state.json`(`dbMode` 포함)은 이전 CLI가 읽지 못하므로 새 CLI로 띄운 인스턴스는 새 CLI로 중지하세요.
+외부 런타임 의존성과 빌드 단계가 없습니다(Node.js 24 내장 API만 사용).
 
-### 파일 구성
-
-- `orca-plugin.json` — 매니페스트. 최소 권한 4개(`workspace:read`·`settings:own`·`storage:own`·`secrets:own`)와 설정 18칸을 선언합니다(`secrets:own`이 없던 이전 버전에서 올리면 Orca가 권한 승인을 한 번 더 묻습니다).
-- `src/worker.ts` — 오케스트레이션 진입점. `monitor.ts`(상태 조회·폴링), `actions.ts`(명령·오래된 요청 차단·확인 토큰), `db-preview.ts`(기동 전 DB 진단), `environment-view.ts`(실행 환경 점검 표시), `settings-store.ts`(프로젝트별 설정·보관함 읽기·예전 키 이전·저장), `db-lines.ts`(운영 DB 가린 요약·지문 파일), `output-mask.ts`(표시 문자열 가림 관문), `budget.ts`(전송량 제한), `workspace-tracker.ts`·`workspace-key.ts`(로컬 ERP 작업트리 추적·키), `state-reader.ts`, `status-bar.ts`, `open-panel.ts`
-- `src/contract.ts` — CLI `--json` 및 `state.json` v1 단일 원천 계약(무의존)
-- `src/projects.ts` — 패널·worker 공용 프로젝트 목록(`erp-gg`·`erp-ggfac`·`erp-dcode`), 설정·보관함 키, 예전 키 정리 목록
-- `src/settings-format.ts` · `src/settings-transfer.ts` — 패널·worker 공용 설정 줄 형식·검증·비밀번호 제거 및 내보내기·가져오기·미리보기 차이 계산
-- `src/adapter/` — CLI·`orca.exe` 경로 탐색, 허용 명령 목록, 자식 환경 변수, 실행
-- `src/panel.tsx` · `src/protocol.ts` — 선언형 패널과 패널 ↔ worker 계약
-
-## 저장소 구성
-
-- `bin/` · `src/` — 독립 CLI 런처 (`orca-tomcat-runner`, Node.js 24, 외부 런타임 의존성 0)
-- `plugin/` — 독립 무빌드 Orca 로컬 dev 플러그인 (`id: "tomcat-runner"`, `ui: "components"`, `execution: "trusted-worker"`)
-  - `plugin/src/contract.ts` — CLI `--json` 및 `state.json` v1 단일 원천 계약
-- `test/` — 단위·픽스처·보안 지킴이 테스트 (`node --test`)
-  - `test/e2e/erp-gg-smoke.mjs` — 실제 `erp-gg` 워크트리로 돌리는 수동 E2E
-- `docs/` — README 그림. `docs/diagrams/`의 HTML이 원본이고 `docs/images/`의 SVG는 거기서 내보낸 것입니다.
-
-## 검증
-
-```text
+```powershell
 node --test test/*.test.ts
 orca plugin types ./plugin
 orca plugin validate ./plugin
 orca plugin test ./plugin
 orca plugin check ./plugin
-node test/e2e/erp-gg-smoke.mjs --workspace <erp-gg 임시 워크트리> --port 18080
 ```
 
-`orca plugin` 명령은 모의 호스트에서 돌고 Tomcat을 띄우지 않습니다. `plugin/.orca/`는 `types`가 만드는 파일이라 커밋하지 않습니다.
-
-E2E는 실제 Tomcat을 띄우고 개발 DB 설정을 씁니다. 깨끗한 임시 워크트리에서만 실행하세요. `config.json`·`prod-fingerprints.json`(운영 지문, 없으면 CLI 직접 실행이 막힘)만 복사한 임시 `OTR_HOME`을 쓰므로 실제 인스턴스는 건드리지 않습니다.
-
-## 지원 범위
-
-- **ERP:** `erp-gg` · `erp-ggfac` · `erp-dcode` 세 프로젝트를 기동합니다. 그 밖의 폴더는 `UNSUPPORTED_WORKSPACE`입니다. 작업트리는 `settings.gradle`의 `rootProject.name`과 `src/main/webapp/WEB-INF/web.xml`·`gradle/wrapper/gradle-wrapper.jar`로 판정합니다.
-  - **`erp-gg` · `erp-ggfac` (S-Framework 3.1.0):** 구조가 같아 같은 JVM 속성(`-Dsfw.profile=local`, `-Dgg.role=web`)으로 띄웁니다.
-  - **`erp-dcode` (S-Framework 1.0):**
-    - **JVM 속성:** `-Ddcode.role=web`만 넘깁니다(`-Dsfw.profile`은 쓰지 않습니다).
-    - **인스턴스 복사본 경로 치환(7곳, 원본 작업트리 불변):** `start`·`sync`가 원본 작업트리를 건드리지 않고 인스턴스 복사본(`<app>`)의 7곳만 치환해 배포합니다. `WEB-INF/web.xml`의 `FrameworkFilter` `config` `init-param`은 `<app>/WEB-INF/`로, `WEB-INF/config/sfw_conf.xml`의 `WORK_DIR`(`<app>/WEB-INF/xfw/`), `SERVER_DIR`·`SERVER_DOC_DIR`·`ATTCH_DIR`(`<app>`), `REPORT_DIR`(`<app>/report/`), `UPLOAD_DIR`(`<app>/upload/`)은 일반 경로에서 CDATA를 유지한 채 인스턴스 경로로 바꿉니다. 경로에 `]]>`가 포함된 경우에는 S-Framework 1.0 DOM 로더가 전체 값을 읽도록 분할 CDATA 대신 단일 일반 텍스트 노드로 씁니다. 7곳 중 빠졌거나 중복된 항목이 있으면 `RENDER_FAILED`로 막으며, `doctor`도 파일 쓰기 없이 메모리에서 사전 점검하고 패널은 파일·항목별 안내를 보입니다.
-    - **`sync` 보호:** `erp-dcode`에서는 `syncWebapp`이 `WEB-INF/web.xml`도 건너뛰어(`ignore`) 원본의 고정 경로가 치환본을 덮어쓰지 않으며, `start`·`sync` 모두 치환한 `web.xml`과 `sfw_conf.xml`을 배포합니다.
-    - **`log/` 폴더:** `writeCatalinaBase`가 `<instance>/logs/`와 함께 `<instance>/log/` 폴더도 만들어 `log4j.properties`(`./log/application.log`, `./logs/*.log`)가 인스턴스 폴더 안에 기록되도록 합니다.
-    - **기동 실패 감지:** `analyzeLogs`가 S-Framework 1.0 `FrameworkFilter.init()`이 삼키는 기동 실패(`ERROR: FRAMEWORK LOADING PROCESS`, `sfw_conf.xml`·`log4j.properties`의 `FileNotFoundException`, `log4j:ERROR Could not read configuration file`, `FrameworkFilter.init`·`SFWEngin.StartEngine` 스택 프레임이 함께 찍힌 XML/IO 예외)를 `CONTEXT_FAILED`로 감지합니다.
-- **운영체제:** Windows 로컬 디스크의 작업트리만 다룹니다. 원격·WSL 작업공간은 플러그인에서 실행하지 않습니다.
-- **DB:** 운영 접속과 판정 가능한 개발 접속은 Oracle `host:port:SID` 형식만 지원합니다. 그 밖의 형식(`MSSQL_TEST`, `DUZON_ACTION` 등 비-Oracle 접속 포함)은 운영 지문과 같은 대상이 보일 때만 막고 나머지는 경고 후 개발로 봅니다(MSSQL 운영 DB는 Oracle 운영 지문으로 막을 수 없습니다).
-- **QA 봇 자동 기동 범위:** `erp-gg` · `erp-ggfac` · `erp-dcode` 세 프로젝트 모두 로컬 QA에서 QA 봇이 별도 승인 없이 Tomcat Runner로 기동하고 직접 켠 인스턴스만 종료합니다. 외부 시스템 연동 E2E는 계속 owner 승인이 필요합니다(owner 결정 2026-12-10).
+`orca plugin types ./plugin`이 생성하는 `plugin/.orca/`는 커밋하지 않습니다. 실제 Tomcat 수동 E2E(`test/e2e/erp-gg-smoke.mjs`)와 저장소 구조는 [docs/cli-and-plugin.md](docs/cli-and-plugin.md#검증)를 참고하세요.

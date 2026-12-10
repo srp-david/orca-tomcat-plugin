@@ -14,6 +14,7 @@
 - **민감정보·공개 저장소 위생:** 실제 DB 호스트·사설 IPv4·이메일·사용자 홈 경로·SID·계정·비밀번호·토큰은 코드·문서·테스트 픽스처에 절대 넣지 않는다. 모든 DB 테스트는 가짜 호스트/계정 픽스처를 사용한다. 커밋 메시지에 `Co-Authored-By` 줄을 넣지 않고, `.local`/`.scratch`/`.vstack`/`plugin/.orca` 등 미추적·생성 파일은 커밋하지 않는다.
 - **원본 ERP 저장소 보호:** 대상 ERP 저장소의 Git 추적 파일·체크아웃·메인 checkout을 수정하지 않는다. 하드링크·정션 배포와 `allowLinking`을 쓰지 않는다.
 - **Windows 실행 안전:** `child_process` 호출에서 `shell: true`·`exec`/`spawnSync`/`taskkill`을 쓰지 않는다. Gradle은 JDK 17 `java.exe -jar gradle/wrapper/gradle-wrapper.jar`로, Tomcat은 JDK 8 `java.exe` + `org.apache.catalina.startup.Bootstrap`으로 직접 기동한다.
+- **문서 구성:** 루트 `README.md`는 한눈에 파악하는 랜딩 요약으로 유지하고, 상세 명세는 `docs/getting-started.md`(초기 설정·경로·하위 호환·공유), `docs/security-and-prod-mode.md`(안전 원칙·DB 가드·운영 모드·마스킹·남은 위험), `docs/cli-and-plugin.md`(CLI·스테이징·인스턴스 정리·Orca 4탭 패널·지원 범위·검증)에 분리 관리한다.
 
 ## 검증 명령
 ```text
