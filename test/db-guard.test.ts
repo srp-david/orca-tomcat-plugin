@@ -428,31 +428,34 @@ test("MSSQL_TEST(sfw_conf.xml)와 DUZON_ACTION(context.xml)은 개발 기동에�
   blockedWith("URL_UNRECOGNIZED", () => guardWith(prodStart([prodDuzon]), ctx, sfw(mssqlConn)));
 });
 
-test("판정 불가 MSSQL 연결의 단일 레이블 호스트를 출력 가림용 hosts에 모아 이름·요약·경고·로그 발췌에서 가린다", () => {
+test("판정 불가 MSSQL 연결의 단일 레이블 호스트와 속성 공백·중괄호·server 별칭을 출력 가림용 hosts에 모아 이름·요약·경고·로그 발췌에서 가린다", () => {
   const sfwBody = `<ud_connections>
     <conn id="mssqlfake_TEST" url="jdbc:sqlserver://mssqlfake:1433;databaseName=test" username="fake-u" password="${PASSWORD}"/>
     <conn id="jtdsfake_DS" url="JDBC:JTDS:SQLSERVER://jtdsfake:1433/db" username="fake-u" password="${PASSWORD}"/>
     <conn id="srvfake_DS" url="jdbc:sqlserver://;serverName=srvfake;portNumber=1433;databaseName=test" username="fake-u" password="${PASSWORD}"/>
+    <conn id="mssqlappfake_DS" url="jdbc:sqlserver://;applicationName=My App;serverName=mssqlappfake;databaseName=DEV" username="fake-u" password="${PASSWORD}"/>
+    <conn id="mssqlbracefake_DS" url="jdbc:sqlserver://;serverName={mssqlbracefake};databaseName=DEV" username="fake-u" password="${PASSWORD}"/>
+    <conn id="mssqlaliasfake_DS" url="jdbc:sqlserver://;applicationName={a;b};server={mssqlaliasfake\\INST:1433};databaseName=DEV" username="fake-u" password="${PASSWORD}"/>
+    <conn id="mssqlescapefake_DS" url="jdbc:sqlserver://;applicationName={a}};b};serverName=mssqlescapefake;databaseName=DEV" username="fake-u" password="${PASSWORD}"/>
     <conn id="LOCAL_MSSQL" url="jdbc:sqlserver://localhost:1433;databaseName=local" username="fake-u" password="${PASSWORD}"/>
   </ud_connections>`;
   const report = guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", DEV_URL)), sfw(sfwBody));
   assert.equal(report.dbMode, "dev");
-  for (const host of ["mssqlfake", "jtdsfake", "srvfake"]) {
+  const expectedHosts = ["mssqlfake", "jtdsfake", "srvfake", "mssqlappfake", "mssqlbracefake", "mssqlaliasfake", "mssqlescapefake"];
+  for (const host of expectedHosts) {
     assert.ok(report.hosts.includes(host), `${host} in ${report.hosts.join(",")}`);
   }
   assert.equal(report.hosts.includes("localhost"), false);
   assert.deepEqual(report.notices, [
-    { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
-    { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
-    { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
+    ...expectedHosts.map(() => ({ code: "DB_UNVERIFIED" as const, name: "***", source: "sfw_conf.xml" as const })),
     { code: "DB_UNVERIFIED", name: "LOCAL_MSSQL", source: "sfw_conf.xml" },
   ]);
   const sfwSummary = report.dbSummary.filter(({ source }) => source === "sfw_conf.xml");
   assert.deepEqual(
     sfwSummary.map(({ name }) => name),
-    ["***", "***", "***", "LOCAL_MSSQL"],
+    [...expectedHosts.map(() => "***"), "LOCAL_MSSQL"],
   );
-  for (const host of ["mssqlfake", "jtdsfake", "srvfake"]) {
+  for (const host of expectedHosts) {
     assert.equal(JSON.stringify(report.dbSummary).toLowerCase().includes(host), false, host);
     assert.equal(JSON.stringify(report.notices).toLowerCase().includes(host), false, host);
     assert.equal(report.cautions.join("\n").toLowerCase().includes(host), false, host);

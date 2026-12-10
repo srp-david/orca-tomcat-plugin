@@ -382,20 +382,185 @@ export function configuredHosts(home: string, env: Env = process.env): string[] 
   return [...fromFiles, ...fromSettings];
 }
 
-const LOCAL_HOST = /^(?:127\.0\.0\.1|0\.0\.0\.0|localhost)$/i;
+const LOCAL_HOST = /^(?:127\.0\.0\.1|0\.0\.0\.0|localhost|::1)$/i;
+const MSSQL_HOST = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function readBraced(text: string, start: number): { value: string; next: number } {
+  let value = "";
+  let i = start + 1;
+  while (i < text.length) {
+    if (text[i] === "}") {
+      if (text[i + 1] === "}") {
+        value += "}";
+        i += 2;
+      } else {
+        return { value, next: i + 1 };
+      }
+    } else {
+      value += text[i]!;
+      i += 1;
+    }
+  }
+  return { value, next: i };
+}
+
+function unwrapMssqlValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{")) return trimmed;
+  const { value, next } = readBraced(trimmed, 0);
+  return `${value}${trimmed.slice(next)}`.trim();
+}
+
+function extractMssqlHost(raw: string): string | null {
+  let value = unwrapMssqlValue(raw);
+  if (value === "") return null;
+  if (value.startsWith("[")) {
+    const close = value.indexOf("]");
+    if (close < 0) return null;
+    const ipv6 = value.slice(1, close).trim();
+    return ipv6 === "" || LOCAL_HOST.test(ipv6) || !/^[0-9A-Fa-f:]+$/.test(ipv6) ? null : ipv6;
+  }
+  const sep = value.search(/[\\:,]/);
+  if (sep >= 0) value = value.slice(0, sep);
+  value = value.trim();
+  return MSSQL_HOST.test(value) && !LOCAL_HOST.test(value) ? value : null;
+}
+
+function readMssqlUrlTail(text: string, start: number): string {
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\r" || ch === "\n" || ch === "<" || ch === ">") break;
+    i += 1;
+  }
+  return text.slice(start, i);
+}
+
+function parseMssqlUrlHosts(urlTail: string): string[] {
+  const found: string[] = [];
+  let i = 0;
+
+  if (urlTail.startsWith("//")) {
+    i = 2;
+    let authority = "";
+    while (i < urlTail.length) {
+      const ch = urlTail[i]!;
+      if (ch === ";" || ch === "/" || ch === "?") break;
+      if (ch === "{") {
+        const braced = readBraced(urlTail, i);
+        authority += `{${braced.value.replaceAll("}", "}}")}}`;
+        i = braced.next;
+      } else {
+        authority += ch;
+        i += 1;
+      }
+    }
+    const host = extractMssqlHost(authority);
+    if (host !== null) found.push(host);
+    if (urlTail[i] === "/") {
+      while (i < urlTail.length && urlTail[i] !== ";" && urlTail[i] !== "?") i += 1;
+    }
+  }
+
+  if (urlTail[i] === ";" || urlTail[i] === "?") i += 1;
+  else return found;
+
+  while (i < urlTail.length) {
+    while (i < urlTail.length && urlTail[i] === ";") i += 1;
+    if (i >= urlTail.length) break;
+
+    const keyStart = i;
+    while (i < urlTail.length && urlTail[i] !== "=" && urlTail[i] !== ";") i += 1;
+    if (i >= urlTail.length || urlTail[i] === ";") {
+      i += 1;
+      continue;
+    }
+    const key = urlTail.slice(keyStart, i).trim().toLowerCase();
+    i += 1;
+
+    while (i < urlTail.length && (urlTail[i] === " " || urlTail[i] === "\t")) i += 1;
+    let rawValue = "";
+    if (urlTail[i] === "{") {
+      const braced = readBraced(urlTail, i);
+      rawValue = braced.value;
+      i = braced.next;
+      const tailStart = i;
+      while (i < urlTail.length && urlTail[i] !== ";") i += 1;
+      rawValue += urlTail.slice(tailStart, i);
+    } else {
+      const valStart = i;
+      while (i < urlTail.length && urlTail[i] !== ";") i += 1;
+      rawValue = urlTail.slice(valStart, i);
+    }
+    if (urlTail[i] === ";") i += 1;
+
+    if (key === "servername" || key === "server") {
+      const host = extractMssqlHost(rawValue);
+      if (host !== null) found.push(host);
+    }
+  }
+  return found;
+}
 
 /** 출력 가림용 MSSQL JDBC URL 호스트 수집(DB 가드 판정·운영 지문에는 쓰지 않는다). */
 export function mssqlHostsIn(text: string): string[] {
   const found: string[] = [];
-  for (const match of text.matchAll(/jdbc:(?:jtds:)?sqlserver:\/\/([A-Za-z0-9._-]+)/gi)) {
-    found.push(match[1]!);
+  for (const match of text.matchAll(/jdbc:(?:jtds:)?sqlserver:/gi)) {
+    const start = (match.index ?? 0) + match[0].length;
+    found.push(...parseMssqlUrlHosts(readMssqlUrlTail(text, start)));
   }
-  for (const url of text.matchAll(/jdbc:sqlserver:[^"'<>\s]*/gi)) {
-    for (const match of url[0].matchAll(/[;:?]\s*serverName\s*=\s*([A-Za-z0-9._-]+)/gi)) {
-      found.push(match[1]!);
+  return [...new Set(found)];
+}
+
+function xmlTextSegments(xml: string): string[] {
+  const segments: string[] = [];
+  let i = 0;
+  while (i < xml.length) {
+    if (xml.startsWith("<![CDATA[", i)) {
+      const end = xml.indexOf("]]>", i + 9);
+      if (end < 0) {
+        segments.push(xml.slice(i + 9));
+        break;
+      }
+      segments.push(xml.slice(i + 9, end));
+      i = end + 3;
+    } else if (xml.startsWith("<!--", i)) {
+      const end = xml.indexOf("-->", i + 4);
+      if (end < 0) {
+        segments.push(xml.slice(i + 4));
+        break;
+      }
+      segments.push(xml.slice(i + 4, end));
+      i = end + 3;
+    } else if (xml[i] === "<") {
+      i += 1;
+      while (i < xml.length && xml[i] !== ">") {
+        const ch = xml[i]!;
+        if (ch === '"' || ch === "'") {
+          const end = xml.indexOf(ch, i + 1);
+          if (end < 0) {
+            segments.push(xml.slice(i + 1));
+            i = xml.length;
+            break;
+          }
+          segments.push(xml.slice(i + 1, end));
+          i = end + 1;
+        } else {
+          i += 1;
+        }
+      }
+      if (i < xml.length && xml[i] === ">") i += 1;
+    } else {
+      const end = xml.indexOf("<", i);
+      if (end < 0) {
+        segments.push(xml.slice(i));
+        break;
+      }
+      segments.push(xml.slice(i, end));
+      i = end;
     }
   }
-  return found.filter((host) => !LOCAL_HOST.test(host));
+  return segments;
 }
 
 /**
@@ -413,13 +578,16 @@ export function workspaceHosts(workspacePath: string, contextXml: string | null 
       return [];
     }
     // DB 가드는 XML 숫자 참조(&#46; 등)를 풀어 읽는다. 가릴 호스트도 푼 글에서 모은다.
-    return [text, decodeCharacterReferences(text)].flatMap((source) =>
+    const oracleHosts = [text, decodeCharacterReferences(text)].flatMap((source) =>
       [
         ...[...source.matchAll(/jdbc:[^"'<>\s]*?@(?:\/\/)?([A-Za-z0-9._-]+)/gi)].map((match) => match[1]!),
         ...[...source.matchAll(/\(\s*HOST\s*=\s*([A-Za-z0-9._-]+)\s*\)/gi)].map((match) => match[1]!),
-        ...mssqlHostsIn(source),
       ].filter((host) => !LOCAL_HOST.test(host)),
     );
+    const mssqlHosts = xmlTextSegments(text).flatMap((segment) =>
+      [segment, decodeCharacterReferences(segment)].flatMap((source) => mssqlHostsIn(source)),
+    );
+    return [...oracleHosts, ...mssqlHosts];
   });
 }
 

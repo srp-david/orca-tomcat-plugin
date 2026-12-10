@@ -1045,19 +1045,30 @@ test("erp-dcode doctor는 MSSQL_TEST에 DB_UNVERIFIED(sfw_conf.xml)를 싣고 �
   assert.ok(data.checks.every((check) => check.ok));
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "doctor는 인스턴스 폴더를 만들지 않는다");
 
-  const maskedHost = "mssqlfake";
+  const maskedHosts = ["mssqlfake", "mssqlappfake", "mssqlbracefake", "mssqlaliasfake"];
   const maskedWorkspace = fakeDcode("dcode-doc-mssql-mask", {
     sfwConf: dcodeSfwConf({
-      udConnections: `<ud_connections><conn id="${maskedHost}_TEST" url="jdbc:sqlserver://${maskedHost}:1433;databaseName=test"/></ud_connections>`,
+      udConnections: `<ud_connections>
+        <conn id="mssqlfake_TEST" url="jdbc:sqlserver://mssqlfake:1433;databaseName=test"/>
+        <conn id="mssqlappfake_APP" url="jdbc:sqlserver://;applicationName=My App;serverName=mssqlappfake;databaseName=DEV"/>
+        <conn id="mssqlbracefake_BRACE" url="jdbc:sqlserver://;serverName={mssqlbracefake};databaseName=DEV"/>
+        <conn id="mssqlaliasfake_ALIAS" url="jdbc:sqlserver://;applicationName={a;b};server={mssqlaliasfake\\INST:1433};databaseName=DEV"/>
+      </ud_connections>`,
     }),
   });
   const maskedRes = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", maskedWorkspace);
   assert.ok(maskedRes.ok && "checks" in maskedRes.data, JSON.stringify(maskedRes));
-  assert.equal(JSON.stringify(maskedRes).toLowerCase().includes(maskedHost), false, JSON.stringify(maskedRes));
-  assert.deepEqual(maskedRes.data.dbNotices, [{ code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" }]);
+  const rawMasked = JSON.stringify(maskedRes).toLowerCase();
+  for (const host of maskedHosts) {
+    assert.equal(rawMasked.includes(host), false, `${host} in ${rawMasked}`);
+  }
+  assert.deepEqual(
+    maskedRes.data.dbNotices,
+    maskedHosts.map(() => ({ code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" })),
+  );
   assert.deepEqual(maskedRes.data.dbSummary, [
     { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
-    { name: "***", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+    ...maskedHosts.map(() => ({ name: "***", source: "sfw_conf.xml", target: "DEV 판정 불가" })),
   ]);
 });
 

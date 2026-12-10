@@ -260,7 +260,7 @@ test("작업트리 DB 설정의 호스트는 XML 숫자 참조를 풀어 모은�
   assert.ok(hosts.includes("tns.fake.example"), hosts.join(","));
 });
 
-test("workspaceHosts는 판정 불가 MSSQL JDBC URL의 호스트도 수집하고 로컬 주소는 제외한다", () => {
+test("workspaceHosts는 판정 불가 MSSQL JDBC URL의 속성 공백·중괄호·server 별칭·깨진 XML 호스트도 수집하고 로컬 주소는 제외한다", () => {
   const worktree = path.join(tmp, "mssql-hosts");
   const context = path.join(worktree, "src", "main", "webapp", "META-INF", "context.xml");
   const sfwConf = path.join(worktree, "src", "main", "webapp", "WEB-INF", "config", "sfw_conf.xml");
@@ -270,6 +270,8 @@ test("workspaceHosts는 판정 불가 MSSQL JDBC URL의 호스트도 수집하�
     context,
     `<Context>
       <Resource name="DUZON" url="jdbc:sqlserver://duzonfake:1433;DatabaseName=duzon"/>
+      <Resource name="APP" url='jdbc:sqlserver://;applicationName="My App";serverName=mssqlappfake;databaseName=DEV'/>
+      <Resource name="APOS" url="jdbc:sqlserver://;applicationName=O'Brien App;serverName=mssqlaposfake;databaseName=DEV"/>
       <Resource name="LOCAL" url="jdbc:sqlserver://localhost:1433;DatabaseName=local"/>
       <Resource name="LOOP" url="jdbc:sqlserver://;serverName=127.0.0.1;portNumber=1433"/>
     </Context>`,
@@ -280,13 +282,38 @@ test("workspaceHosts는 판정 불가 MSSQL JDBC URL의 호스트도 수집하�
       <conn id="M1" url="jdbc:sqlserver://mssqlfake\\SQLEXPRESS:1433;databaseName=test"/>
       <conn id="M2" url="JDBC:JTDS:SQLSERVER://jtdsfake:1433/db"/>
       <conn id="M3" url="jdbc:sqlserver://;SERVERNAME=&#115;rvfake;databaseName=test"/>
+      <conn id="M4" url="jdbc:sqlserver://;serverName={mssqlbracefake};databaseName=DEV"/>
+      <conn id="M5" url="jdbc:sqlserver://;applicationName={a;server=decoyhost};server={mssqlaliasfake\\INST:1433};databaseName=DEV"/>
+      <conn id="M6" url="jdbc:sqlserver://;applicationName={my app}};b};serverName=mssqlescapefake;databaseName=DEV"/>
+      <conn id="M7" url="jdbc:sqlserver://{mssqlauthbracefake\\INST:1433};databaseName=DEV"/>
+      <url>jdbc:sqlserver://;applicationName=My Body App;serverName=mssqlbodyfake;databaseName=DEV</url>
     </ud_connections></config>`,
   );
   const hosts = workspaceHosts(worktree);
-  for (const expected of ["duzonfake", "mssqlfake", "jtdsfake", "srvfake"]) {
+  for (const expected of [
+    "duzonfake",
+    "mssqlappfake",
+    "mssqlaposfake",
+    "mssqlfake",
+    "jtdsfake",
+    "srvfake",
+    "mssqlbracefake",
+    "mssqlaliasfake",
+    "mssqlescapefake",
+    "mssqlauthbracefake",
+    "mssqlbodyfake",
+  ]) {
     assert.ok(hosts.includes(expected), `${expected} in ${hosts.join(",")}`);
   }
+  assert.equal(hosts.includes("decoyhost"), false, hosts.join(","));
   for (const local of ["localhost", "127.0.0.1", "0.0.0.0"]) {
     assert.equal(hosts.includes(local), false, local);
   }
+
+  const broken = path.join(tmp, "mssql-hosts-broken");
+  const brokenContext = path.join(broken, "src", "main", "webapp", "META-INF", "context.xml");
+  fs.mkdirSync(path.dirname(brokenContext), { recursive: true });
+  fs.writeFileSync(brokenContext, `<Context><Resource url="jdbc:sqlserver://;applicationName=My App;serverName={mssqlbrokenfake}`);
+  const brokenHosts = workspaceHosts(broken);
+  assert.ok(brokenHosts.includes("mssqlbrokenfake"), brokenHosts.join(","));
 });
