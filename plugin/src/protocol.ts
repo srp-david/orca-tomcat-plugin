@@ -58,7 +58,7 @@ export type ActiveWorkspace =
       instance: InstanceDetail | null;
     }
   | {
-      /** later: 알아보지만 아직 기동하지 않는 프로젝트(erp-dcode) */
+      /** later: 알아보지만 아직 기동하지 않는 프로젝트 */
       kind: "non-erp" | "remote" | "later";
       workspacePath: string;
       workspaceKey: null;
@@ -226,7 +226,7 @@ export type WorkspaceOption = {
 };
 
 /** 패널 카드와 카드 명령의 대상. 활성 워크트리가 ERP가 아니어도 고를 수 있다. */
-/** 알아보지만 아직 기동하지 않는 프로젝트(erp-dcode)의 작업트리. 선택기에 고를 수 없게 보인다. */
+/** 알아보지만 아직 기동하지 않는 프로젝트의 작업트리. 선택기에 고를 수 없게 보인다. */
 export type UnsupportedWorkspace = { project: string; label: string; reason: string };
 
 export type SelectedWorkspace = {
@@ -255,7 +255,7 @@ export type ActionNotice = {
 
 export type RunnerSnapshot = {
   active: ActiveWorkspace;
-  /** 이 컴퓨터에 열린 erp-gg 작업트리. 표시 한도 안의 것만 싣고 전체 수는 workspacesTotal에 있다. */
+  /** 이 컴퓨터에 열린 ERP 작업트리. 표시 한도 안의 것만 싣고 전체 수는 workspacesTotal에 있다. */
   workspaces: WorkspaceOption[];
   workspacesTotal: number;
   /** 아직 지원하지 않는 프로젝트의 작업트리(표시 한도 안의 것) */

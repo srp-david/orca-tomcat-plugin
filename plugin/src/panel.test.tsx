@@ -5,6 +5,8 @@ import { clampList } from "./budget.ts";
 import {
   botChatSelecting,
   cleanupInstance,
+  dcode,
+  dcodeInstance,
   DEV_READY,
   ENV_READY,
   erp,
@@ -185,7 +187,7 @@ describe("현재 워크트리 카드", () => {
       [scenarios["non-erp"].active, /지원하는 ERP/],
       [{ kind: "remote", workspacePath: "/home/fake", workspaceKey: null, ...labels }, /원격/],
       [{ kind: "truncated", workspacePath: null, workspaceKey: null, ...labels }, /목록이 잘려/],
-      [scenarios.empty.active, /erp-gg 또는 erp-ggfac 작업트리를 열면/],
+      [scenarios.empty.active, /erp-gg, erp-ggfac, erp-dcode 작업트리를 열면/],
     ] as const) {
       const { view } = await show(snapshot({ active, instances: [] }));
       const empty = view.find({ type: "EmptyState", label: "열려 있는 로컬 ERP 작업트리가 없습니다" });
@@ -419,8 +421,8 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
 
   test("판정할 수 없는 접속은 실행 탭에서 개발로 본다고 경고하고 기동은 막지 않는다", async () => {
     const { view } = await show(scenarios["db-unverified"]);
-    assert.ok(view.find({ text: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): FACTORY" }));
-    assert.ok(view.find({ type: "Callout", label: "DB 설정 경고", text: /FACTORY의 접속 형식을 판정할 수 없어/ }));
+    assert.ok(view.find({ text: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): context.xml의 FACTORY" }));
+    assert.ok(view.find({ type: "Callout", label: "DB 설정 경고", text: /context\.xml의 FACTORY은\(는\) 접속 형식을 판정할 수 없어/ }));
     assert.equal(view.find({ role: "button", text: "기동" })?.disabled, false);
     assertClean(view);
   });
@@ -608,9 +610,14 @@ describe("인스턴스 목록", () => {
 
   test("여러 프로젝트의 인스턴스를 실제 프로젝트별로 묶고 행 배지는 상태와 보조 표시 하나로 줄인다", async () => {
     const { view } = await showList(multiProject());
-    assert.deepEqual(view.findAll({ type: "List" }).map(({ label }) => label), ["erp-gg Tomcat 인스턴스", "erp-ggfac Tomcat 인스턴스"]);
+    assert.deepEqual(
+      view.findAll({ type: "List" }).map(({ label }) => label),
+      ["erp-gg Tomcat 인스턴스", "erp-ggfac Tomcat 인스턴스", "erp-dcode Tomcat 인스턴스"],
+    );
     const ggfacRows = view.findAll({ type: "ListItem" }).filter(({ path }) => path.startsWith(view.find({ type: "List", label: "erp-ggfac Tomcat 인스턴스" })!.path));
     assert.deepEqual(ggfacRows.map(({ label }) => label), ["fix-sys0117-save"]);
+    const dcodeRows = view.findAll({ type: "ListItem" }).filter(({ path }) => path.startsWith(view.find({ type: "List", label: "erp-dcode Tomcat 인스턴스" })!.path));
+    assert.deepEqual(dcodeRows.map(({ label }) => label), ["erp-dcode"]);
     assert.ok(view.find({ type: "Badge", text: "실행 중 0" }));
     const goneRow = view.findAll({ type: "ListItem" }).find(({ label }) => label === "gone")!;
     const goneBadges = view.findAll({ type: "Badge" }).filter(({ path }) => path.startsWith(`${goneRow.path}/`));
@@ -1443,10 +1450,11 @@ describe("여러 프로젝트", () => {
   const SETTINGS = {
     "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u",
     "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
+    "erp-dcode.prodDatabases": "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d",
   };
   const SAVE_REQUESTS = { "runner.armSettings": { ok: true, expiresInSeconds: 60 }, "runner.saveSettings": { ok: true } };
 
-  test("선택기는 프로젝트 머리 아래 작업트리를 두고, 아직 지원하지 않는 erp-dcode는 고를 수 없게 보이며 이유를 적는다", async () => {
+  test("선택기는 세 프로젝트(erp-gg, erp-ggfac, erp-dcode) 머리 아래 작업트리를 두고 erp-dcode 미지원 안내를 보이지 않는다", async () => {
     const { view } = await show(multiProject());
     const select = view.find({ type: "Select", label: "로컬 ERP 작업트리" })!;
     assert.deepEqual(select.props.options, [
@@ -1454,10 +1462,10 @@ describe("여러 프로젝트", () => {
       { value: "key-erp-gg", label: "\u3000erp-gg · feat/fake [실행 중 :18080]" },
       { value: "project:erp-ggfac", label: "erp-ggfac", disabled: true },
       { value: "key-erp-ggfac", label: "\u3000fix-sys0117-save · fix/sys0117-save" },
-      { value: "project:erp-dcode", label: "erp-dcode (아직 지원하지 않음)", disabled: true },
-      { value: "later:erp-dcode:0", label: "\u3000erp-dcode · main", disabled: true },
+      { value: "project:erp-dcode", label: "erp-dcode", disabled: true },
+      { value: "key-erp-dcode", label: "\u3000erp-dcode · main [실행 중 :18083]" },
     ]);
-    assert.ok(view.find({ type: "Text", text: /erp-dcode 작업트리 1개는 아직 지원하지 않아 고를 수 없습니다/ }));
+    assert.equal(shows(view, /아직 지원하지/), false, "erp-dcode 미지원 안내는 없다");
     assert.equal(only(view.findAll({ type: "Card" })).props.description, "erp-ggfac · fix/sys0117-save", "카드 설명에 프로젝트 이름을 둔다");
     const refresh = view.find({ role: "button", label: "새로고침" })!;
     const row = refresh.path.slice(0, refresh.path.lastIndexOf("/"));
@@ -1495,7 +1503,11 @@ describe("여러 프로젝트", () => {
     assert.equal(view.valueOf(picker), "erp-ggfac");
     assert.deepEqual(
       (picker.props.options as { value: string; label: string }[]).map(({ label }) => label),
-      ["erp-gg · 운영 접속 2건 · 비밀번호 2/2", "erp-ggfac · 운영 접속 2건 · 비밀번호 1/2"],
+      [
+        "erp-gg · 운영 접속 2건 · 비밀번호 2/2",
+        "erp-ggfac · 운영 접속 2건 · 비밀번호 1/2",
+        "erp-dcode · 운영 접속 1건 · 비밀번호 1/1",
+      ],
       "프로젝트마다 상태 요약을 붙인다",
     );
     await expand(view);
@@ -1543,6 +1555,71 @@ describe("여러 프로젝트", () => {
     assert.equal(only(view.findAll({ type: "Card" })).props.description, "erp-ggfac · fix/sys0117-save");
     await view.press({ text: "재시작" });
     assert.deepEqual(requestsOf(host, "runner.restart"), [{ workspaceKey: "key-erp-ggfac", instanceId: own.id, instanceUuid: own.instanceUuid }]);
+  });
+
+  test("erp-dcode 카드는 sfw_conf.xml의 MSSQL_TEST 판정 불가 요약·경고를 보이고 기동을 막지 않으며 같은 명령을 쓴다", async () => {
+    const { view } = await show(scenarios["erp-dcode-unverified"]);
+    assert.equal(only(view.findAll({ type: "Card" })).props.description, "erp-dcode · main");
+    assert.ok(view.find({ text: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): sfw_conf.xml의 MSSQL_TEST" }));
+    assert.ok(view.find({ type: "Callout", label: "DB 설정 경고", text: /sfw_conf\.xml의 MSSQL_TEST은\(는\) 접속 형식을 판정할 수 없어/ }));
+    assert.equal(view.find({ role: "button", text: "기동" })?.disabled, false);
+    assert.ok(view.find({ type: "Text", text: "erp-dcode 운영 접속 1/1" }));
+    assertClean(view);
+    await view.unmount();
+
+    const own = dcodeInstance();
+    const running = await show(snapshot({ active: dcode(own), instances: [own] }));
+    assert.equal(only(running.view.findAll({ type: "Card" })).props.description, "erp-dcode · main");
+    await running.view.press({ text: "재시작" });
+    assert.deepEqual(requestsOf(running.host, "runner.restart"), [{ workspaceKey: "key-erp-dcode", instanceId: own.id, instanceUuid: own.instanceUuid }]);
+    assertClean(running.view);
+  });
+
+  test("erp-dcode 카드의 RENDER_FAILED 사전 진단은 버튼 위에 한국어 제목·파일·항목과 오류 코드 RENDER_FAILED를 보인다", async () => {
+    const renderFailed = preflightOf({
+      status: "config_issue",
+      label: "설정 확인 필요",
+      title: "인스턴스 경로 치환 대상을 확인하세요",
+      detail:
+        "[erp-dcode] 작업트리 WEB-INF/config/sfw_conf.xml에서 인스턴스 경로로 치환할 대상(누락: WORK_DIR · 중복: UPLOAD_DIR)을 정확히 하나씩 찾지 못했습니다. WEB-INF/config/sfw_conf.xml을(를) 확인하세요.",
+      code: "RENDER_FAILED",
+      fix: "workspace",
+    });
+    const { view } = await show(snapshot({ active: dcode(null), selected: selectedOf(dcode(null), renderFailed) }));
+    const callout = only(view.findAll({ type: "Callout", label: "인스턴스 경로 치환 대상을 확인하세요" }));
+    assert.equal(callout.props.tone, "warning");
+    assert.match(callout.text, /WEB-INF\/config\/sfw_conf\.xml/);
+    assert.match(callout.text, /누락: WORK_DIR/);
+    assert.match(callout.text, /중복: UPLOAD_DIR/);
+    assert.match(callout.text, /오류 코드 RENDER_FAILED/);
+    const start = view.find({ role: "button", text: "기동" })!;
+    assert.ok(callout.path < start.path, "RENDER_FAILED 안내는 버튼보다 위에 있다");
+    assertClean(view);
+  });
+
+  test("설정 탭에서 erp-dcode의 경로와 비밀번호를 고쳐 저장하면 erp-dcode 몫만 보낸다", async () => {
+    const { view, host } = await show(scenarios["erp-dcode-unverified"], SAVE_REQUESTS, { tab: "settings", settings: SETTINGS });
+    const picker = view.find({ type: "Select", label: "프로젝트" })!;
+    assert.equal(view.valueOf(picker), "erp-dcode");
+    await expand(view);
+    await view.type({ label: "erp-dcode JDK 8 홈" }, "C:\\fake\\dcode-jdk8");
+    await view.type({ label: "erp-dcode HYPERTEXERP 비밀번호" }, "fake-dcode-pass");
+    assert.ok(view.find({ type: "Text", text: "erp-dcode 고친 칸 2개" }));
+    await view.press({ role: "button", text: "저장" });
+    const { requestId } = requestsOf(host, "runner.armSettings").at(-1) as { requestId: string };
+    await view.post("runner.settingsArmed", { requestId, token: "t-dcode" });
+    assert.deepEqual(requestsOf(host, "runner.saveSettings"), [
+      {
+        token: "t-dcode",
+        project: "erp-dcode",
+        changes: { jdk8Home: "C:\\fake\\dcode-jdk8" },
+        base: { jdk8Home: "" },
+        passwords: { HYPERTEXERP: "fake-dcode-pass" },
+        prodView: SETTINGS["erp-dcode.prodDatabases"],
+      },
+    ]);
+    assert.ok(view.find({ type: "Callout", text: /erp-dcode 설정을 저장했습니다/ }));
+    assertClean(view);
   });
 });
 
@@ -1682,6 +1759,24 @@ describe("설정 내보내기·가져오기", () => {
       assert.equal(savedFiles(host)[0]!.data.includes("NEW"), false);
       assert.ok(view.find({ type: "Callout", text: /저장하지 않은 변경은 포함되지 않습니다/ }));
     });
+
+    test("erp-dcode 단독과 세 프로젝트 전체를 내보낼 수 있다", async () => {
+      const DCODE = "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d";
+      const { view, host } = await openTransfer({ settings: { ...SETTINGS, "erp-dcode.prodDatabases": DCODE } });
+      await exportAs(view, "erp-dcode");
+      const single = savedFiles(host)[0]!;
+      assert.equal(single.suggestedName, "tomcat-runner-settings-erp-dcode.json");
+      assert.deepEqual(JSON.parse(single.data), {
+        format: "orca-tomcat-runner.settings",
+        version: 1,
+        projects: {
+          "erp-dcode": { prodDatabases: [{ name: "HYPERTEXERP", host: "prod4-db.fake.example", port: 1521, sid: "PROD4", username: "fake-d" }] },
+        },
+      });
+      await exportAs(view, "all");
+      assert.deepEqual(Object.keys(JSON.parse(savedFiles(host)[1]!.data).projects), ["erp-gg", "erp-ggfac", "erp-dcode"]);
+      assertClean(view);
+    });
   });
 
   describe("내용 보기", () => {
@@ -1774,7 +1869,7 @@ describe("설정 가져오기 (붙여넣기)", () => {
     assert.match(rowText(view, "erp-gg", "OLD"), /지워짐/);
     assert.equal(/비밀번호/.test(rowText(view, "erp-gg", "OLD")), false, "비밀번호가 없던 이름은 비밀번호가 지워진다고 하지 않는다");
     assert.ok(view.find({ type: "Text", text: /erp-gg 보관함에 저장된 비밀번호 1건이 지워집니다/ }));
-    assert.ok(view.find({ type: "Text", text: /파일에 없는 erp-ggfac은\(는\) 그대로 둡니다/ }));
+    assert.ok(view.find({ type: "Text", text: /파일에 없는 erp-ggfac, erp-dcode은\(는\) 그대로 둡니다/ }));
     assert.deepEqual([requestsOf(host, "runner.armSettings"), requestsOf(host, "runner.importSettings")], [[], []], "미리보기만으로는 worker에 보내지 않는다");
     assert.equal(JSON.stringify(host.data()), before, "설정·보관함·저장소가 그대로다");
     assertClean(view);
@@ -1996,6 +2091,39 @@ describe("설정 가져오기 (붙여넣기)", () => {
     assert.match(view.find({ type: "Callout", label: "가져오지 못했습니다" })?.text ?? "", /정리하면 64 KiB를 넘어/);
     assert.equal(previewShown(), false);
     assert.equal(view.persisted.plugin.settingsImport ?? null, null);
+  });
+
+  test("erp-dcode 운영 DB 접속을 가져오면 미리보기와 저장에 erp-dcode만 담고 erp-gg·erp-ggfac은 그대로 둔다", async () => {
+    const DCODE_OLD = "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d";
+    const DCODE_NEW_FILE = fileOf({
+      "erp-dcode": {
+        prodDatabases: [
+          item("HYPERTEXERP", "prod4-db.fake.example", 1521, "PROD4", "fake-d"),
+          item("DCODE_EXTRA", "prod5-db.fake.example", 1521, "PROD5", "fake-d2"),
+        ],
+      },
+    });
+    const host = mockHost({
+      settings: { ...SETTINGS, "erp-dcode.prodDatabases": DCODE_OLD },
+      requests: {
+        "runner.snapshot": STATE,
+        "runner.visibility": null,
+        ...ARMED,
+        "runner.importSettings": { ok: true },
+      },
+    });
+    view = await mount(panel, { host, persisted: { plugin: { runnerTab: "settings" } } });
+    await expand(view, "가져오기");
+    await paste(view, DCODE_NEW_FILE);
+    assert.ok(view.find({ type: "Callout", label: "가져오기 미리보기 · 아직 저장하지 않았습니다" }));
+    assert.match(rowText(view, "erp-dcode", "HYPERTEXERP"), /그대로/);
+    assert.match(rowText(view, "erp-dcode", "DCODE_EXTRA"), /새로 생김/);
+    assert.ok(view.find({ type: "Text", text: /파일에 없는 erp-gg, erp-ggfac은\(는\) 그대로 둡니다/ }));
+    await view.press({ role: "button", text: "확인하고 저장" });
+    await announce(view, host, "dcode-import-token");
+    assert.deepEqual(requestsOf(host, "runner.importSettings"), [{ token: "dcode-import-token", text: DCODE_NEW_FILE, base: { "erp-dcode": DCODE_OLD } }]);
+    assert.ok(view.find({ type: "Callout", label: "설정을 가져왔습니다", text: /erp-dcode 운영 DB 접속을 파일의 목록으로 바꿨습니다/ }));
+    assertClean(view);
   });
 
   test("재검토 288-1 기억된 값이 글이 아니면 버리고 평소 화면을 보인다", async () => {

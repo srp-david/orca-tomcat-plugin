@@ -266,13 +266,15 @@ function describeFailure(code: ErrorCode, details: Record<string, unknown> | und
         detail: `[${project}] 작업트리에 src/main/webapp/WEB-INF/config/sfw_conf.xml이 없습니다. 작업트리 파일을 확인하세요.`,
         fix: "workspace",
       };
-    case "XML_REJECTED":
+    case "XML_REJECTED": {
+      const targets = project === "erp-dcode" ? "context.xml, sfw_conf.xml 또는 web.xml" : "context.xml 또는 sfw_conf.xml";
       return {
         status: "config_issue",
-        title: "DB 설정 XML을 해석할 수 없습니다",
-        detail: `[${project}] 작업트리의 context.xml 또는 sfw_conf.xml에 안전하게 해석할 수 없는 내용(DOCTYPE, 외부 참조 등)이 있습니다. 파일을 확인하세요.`,
+        title: "설정 XML을 해석할 수 없습니다",
+        detail: `[${project}] 작업트리의 ${targets}에 안전하게 해석할 수 없는 내용(DOCTYPE, 외부 참조 등)이 있습니다. 파일을 확인하세요.`,
         fix: "workspace",
       };
+    }
     case "RENDER_FAILED":
       return renderFailed(project, details);
     case "CONFIG_MISSING":

@@ -97,11 +97,11 @@ export const NO_SECRETS: ProdSecretsView = { protection: "os-keyring", saved: []
 
 /** 프로젝트별 운영 요약. 적지 않은 프로젝트는 운영 접속이 없다. */
 export function prodLists(patch: Partial<Record<ErpType, ProdAllowlistView | null>> = {}): Record<ErpType, ProdAllowlistView | null> {
-  return { "erp-gg": null, "erp-ggfac": null, ...patch };
+  return { "erp-gg": null, "erp-ggfac": null, "erp-dcode": null, ...patch };
 }
 
 export function prodSecretsOf(patch: Partial<Record<ErpType, ProdSecretsView>> = {}): Record<ErpType, ProdSecretsView> {
-  return { "erp-gg": NO_SECRETS, "erp-ggfac": NO_SECRETS, ...patch };
+  return { "erp-gg": NO_SECRETS, "erp-ggfac": NO_SECRETS, "erp-dcode": NO_SECRETS, ...patch };
 }
 
 export const ENV_READY: EnvironmentView = {
@@ -274,26 +274,61 @@ export function ggfacInstance(patch: Partial<InstanceDetail> = {}): InstanceDeta
   });
 }
 
+const DCODE_WORKSPACE = "C:\\work\\fake\\erp-dcode";
+
+/** erp-dcode 작업트리. 인스턴스가 있으면 그 기록도 erp-dcode이다. */
+export function dcode(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind: "erp" }> {
+  return {
+    kind: "erp",
+    workspacePath: DCODE_WORKSPACE,
+    workspaceKey: "key-erp-dcode",
+    displayName: "erp-dcode",
+    branch: "main",
+    erpType: "erp-dcode",
+    instance: own,
+  };
+}
+
+export function dcodeInstance(patch: Partial<InstanceDetail> = {}): InstanceDetail {
+  return instance({
+    id: "eeeeeeeeeeee",
+    instanceUuid: "00000000-0000-4000-8000-00000000000e",
+    erpType: "erp-dcode",
+    workspaceKey: "key-erp-dcode",
+    displayPath: DCODE_WORKSPACE,
+    workspaceName: "erp-dcode",
+    httpPort: 18083,
+    ports: { http: 18083, shutdown: 18503, jdwp: null },
+    url: "http://127.0.0.1:18083/hypertexERP/",
+    openableUrl: "http://127.0.0.1:18083/hypertexERP/",
+    ...patch,
+  });
+}
+
 const GGFAC_PROD_BLOCKED = "erp-ggfac 운영 접속 1건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 erp-ggfac을(를) 고르고 입력하세요.";
 
-/** erp-gg·erp-ggfac 작업트리가 함께 열려 있고 erp-dcode 작업트리는 아직 지원하지 않는 상태 */
+/** erp-gg·erp-ggfac·erp-dcode 세 프로젝트의 작업트리가 함께 열려 있는 상태 */
 export function multiProject(dbPreflight: DbPreflight = DEV_READY): RunnerSnapshot {
   const ggRunning = instance();
   const chosen = selectedOf(ggfac(null), dbPreflight);
   const gg = selectedOf(erp(ggRunning));
+  const dcRunning = dcodeInstance();
+  const dc = selectedOf(dcode(dcRunning));
   return snapshot({
     active: ggfac(null),
     selected: chosen,
-    workspaces: [optionOf(gg), optionOf(chosen)],
-    unsupportedWorkspaces: [{ project: "erp-dcode", label: "erp-dcode · main", reason: "아직 지원하지 않음(다음 단계) · S-Framework 1.0 설정 치환이 필요합니다" }],
-    instances: [ggRunning, ggfacInstance({ status: "stopped", phase: "idle", alive: false, pid: null, openableUrl: null }), cleanupInstance()],
+    workspaces: [optionOf(gg), optionOf(chosen), optionOf(dc)],
+    unsupportedWorkspaces: [],
+    instances: [ggRunning, ggfacInstance({ status: "stopped", phase: "idle", alive: false, pid: null, openableUrl: null }), dcRunning, cleanupInstance()],
     prodAllowlist: prodLists({
       "erp-gg": { count: 2, entries: ["HYPERTEXERP PROD ***:1521/prod1", "FACTORY PROD ***:1521/prod2"], error: null },
       "erp-ggfac": { count: 2, entries: ["HYPERTEXERP PROD ***:1521/prod3", "CONTROL PROD ***:1521/prod1"], error: null },
+      "erp-dcode": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod4"], error: null },
     }),
     prodSecrets: prodSecretsOf({
       "erp-gg": { protection: "os-keyring", saved: [true, true], blocked: null },
       "erp-ggfac": { protection: "os-keyring", saved: [true, false], blocked: GGFAC_PROD_BLOCKED },
+      "erp-dcode": { protection: "os-keyring", saved: [true], blocked: null },
     }),
   });
 }
@@ -377,15 +412,30 @@ export const scenarios = {
     selected: selectedOf(
       erp(null),
       preflightOf({
-        detail: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): FACTORY",
+        detail: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): context.xml의 FACTORY",
         warnings: [
-          "FACTORY의 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
+          "context.xml의 FACTORY은(는) 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
         ],
       }),
       ENV_READY,
     ),
     prodAllowlist: prodLists({ "erp-gg": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod1"], error: null } }),
     prodSecrets: prodSecretsOf({ "erp-gg": { protection: "os-keyring", saved: [true], blocked: null } }),
+  }),
+  "erp-dcode-unverified": snapshot({
+    active: dcode(null),
+    selected: selectedOf(
+      dcode(null),
+      preflightOf({
+        detail: "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): sfw_conf.xml의 MSSQL_TEST",
+        warnings: [
+          "sfw_conf.xml의 MSSQL_TEST은(는) 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
+        ],
+      }),
+      ENV_READY,
+    ),
+    prodAllowlist: prodLists({ "erp-dcode": { count: 1, entries: ["HYPERTEXERP PROD ***:1521/prod4"], error: null } }),
+    prodSecrets: prodSecretsOf({ "erp-dcode": { protection: "os-keyring", saved: [true], blocked: null } }),
   }),
   "prod-keyring-unavailable": snapshot({
     active: erp(null),

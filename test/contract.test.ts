@@ -36,6 +36,11 @@ test("state.json v1의 정의된 필드만 있으면 받아들인다", () => {
   assert.equal(isInstanceState({ ...validState(), pid: null, lastError: { code: "JVM_EXITED", message: "x" } }), true);
 });
 
+test("erp-dcode는 state.json v1과 doctor 봉투 계약에 맞는다", () => {
+  assert.equal(isInstanceState({ ...validState(), erpType: "erp-dcode" }), true);
+  assert.equal(envelope("doctor", { ...validData.doctor![0], erpType: "erp-dcode" }), true);
+});
+
 test("금지 필드나 모르는 필드가 있으면 state.json으로 받아들이지 않는다", () => {
   for (const extra of [{ shutdownToken: "x" }, { password: "fake" }, { jdbcUrl: "x" }]) {
     assert.equal(isInstanceState({ ...validState(), ...extra }), false);

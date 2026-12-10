@@ -61,11 +61,11 @@ export type InstanceStatus = (typeof INSTANCE_STATUSES)[number];
 export const PHASES = ["preparing", "building", "staging", "launching", "health", "ready", "stopping", "idle"] as const;
 export type Phase = (typeof PHASES)[number];
 
-/** Gradle rootProject.name으로 알아보는 ERP 프로젝트. erp-dcode는 알아보기만 하고 아직 기동하지 않는다. */
+/** Gradle rootProject.name으로 알아보는 ERP 프로젝트. */
 export const KNOWN_ERP_TYPES = ["erp-gg", "erp-ggfac", "erp-dcode"] as const;
 export type KnownErpType = (typeof KNOWN_ERP_TYPES)[number];
 /** 기동·설정을 지원하는 프로젝트. state.json·doctor의 erpType은 이 가운데 하나다. */
-export const ERP_TYPES = ["erp-gg", "erp-ggfac"] as const;
+export const ERP_TYPES = ["erp-gg", "erp-ggfac", "erp-dcode"] as const;
 export type ErpType = (typeof ERP_TYPES)[number];
 
 export function isErpType(value: unknown): value is ErpType {

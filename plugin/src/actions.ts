@@ -5,6 +5,7 @@ import { clampComposed, clampText, MAX_FACT_BYTES, MAX_MESSAGE_BYTES } from "./b
 import { explainSystemError, isInstanceId, type ErpType } from "./contract.ts";
 import { PROD_SHOWN_LIMIT, prodAllowlistView, prodEntryViews, type ProdEntryView } from "./db-lines.ts";
 import type { Inspection, Scope, Ticket, Workspace } from "./monitor.ts";
+import { PROJECTS } from "./projects.ts";
 import {
   CLI_MISMATCH,
   controlOf,
@@ -514,7 +515,7 @@ export function createActions(input: ActionsInput): Actions {
     async runCurrent(kind) {
       const ticket = takeTicket("active");
       const { active } = await refreshWorkspaceAndStates();
-      if (active.kind === "later") return `${active.displayName}: 이 프로젝트(erp-dcode)는 아직 지원하지 않습니다(다음 단계). 지금은 erp-gg, erp-ggfac만 기동합니다.`;
+      if (active.kind === "later") return `${active.displayName}: 이 프로젝트는 아직 지원하지 않습니다(다음 단계). 지금은 ${PROJECTS.join(", ")}만 기동합니다.`;
       if (active.kind !== "erp") return NOT_ERP;
       const isStart = kind === "start" || kind === "startDebug";
       if (!isStart && active.instance === null) return "이 워크트리에서 기동한 Tomcat이 없습니다.";

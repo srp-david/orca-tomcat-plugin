@@ -54,7 +54,7 @@ export async function readFocusedId(host: OrcaWorkerApi["host"]): Promise<string
 export type LocalErp = { workspaceKey: string; workspacePath: string; erpType: ErpType; displayName: string; branch: string | null };
 
 /** 알아보지만 아직 기동하지 않는 프로젝트의 작업트리. 선택기에 고를 수 없게만 보인다. */
-export type LaterErp = { project: Exclude<KnownErpType, ErpType>; displayName: string; branch: string | null };
+export type LaterErp = { project: KnownErpType; displayName: string; branch: string | null };
 
 export type Located = {
   active: ActiveWorkspace;

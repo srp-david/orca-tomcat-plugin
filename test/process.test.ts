@@ -309,6 +309,18 @@ test("erp-ggfac도 IntelliJ 실행 설정과 같은 프로필·역할 속성으�
   assert.ok(args.includes(`-DWEBSQUARE_HOME=${paths.websquareHome}`), "인스턴스별 WebSquare 홈을 쓴다");
 });
 
+test("erp-dcode는 -Ddcode.role=web만 넣고 -Dsfw.profile과 -Dgg.role=web은 넣지 않는다", () => {
+  const paths = instancePaths("C:\\home", "0123456789ab");
+  const args = jvmArguments({ erpType: "erp-dcode", tomcatHome: "C:\\tomcat", paths, instanceUuid: UUID, jdwpPort: null });
+  assert.deepEqual(
+    args.filter((arg) => /^-D(?:sfw\.profile|gg\.role|dcode\.role)=/.test(arg)),
+    ["-Ddcode.role=web"],
+  );
+  assert.ok(!args.some((arg) => arg.startsWith("-Dsfw.profile")));
+  assert.ok(!args.includes("-Dgg.role=web"));
+  assert.ok(args.includes(`-DWEBSQUARE_HOME=${paths.websquareHome}`), "인스턴스별 WebSquare 홈을 쓴다");
+});
+
 test("자식 환경에서 JVM·Node 주입 변수를 지운다", () => {
   const env = cleanEnv("C:\\jdk", {
     Path: "p",

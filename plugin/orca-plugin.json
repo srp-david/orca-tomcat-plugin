@@ -94,6 +94,42 @@
         "default": ""
       },
       {
+        "key": "erp-dcode.prodDatabases",
+        "title": "erp-dcode · 운영 DB 접속",
+        "description": "한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널에서 입력합니다(암호화 보관함). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요.",
+        "type": "string",
+        "multiline": true,
+        "default": ""
+      },
+      {
+        "key": "erp-dcode.tomcatHome",
+        "title": "erp-dcode · Tomcat 7 홈",
+        "description": "bin\\bootstrap.jar가 있는 Tomcat 7 폴더. 비우면 자동 탐지(C:\\Program Files\\Apache Software Foundation\\Tomcat 7.*).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "erp-dcode.jdk8Home",
+        "title": "erp-dcode · JDK 8 홈",
+        "description": "Tomcat을 띄울 JDK 8 폴더(bin\\java.exe). 비우면 자동 탐지(C:\\Program Files\\Java\\jdk1.8*).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "erp-dcode.gradleJdkHome",
+        "title": "erp-dcode · JDK 17 홈 (Gradle)",
+        "description": "Gradle 빌드용 JDK 17 폴더(bin\\java.exe). 비우면 자동 탐지(사용자 폴더의 .jdks, Eclipse Adoptium·Java의 jdk-17*).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "erp-dcode.websquareHome",
+        "title": "erp-dcode · WebSquare 홈",
+        "description": "config\\websquare.xml이 있는 폴더. 비우면 자동 탐지(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "pollIntervalSeconds",
         "title": "공통 · 상태 확인 간격(초)",
         "description": "패널이 보일 때 상태를 다시 읽는 간격입니다. 보이지 않으면 더 길게 쉽니다.",

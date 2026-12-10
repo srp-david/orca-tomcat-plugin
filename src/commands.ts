@@ -70,7 +70,16 @@ import {
   verifiedInstanceDir,
 } from "./managed-path.ts";
 import { prodContextXml } from "./prod-context.ts";
-import { deploySfwConf, replaceClasses, stageWebsquareHome, syncLibs, syncWebapp } from "./staging.ts";
+import {
+  deployDcodeSfwConf,
+  deployDcodeWebXml,
+  deploySfwConf,
+  prepareDcodeConfigs,
+  replaceClasses,
+  stageWebsquareHome,
+  syncLibs,
+  syncWebapp,
+} from "./staging.ts";
 import {
   acquireLock,
   instancePaths,
@@ -224,6 +233,7 @@ interface PreparedStart {
   workspace: Workspace;
   config: Config;
   guard: GuardReport;
+  dcodeWebXml?: Buffer;
   options: StartOptions;
   /** 운영 목록이 비어 차단 기준 없이 띄우는 등, 설정 상태 경고 */
   warnings: string[];
@@ -243,16 +253,22 @@ function prepareStart(runtime: Runtime, options: StartOptions): PreparedStart {
   }
   const warnings = requireProdGuard(runtime.home, config.prodFingerprints);
   const lists: DbLists = { prod: config.prodDatabases, allowProd: options.allowProd, prodFingerprints: config.prodFingerprints };
+  // 운영 기동은 작업트리의 개발용 context.xml을 틀로 운영 접속 정보를 채운 결과를 검사한다. 작업트리 파일은 그대로다.
+  const guard = inspectWorkspace(
+    workspace,
+    lists,
+    options.allowProd ? prodContextXml(fs.readFileSync(contextXml), config.prodDatabases) : fs.readFileSync(contextXml),
+  );
+  const dcodeWebXml =
+    workspace.erpType === "erp-dcode"
+      ? prepareDcodeConfigs(workspace.path, guard.sfwConf, instancePaths(runtime.home, workspace.id).app).webXml
+      : undefined;
   return {
     workspace,
     config,
     warnings,
-    // 운영 기동은 작업트리의 개발용 context.xml을 틀로 운영 접속 정보를 채운 결과를 검사한다. 작업트리 파일은 그대로다.
-    guard: inspectWorkspace(
-      workspace,
-      lists,
-      options.allowProd ? prodContextXml(fs.readFileSync(contextXml), config.prodDatabases) : fs.readFileSync(contextXml),
-    ),
+    guard,
+    dcodeWebXml,
     options: { ...options, contextXml: explicit },
   };
 }
@@ -323,8 +339,13 @@ async function startLocked(runtime: Runtime, prepared: PreparedStart, signal: Ab
     }
 
     await enter("staging", "배포 파일 복사");
-    syncWebapp(workspace.path, paths.app);
-    deploySfwConf(paths.app, guard.sfwConf);
+    syncWebapp(workspace.path, paths.app, workspace.erpType);
+    if (workspace.erpType === "erp-dcode") {
+      deployDcodeWebXml(workspace.path, paths.app, prepared.dcodeWebXml);
+      deployDcodeSfwConf(paths.app, guard.sfwConf);
+    } else {
+      deploySfwConf(paths.app, guard.sfwConf);
+    }
     syncLibs(workspace.path, paths.app);
     replaceClasses(workspace.path, paths.app, path.join(paths.dir, "work"));
     stageWebsquareHome(config.websquareHome, paths.websquareHome, path.join(paths.app, "upload"));
@@ -713,6 +734,22 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
     if (contexts.size === 0) contexts.add(resolveContextXml(workspace.path, null));
     const [verified] = [...contexts].map((file) => guardDatabases({ contextXml: fs.readFileSync(file), sfwConfXml, lists }));
     // 가드를 다 통과한 뒤에만 복사를 시작한다.
+    if (workspace.erpType === "erp-dcode") {
+      const dcode = prepareDcodeConfigs(workspace.path, verified!.sfwConf, paths.app);
+      const webapp = syncWebapp(workspace.path, paths.app, workspace.erpType);
+      const webXml = deployDcodeWebXml(workspace.path, paths.app, dcode.webXml);
+      const conf = deployDcodeSfwConf(paths.app, verified!.sfwConf);
+      return {
+        data: {
+          id: workspace.id,
+          instanceDir: paths.dir,
+          copied: webapp.copied + webXml.copied + conf.copied,
+          skipped: webapp.skipped + webXml.skipped + conf.skipped,
+          removed: webapp.removed + webXml.removed + conf.removed,
+        },
+        warnings: [...warnings, ...verified!.cautions, ...verified!.warnings],
+      };
+    }
     const webapp = syncWebapp(workspace.path, paths.app);
     const conf = deploySfwConf(paths.app, verified!.sfwConf);
     return {
@@ -931,6 +968,9 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
     const bytes = fs.readFileSync(contextXml);
     contextResources = contextResourceNames(bytes, lists);
     guard = inspectWorkspace(workspace, lists, bytes);
+    if (workspace.erpType === "erp-dcode") {
+      prepareDcodeConfigs(workspace.path, guard.sfwConf, instancePaths(runtime.home, workspace.id).app);
+    }
   } catch (error) {
     if (!(error instanceof OtrError)) throw error;
     throw new OtrError(error.code, error.message, { ...error.details, environment, contextResources });
@@ -963,6 +1003,9 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
           ok: true,
           detail: `활성 접속 ${guard.dbSummary.length}건 · 운영 DB 접속과 같은 것 없음${unverified === 0 ? "" : ` · 판정 불가 ${unverified}건`}`,
         },
+        ...(workspace.erpType === "erp-dcode"
+          ? [{ name: "dcode-config", ok: true, detail: "WEB-INF/web.xml(1곳) · sfw_conf.xml(6곳) 경로 치환 대상 확인" }]
+          : []),
       ],
       dbSummary: guard.dbSummary,
       dbConnectivity: "unverified",

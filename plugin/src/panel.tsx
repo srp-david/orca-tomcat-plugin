@@ -1176,7 +1176,7 @@ function ErpCard({ workspace, state }: { workspace: SelectedWorkspace; state: Ru
   );
 }
 
-const OPEN_ONE = "Orca에서 erp-gg 또는 erp-ggfac 작업트리를 열면 여기서 고를 수 있습니다.";
+const OPEN_ONE = `Orca에서 ${PROJECTS.join(", ")} 작업트리를 열면 여기서 고를 수 있습니다.`;
 
 function whyEmpty(state: RunnerSnapshot): string {
   const { active } = state;
@@ -1244,7 +1244,10 @@ function PickerNotes({ state }: { state: RunnerSnapshot }) {
       )}
       {later.length === 0 ? null : (
         <Text muted size="xs">
-          {`${later.map(({ project }) => project).filter((value, at, all) => all.indexOf(value) === at).join(", ")} 작업트리 ${later.length}개는 아직 지원하지 않아 고를 수 없습니다. ${UNSUPPORTED_PROJECTS[later[0]!.project] ?? ""}`}
+          {(() => {
+            const reason = UNSUPPORTED_PROJECTS[later[0]!.project] ?? later[0]!.reason;
+            return `${later.map(({ project }) => project).filter((value, at, all) => all.indexOf(value) === at).join(", ")} 작업트리 ${later.length}개는 아직 지원하지 않아 고를 수 없습니다.${reason ? ` ${reason}` : ""}`;
+          })()}
         </Text>
       )}
     </>

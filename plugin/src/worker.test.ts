@@ -25,7 +25,7 @@ import {
   type SettingsReply,
 } from "./protocol.ts";
 import { createSettingsStore } from "./settings-store.ts";
-import { LEGACY_PASSWORDS_KEY, passwordsKey, type Project } from "./projects.ts";
+import { LEGACY_PASSWORDS_KEY, passwordsKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
 const PASSWORDS_KEY = passwordsKey("erp-gg");
 import { prodTargets, stripProdPasswords } from "./settings-format.ts";
@@ -218,7 +218,13 @@ describe("runner-client doctor", () => {
       env,
       home: "C:\\fake\\home",
       otrRoot,
-      settings: () => ({ projects: { "erp-gg": { ...EMPTY_RUNNER_PROJECT, toolPaths: paths }, "erp-ggfac": EMPTY_RUNNER_PROJECT } }),
+      settings: () => ({
+        projects: {
+          "erp-gg": { ...EMPTY_RUNNER_PROJECT, toolPaths: paths },
+          "erp-ggfac": EMPTY_RUNNER_PROJECT,
+          "erp-dcode": EMPTY_RUNNER_PROJECT,
+        },
+      }),
       clock,
     });
     return { clock, children, runner, otrRoot };
@@ -734,7 +740,7 @@ describe("활성 워크트리", () => {
     assert.deepEqual(h.worker.refusals, []);
   });
 
-  test("erp-ggfac는 erp로 알아보고, 아직 지원하지 않는 erp-dcode는 later, 일반 폴더는 non-erp다", async () => {
+  test("erp-ggfac와 erp-dcode는 모두 erp로 알아보고, 일반 폴더는 non-erp다", async () => {
     const h = harness();
     const plain = path.join(h.root, "plain");
     fs.mkdirSync(plain);
@@ -749,21 +755,56 @@ describe("활성 워크트리", () => {
       kinds[id] = [active.kind, active.erpType];
       assert.equal(active.instance, null);
     }
-    assert.deepEqual(kinds, { fac: ["erp", "erp-ggfac"], dcode: ["later", null], plain: ["non-erp", null] });
+    assert.deepEqual(kinds, { fac: ["erp", "erp-ggfac"], dcode: ["erp", "erp-dcode"], plain: ["non-erp", null] });
     const snapshot = await h.snapshot();
     assert.deepEqual(
       snapshot.workspaces.map(({ erpType, displayName }) => [erpType, displayName]),
-      [["erp-ggfac", "fac"]],
-      "선택기에는 지원하는 프로젝트의 작업트리만 고를 수 있게 싣는다",
+      [
+        ["erp-dcode", "dcode"],
+        ["erp-ggfac", "fac"],
+      ],
+      "선택기에는 지원하는 프로젝트의 작업트리를 모두 싣는다",
     );
-    assert.deepEqual(
-      snapshot.unsupportedWorkspaces.map(({ project, label }) => [project, label]),
-      [["erp-dcode", "dcode · main"]],
-      "erp-dcode 작업트리는 고를 수 없게 따로 싣는다",
-    );
-    assert.match(snapshot.unsupportedWorkspaces[0]!.reason, /아직 지원하지 않음/);
+    assert.deepEqual(snapshot.unsupportedWorkspaces, [], "erp-dcode는 더 이상 미지원 목록에 들어가지 않는다");
     await h.focus("dcode");
-    assert.equal(await h.worker.command("startCurrent"), "dcode: 이 프로젝트(erp-dcode)는 아직 지원하지 않습니다(다음 단계). 지금은 erp-gg, erp-ggfac만 기동합니다.");
+    assert.equal(await h.worker.command("startCurrent"), "dcode: Tomcat 기동 요청을 보냈습니다.");
+    const env = h.commandRuns.at(-1)!.options.env as Record<string, string>;
+    assert.equal(env.OTR_SETTINGS_PROJECT, "erp-dcode");
+    assert.deepEqual(UNSUPPORTED_PROJECTS, {}, "현재 미지원 ERP 프로젝트 목록은 비어 있다");
+  });
+
+  test("runCurrent는 later 워크트리일 때 특정 프로젝트를 하드코딩하지 않고 현재 지원 프로젝트 목록을 안내한다", async () => {
+    const actions = createActions({
+      client: {} as never,
+      refreshStates: async () => ({}) as RunnerSnapshot,
+      refreshWorkspaceAndStates: async () =>
+        ({
+          active: {
+            kind: "later",
+            workspacePath: "C:\\work\\fake\\future",
+            workspaceKey: null,
+            displayName: "future",
+            branch: "main",
+            erpType: null,
+            instance: null,
+          },
+        }) as RunnerSnapshot,
+      inspectOnDisk: async () => ({}) as never,
+      find: () => null,
+      sizeOf: () => null,
+      sizeUnknownOf: () => false,
+      workspaceOf: () => null,
+      takeTicket: () => ({ reconfirm: async () => true }) as never,
+      selectWorkspace: async () => null,
+      now: () => 0,
+      prodStartEnv: async () => ({ ok: false, code: "NO", message: "no" }),
+      announceProd: () => undefined,
+      announceRemove: () => undefined,
+    });
+    assert.equal(
+      await actions.runCurrent("start"),
+      "future: 이 프로젝트는 아직 지원하지 않습니다(다음 단계). 지금은 erp-gg, erp-ggfac, erp-dcode만 기동합니다.",
+    );
   });
 
   test("원격·WSL은 remote이고 hostId가 null이면 로컬 폴더만 로컬로 본다", async () => {
@@ -822,7 +863,7 @@ describe("로컬 ERP 작업트리 선택", () => {
     };
     h.addWorkspace(main, { id: "ssh", hostId: "ssh:fake", name: "erp-gg", branch: "remote" });
     h.addWorkspace(`${main.toUpperCase()}\\`, { id: "again", name: "erp-gg", branch: "main" });
-    h.addWorkspace(h.erpWorktree("dcode", "erp-dcode"), { id: "dcode" });
+    h.addWorkspace(h.erpWorktree("other-erp", "erp-unknown"), { id: "other-erp" });
     h.focused = ids.bots;
     return { main, feat, ids };
   }
@@ -2003,6 +2044,19 @@ describe("DB 사전 진단", () => {
     assert.match(selected?.dbPreflight.detail ?? "", /^\[erp-ggfac\] 작업트리 context\.xml의 CONTROL이\(가\) 운영 DB 접속/);
     assert.doesNotMatch(selected?.dbPreflight.detail ?? "", /allowed-dev-databases|허용 목록/);
   });
+
+  test("이전 CLI가 erp-dcode를 UNSUPPORTED_YET으로 거절하면 cli_mismatch와 최신 CLI 안내를 보인다", async () => {
+    const h = harness();
+    const dcode = h.erpWorktree("dcode", "erp-dcode");
+    h.focused = h.addWorkspace(dcode);
+    await h.start();
+    await shown(h);
+    const { selected } = await answer(h, 0, doctorFailed("UNSUPPORTED_YET", "erp-dcode는 아직 지원하지 않습니다", { detected: "erp-dcode" }));
+    assert.equal(selected?.erpType, "erp-dcode");
+    const got = selected!.dbPreflight;
+    assert.deepEqual([got.status, got.title, got.code, got.fix], ["cli_mismatch", "설정의 CLI가 erp-dcode을(를) 지원하지 않습니다", "UNSUPPORTED_YET", "cli"]);
+    assert.match(got.detail, /^\[erp-dcode\] 설정의 CLI가 이 프로젝트를 모르는 이전 버전입니다.*최신 CLI로 바꾸세요/);
+  });
 });
 
 describe("state.json 조회", () => {
@@ -2694,7 +2748,9 @@ function wireWithReconfirmHook(
     env: {},
     home: path.join(h.root, "home"),
     otrRoot: h.otrHome,
-    settings: () => ({ projects: { "erp-gg": EMPTY_RUNNER_PROJECT, "erp-ggfac": EMPTY_RUNNER_PROJECT } }),
+    settings: () => ({
+      projects: { "erp-gg": EMPTY_RUNNER_PROJECT, "erp-ggfac": EMPTY_RUNNER_PROJECT, "erp-dcode": EMPTY_RUNNER_PROJECT },
+    }),
     clock: h.clock,
   });
   const wired = { afterReconfirm: null, prod: "", announced: [] as ProdArmed[], removeAnnounced: [] } as unknown as ReconfirmHookRig;
@@ -4313,7 +4369,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       passwords?: Record<string, string | null>;
       base?: Partial<typeof VALUES>;
       prodView?: string;
-      project?: "erp-gg" | "erp-ggfac";
+      project?: Project;
     },
   ): Promise<SettingsReply> {
     const project = input.project ?? "erp-gg";
@@ -4819,13 +4875,14 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
 
   describe("여러 프로젝트", () => {
     const FAC_PROD = "HYPERTEXERP=prod-fac.fake.example:1521:PROD3|fake-fac-user";
+    const DCODE_PROD = "HYPERTEXERP=prod-dcode.fake.example:1521:PROD4|fake-dcode-user";
     const fingerprint = (host: string, port: number, sid: string) =>
       createHash("sha256").update(`${host.toLowerCase()}:${port}:${sid.toLowerCase()}`).digest("hex");
-    const vaultOf = (h: Harness, project: "erp-gg" | "erp-ggfac") => {
+    const vaultOf = (h: Harness, project: Project) => {
       const raw = h.secrets[passwordsKey(project)];
       return raw === undefined ? null : (JSON.parse(raw) as Record<string, { target: string; password: string }>);
     };
-    const seed = (h: Harness, project: "erp-gg" | "erp-ggfac", prodText: string, passwords: Record<string, string>) => {
+    const seed = (h: Harness, project: Project, prodText: string, passwords: Record<string, string>) => {
       const targets = prodTargets(prodText);
       h.secrets[passwordsKey(project)] = JSON.stringify(
         Object.fromEntries(Object.entries(passwords).map(([name, password]) => [name, { target: targets.get(name)!, password }])),
@@ -4899,6 +4956,87 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(JSON.stringify(prodEnv).includes("fake-gg-pass"), false);
       assert.equal(JSON.stringify(prodEnv).includes("prod-gg.fake.example"), false);
       assert.equal(JSON.stringify(prodEnv).includes("dev-gg.fake.example"), false);
+    });
+
+    test("erp-dcode 칸과 보관함 키(prodPasswords.erp-dcode)만 저장·정리하고 erp-gg·erp-ggfac 설정과 보관값은 그대로 둔다", async () => {
+      const { h } = setup(STRIPPED);
+      seedVault(h, { HYPERTEXERP: "fake-gg-pass" });
+      h.settings["erp-ggfac.prodDatabases"] = FAC_PROD;
+      seed(h, "erp-ggfac", FAC_PROD, { HYPERTEXERP: "fake-fac-pass" });
+      h.settings["erp-dcode.prodDatabases"] = DCODE_PROD;
+      await h.start();
+      const ggBefore = vaultOf(h, "erp-gg");
+      const facBefore = vaultOf(h, "erp-ggfac");
+
+      const saved = await save(h, {
+        project: "erp-dcode",
+        values: { tomcatHome: "C:\\dcode\\tomcat", websquareHome: "C:\\dcode\\ws" },
+        passwords: { HYPERTEXERP: "fake-dcode-pass" },
+      });
+      assert.deepEqual(saved, { ok: true });
+      assert.equal(await settingOf(h, "erp-dcode.tomcatHome"), "C:\\dcode\\tomcat");
+      assert.equal(await settingOf(h, "erp-dcode.websquareHome"), "C:\\dcode\\ws");
+      assert.deepEqual(vaultOf(h, "erp-dcode"), {
+        HYPERTEXERP: { target: prodTargets(DCODE_PROD).get("HYPERTEXERP"), password: "fake-dcode-pass" },
+      });
+      assert.deepEqual(vaultOf(h, "erp-gg"), ggBefore, "erp-gg 보관함 키는 건드리지 않는다");
+      assert.deepEqual(vaultOf(h, "erp-ggfac"), facBefore, "erp-ggfac 보관함 키는 건드리지 않는다");
+      const { prodSecrets } = await settle(h);
+      assert.deepEqual([prodSecrets["erp-gg"].saved, prodSecrets["erp-ggfac"].saved, prodSecrets["erp-dcode"].saved], [[true], [true], [true]]);
+
+      const movedDcode = "HYPERTEXERP=prod-dcode-new.fake.example:1521:PROD4|fake-dcode-user";
+      assert.deepEqual(await save(h, { project: "erp-dcode", values: { prodDatabases: movedDcode } }), { ok: true });
+      assert.equal(vaultOf(h, "erp-dcode"), null, "대상이 바뀐 erp-dcode 비밀번호는 정리된다");
+      assert.deepEqual(vaultOf(h, "erp-gg"), ggBefore, "erp-dcode 정리로 erp-gg 보관함이 지워지지 않는다");
+      assert.deepEqual(vaultOf(h, "erp-ggfac"), facBefore, "erp-dcode 정리로 erp-ggfac 보관함이 지워지지 않는다");
+      assert.equal(JSON.stringify([await settle(h), h.worker.logs]).includes("fake-dcode-pass"), false);
+    });
+
+    test("erp-dcode 운영 DB도 prod-fingerprints.json과 OTR_PROD_FINGERPRINTS 합집합에 포함되고 erp-dcode 기동에는 그 프로젝트 설정만 넘긴다", async () => {
+      const h = harness();
+      const gg = h.erpWorktree("gg");
+      const fac = h.erpWorktree("fac", "erp-ggfac");
+      const dcode = h.erpWorktree("dcode", "erp-dcode");
+      h.addWorkspace(gg);
+      h.addWorkspace(fac);
+      h.focused = h.addWorkspace(dcode);
+      const GG_PROD = "HYPERTEXERP=prod-gg.fake.example:1521:PROD1|fake-gg-user";
+      Object.assign(h.settings, {
+        "erp-gg.tomcatHome": "C:\\gg\\tomcat",
+        "erp-gg.prodDatabases": GG_PROD,
+        "erp-ggfac.tomcatHome": "C:\\fac\\tomcat",
+        "erp-ggfac.prodDatabases": FAC_PROD,
+        "erp-dcode.tomcatHome": "C:\\dcode\\tomcat",
+        "erp-dcode.prodDatabases": DCODE_PROD,
+      });
+      seed(h, "erp-gg", GG_PROD, { HYPERTEXERP: "fake-gg-pass" });
+      seed(h, "erp-ggfac", FAC_PROD, { HYPERTEXERP: "fake-fac-pass" });
+      seed(h, "erp-dcode", DCODE_PROD, { HYPERTEXERP: "fake-dcode-pass" });
+      await h.start();
+      await h.worker.request("runner.visibility", { visible: true }, PANEL);
+      await settle(h);
+      const union = [
+        fingerprint("prod-gg.fake.example", 1521, "PROD1"),
+        fingerprint("prod-fac.fake.example", 1521, "PROD3"),
+        fingerprint("prod-dcode.fake.example", 1521, "PROD4"),
+      ];
+      const doctorEnv = envOf(h.doctorRuns.at(-1)!);
+      assert.equal(doctorEnv.OTR_SETTINGS_PROJECT, "erp-dcode");
+      assert.equal(doctorEnv.OTR_TOMCAT_HOME, "C:\\dcode\\tomcat");
+      assert.equal(doctorEnv.OTR_PROD_DATABASES, "");
+      assert.deepEqual(doctorEnv.OTR_PROD_FINGERPRINTS!.split(",").sort(), [...union].sort());
+      const published = JSON.parse(fs.readFileSync(path.join(h.otrHome, "prod-fingerprints.json"), "utf8"));
+      assert.deepEqual([published.invalid, [...published.prodFingerprints].sort()], [false, [...union].sort()]);
+
+      assert.ok((await prodStart(h, dcode)).ok);
+      const prodEnv = envOf(h.commandRuns.at(-1)!);
+      assert.equal(prodEnv.OTR_SETTINGS_PROJECT, "erp-dcode");
+      assert.equal(prodEnv.OTR_PROD_DATABASES, `${DCODE_PROD}|fake-dcode-pass`);
+      assert.deepEqual(prodEnv.OTR_PROD_FINGERPRINTS!.split(",").sort(), [...union].sort());
+      assert.equal(JSON.stringify(prodEnv).includes("fake-gg-pass"), false);
+      assert.equal(JSON.stringify(prodEnv).includes("fake-fac-pass"), false);
+      assert.equal(JSON.stringify(prodEnv).includes("prod-gg.fake.example"), false);
+      assert.equal(JSON.stringify(prodEnv).includes("prod-fac.fake.example"), false);
     });
 
     test("한 프로젝트의 운영 접속 형식이 틀리면 지문을 만들 수 없어 모든 프로젝트의 DB 정책 명령을 막고 그 프로젝트를 알린다", async () => {
@@ -5524,14 +5662,58 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
 
     test("왕복: 내보낸 내용을 그대로 가져오면 운영 접속 항목과 보관함 비밀번호가 그대로다", async () => {
       const h = importSetup();
+      const DCODE = "HYPERTEXERP=prod-dcode.fake.example:1521:PROD4|fake-d";
+      h.settings["erp-dcode.prodDatabases"] = DCODE;
+      h.secrets[passwordsKey("erp-dcode")] = JSON.stringify({ HYPERTEXERP: { target: prodTargets(DCODE).get("HYPERTEXERP"), password: "fake-d-pass" } });
       await h.start();
       const current = await h.orca.settings.get();
-      const { json } = buildExport({ "erp-gg": String(current["erp-gg.prodDatabases"]), "erp-ggfac": String(current["erp-ggfac.prodDatabases"]) });
+      const { json } = buildExport({
+        "erp-gg": String(current["erp-gg.prodDatabases"]),
+        "erp-ggfac": String(current["erp-ggfac.prodDatabases"]),
+        "erp-dcode": String(current["erp-dcode.prodDatabases"]),
+      });
       const vaultBefore = JSON.stringify(h.secrets);
-      assert.deepEqual(await importFile(h, json ?? "", ["erp-gg", "erp-ggfac"]), { ok: true });
+      assert.deepEqual(await importFile(h, json ?? "", ["erp-gg", "erp-ggfac", "erp-dcode"]), { ok: true });
       assert.equal(await settingOf(h, "prodDatabases"), GG);
       assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC);
+      assert.equal(await settingOf(h, "erp-dcode.prodDatabases"), DCODE);
       assert.equal(JSON.stringify(h.secrets), vaultBefore);
+    });
+
+    test("erp-dcode 설정 가져오기는 erp-dcode 칸·보관함·운영 지문만 갱신하고 erp-gg·erp-ggfac는 그대로 둔다", async () => {
+      const h = importSetup();
+      const dcodeBefore = "HYPERTEXERP=prod-dcode.fake.example:1521:PROD4|fake-d\nOLD=old-dcode.fake.example:1521:OLD|fake-o";
+      h.settings["erp-dcode.prodDatabases"] = dcodeBefore;
+      h.settings["erp-dcode.tomcatHome"] = "C:\\fake\\dcode-tomcat";
+      h.secrets[passwordsKey("erp-dcode")] = JSON.stringify({
+        HYPERTEXERP: { target: prodTargets(dcodeBefore).get("HYPERTEXERP"), password: "fake-d-keep" },
+        OLD: { target: prodTargets(dcodeBefore).get("OLD"), password: "fake-d-drop" },
+      });
+      await h.start();
+      const dcodeFile = fileOf({
+        "erp-dcode": {
+          prodDatabases: [
+            item("HYPERTEXERP", "prod-dcode.fake.example", 1521, "PROD4", "fake-d"),
+            item("EXTRA", "extra-dcode.fake.example", 1522, "PROD5", "fake-e"),
+          ],
+        },
+      });
+      assert.deepEqual(await importFile(h, dcodeFile, ["erp-dcode"]), { ok: true });
+      assert.equal(
+        await settingOf(h, "erp-dcode.prodDatabases"),
+        "HYPERTEXERP=prod-dcode.fake.example:1521:PROD4|fake-d\nEXTRA=extra-dcode.fake.example:1522:PROD5|fake-e",
+      );
+      assert.equal(await settingOf(h, "erp-dcode.tomcatHome"), "C:\\fake\\dcode-tomcat", "경로는 그대로다");
+      assert.deepEqual(
+        Object.keys(JSON.parse(h.secrets[passwordsKey("erp-dcode")]!)),
+        ["HYPERTEXERP"],
+        "erp-dcode에서 지워진 항목의 비밀번호만 정리한다",
+      );
+      assert.equal(await settingOf(h, "prodDatabases"), GG, "erp-gg는 그대로다");
+      assert.equal(await settingOf(h, "erp-ggfac.prodDatabases"), FAC, "erp-ggfac는 그대로다");
+      const written = JSON.parse(fs.readFileSync(path.join(h.otrHome, "prod-fingerprints.json"), "utf8"));
+      assert.equal(written.invalid, false);
+      assert.ok(written.prodFingerprints.includes(fingerprint("extra-dcode.fake.example:1522:prod5")));
     });
   });
 });
@@ -5653,7 +5835,7 @@ describe("명령 결과 안내", () => {
 });
 
 describe("예전 개발 DB 허용 목록 설정 비우기", () => {
-  const DEV_KEYS = ["devDatabases", "erp-gg.devDatabases", "erp-ggfac.devDatabases"];
+  const DEV_KEYS = ["devDatabases", "erp-gg.devDatabases", "erp-ggfac.devDatabases", "erp-dcode.devDatabases"];
   const LEFTOVER = "dev=legacy-dev.fake.example:1521:dev";
   const envOf = (run: SpawnCall) => run.options.env as Record<string, string>;
 

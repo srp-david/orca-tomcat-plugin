@@ -15,6 +15,11 @@ const SETTINGS = {
   "erp-ggfac.gradleJdkHome": "",
   "erp-ggfac.websquareHome": "",
   "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
+  "erp-dcode.tomcatHome": "",
+  "erp-dcode.jdk8Home": "",
+  "erp-dcode.gradleJdkHome": "",
+  "erp-dcode.websquareHome": "",
+  "erp-dcode.prodDatabases": "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d",
 };
 
 const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" = "run", remembered: Record<string, JsonValue> = {}) => ({
@@ -69,6 +74,8 @@ export default defineCheck({
   "prod-list-empty": scene(scenarios["prod-list-empty"]),
   "settings-tab-prod-list-empty": scene(scenarios["prod-list-empty"], "settings"),
   "db-unverified": scene(scenarios["db-unverified"]),
+  "erp-dcode-unverified": scene(scenarios["erp-dcode-unverified"]),
+  "settings-tab-erp-dcode": scene(scenarios["erp-dcode-unverified"], "settings"),
   "settings-tab-export": scene(scenarios["prod-running"], "settings"),
   "settings-tab-import-preview": scene(scenarios["prod-running"], "settings", IMPORT_PREVIEW),
   "settings-tab-import-error": scene(scenarios["prod-running"], "settings", IMPORT_ERROR),

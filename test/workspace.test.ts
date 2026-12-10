@@ -36,12 +36,9 @@ test("erp-gg 워크트리를 감지하고 폴더 이름과 무관하게 판정�
   assert.match(workspace.id, /^[0-9a-f]{12}$/);
 });
 
-test("erp-ggfac는 지원하고, erp-dcode는 감지하되 다음 단계라 아직 지원하지 않는다고 알린다", () => {
+test("erp-ggfac와 erp-dcode 워크트리도 지원 대상으로 감지한다", () => {
   assert.equal(detectWorkspace(fakeErp("erp-ggfac")).erpType, "erp-ggfac");
-  assert.throws(
-    () => detectWorkspace(fakeErp("erp-dcode")),
-    (error: unknown) => hasCode("UNSUPPORTED_YET")(error) && /erp-dcode.*다음 단계.*erp-gg, erp-ggfac/.test((error as Error).message),
-  );
+  assert.equal(detectWorkspace(fakeErp("erp-dcode")).erpType, "erp-dcode");
 });
 
 test("ERP가 아니거나 없는 폴더는 UNSUPPORTED_WORKSPACE다", () => {
@@ -145,6 +142,7 @@ test("예전 개발 DB 허용 목록(팀 파일·config.json·설정)은 남아 
   saveConfig(home, { ...raw, allowedDevDatabases: [{ host: "192.0.2.*" }] });
   assert.doesNotThrow(() => loadConfig(home, "erp-gg", env), "깨진 예전 목록도 막지 않는다");
   assert.deepEqual(environmentOf(readSetup(home, "erp-ggfac", { USERPROFILE: home })).ignoredDevLists, [], "erp-ggfac에는 팀 파일·config.json을 쓰지 않는다");
+  assert.deepEqual(environmentOf(readSetup(home, "erp-dcode", { USERPROFILE: home })).ignoredDevLists, [], "erp-dcode에는 팀 파일·config.json을 쓰지 않는다");
 });
 
 test("운영 지문이 하나도 없으면 패널의 일회용 표가 있을 때만 경고하고, CLI 직접 실행은 CONFIG_MISSING으로 막는다", () => {
@@ -200,14 +198,17 @@ test("자동 탐지 후보가 여러 개면 기동 설정 읽기는 후보를 �
   );
 });
 
-test("erp-ggfac의 경로는 config.json을 읽지 않고 그 프로젝트 설정 또는 자동 탐지로 정한다", () => {
+test("erp-ggfac와 erp-dcode의 경로는 config.json을 읽지 않고 그 프로젝트 설정 또는 자동 탐지로 정한다", () => {
   const { home, raw } = fakeConfig();
   saveConfig(home, raw);
-  const env = { OTR_SETTINGS_PROJECT: "erp-ggfac", ProgramFiles: path.join(home, "none"), USERPROFILE: home };
-  assert.throws(
-    () => loadToolPaths(home, "erp-ggfac", env),
-    (error: unknown) => hasCode("CONFIG_MISSING")(error) && (error as OtrError).details?.kind === "paths",
-  );
+  for (const erpType of ["erp-ggfac", "erp-dcode"] as const) {
+    const env = { OTR_SETTINGS_PROJECT: erpType, ProgramFiles: path.join(home, "none"), USERPROFILE: home };
+    assert.throws(
+      () => loadToolPaths(home, erpType, env),
+      (error: unknown) => hasCode("CONFIG_MISSING")(error) && (error as OtrError).details?.kind === "paths",
+      erpType,
+    );
+  }
   assert.equal(loadToolPaths(home, "erp-gg", { USERPROFILE: home }).tomcatHome, raw.tomcatHome, "erp-gg는 config.json을 그대로 쓴다");
 });
 
@@ -222,7 +223,21 @@ test("프로젝트 표시가 없는 OTR_* 설정은 erp-gg 값이라 다른 프�
   const unmarked = { ...paths, USERPROFILE: home, ProgramFiles: path.join(home, "none") };
   assert.equal(loadConfig(home, "erp-gg", unmarked).tomcatHome, raw.tomcatHome, "이전 버전과 같게 erp-gg에는 쓴다");
   assert.throws(() => loadConfig(home, "erp-ggfac", unmarked), hasCode("CONFIG_MISSING"), "표시가 없으면 erp-ggfac에는 쓰지 않는다");
-  for (const [marker, erpType] of [["erp-gg", "erp-ggfac"], ["erp-ggfac", "erp-gg"], ["other", "erp-gg"]] as const) {
+  assert.throws(() => loadConfig(home, "erp-dcode", unmarked), hasCode("CONFIG_MISSING"), "표시가 없으면 erp-dcode에는 쓰지 않는다");
+  assert.equal(
+    loadConfig(home, "erp-dcode", { ...unmarked, OTR_SETTINGS_PROJECT: "erp-dcode" }).tomcatHome,
+    raw.tomcatHome,
+    "OTR_SETTINGS_PROJECT=erp-dcode면 erp-dcode 설정으로 읽는다",
+  );
+  for (const [marker, erpType] of [
+    ["erp-gg", "erp-ggfac"],
+    ["erp-ggfac", "erp-gg"],
+    ["erp-gg", "erp-dcode"],
+    ["erp-dcode", "erp-gg"],
+    ["erp-ggfac", "erp-dcode"],
+    ["erp-dcode", "erp-ggfac"],
+    ["other", "erp-gg"],
+  ] as const) {
     assert.throws(
       () => loadConfig(home, erpType, { ...unmarked, OTR_SETTINGS_PROJECT: marker }),
       (error: unknown) =>

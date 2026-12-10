@@ -36,9 +36,7 @@ export function passwordsKey(project: Project): string {
 export const LEGACY_PASSWORDS_KEY = "prodPasswords";
 
 /** 알아보지만 아직 기동하지 않는 프로젝트와 그 까닭. 패널 선택기에 보이되 고를 수 없게 둔다. */
-export const UNSUPPORTED_PROJECTS: Readonly<Record<string, string>> = {
-  "erp-dcode": "아직 지원하지 않음(다음 단계) · S-Framework 1.0 설정 치환이 필요합니다",
-};
+export const UNSUPPORTED_PROJECTS: Readonly<Record<string, string>> = {};
 
 /** 프로젝트별 값을 담는 객체를 만든다. */
 export function perProject<T>(make: (project: Project) => T): Record<Project, T> {

@@ -3,6 +3,7 @@ import { buildExport, diffImport, importBase, parseImport, IMPORT_LIMIT_BYTES } 
 
 const GG = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u\nFACTORY=prod2-db.fake.example:1522:PROD2|fake-v";
 const FAC = "CONTROL=prod3-db.fake.example:1521:PROD3|fake-w";
+const DCODE = "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d";
 
 const fileOf = (projects: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
   JSON.stringify({ format: "orca-tomcat-runner.settings", version: 1, projects, ...extra });
@@ -123,9 +124,9 @@ describe("설정 가져오기 내용 검사", () => {
   test("알 수 없는 프로젝트는 이름을 40자까지만 보이고 거절한다", () => {
     const long = `erp-x${"y".repeat(60)}`;
     const error = errorOf(fileOf({ [long]: { prodDatabases: [entry()] } }));
-    assert.match(error, /^알 수 없는 프로젝트\(erp-xy+…\)입니다\. erp-gg·erp-ggfac만 가져올 수 있습니다\./);
+    assert.match(error, /^알 수 없는 프로젝트\(erp-xy+…\)입니다\. erp-gg·erp-ggfac·erp-dcode만 가져올 수 있습니다\./);
     assert.ok(error.includes(long.slice(0, 40)) && !error.includes(long.slice(0, 41)));
-    assert.match(errorOf(fileOf({ "erp-dcode": { prodDatabases: [entry()] } })), /^알 수 없는 프로젝트\(erp-dcode\)/);
+    assert.match(errorOf(fileOf({ "erp-unknown": { prodDatabases: [entry()] } })), /^알 수 없는 프로젝트\(erp-unknown\)/);
     assert.match(errorOf(fileOf({})), /^projects에 가져올 프로젝트가 없습니다/);
   });
 
@@ -227,16 +228,35 @@ describe("가져오기 차이", () => {
 
 describe("왕복", () => {
   test("내보낸 내용을 그대로 가져오면 모두 그대로이고 설정에 쓸 글이 같은 항목이다", () => {
-    const texts = { "erp-gg": `# 메모\n${GG}|fake-legacy-pass`, "erp-ggfac": FAC };
+    const texts = { "erp-gg": `# 메모\n${GG}|fake-legacy-pass`, "erp-ggfac": FAC, "erp-dcode": DCODE };
     const { json } = buildExport(texts);
     const parsed = parseImport(json ?? "");
     assert.ok(parsed.ok);
-    assert.deepEqual(parsed.projects.map(({ project }) => project), ["erp-gg", "erp-ggfac"]);
+    assert.deepEqual(parsed.projects.map(({ project }) => project), ["erp-gg", "erp-ggfac", "erp-dcode"]);
     for (const { project, entries, text } of parsed.projects) {
       assert.ok(diffImport(texts[project], entries, new Set()).every(({ change }) => change === "same"), project);
       assert.deepEqual(diffImport(text, entries, new Set()).map(({ change }) => change), entries.map(() => "same"));
     }
     assert.equal(parsed.projects[0]!.text, GG);
+    assert.equal(parsed.projects[2]!.text, DCODE);
+  });
+
+  test("erp-dcode 단독 내보내기·가져오기·차이 계산이 동작한다", () => {
+    const { json, notes } = buildExport({ "erp-dcode": DCODE });
+    assert.deepEqual(notes, []);
+    const parsed = parseImport(json ?? "");
+    assert.ok(parsed.ok);
+    assert.deepEqual(parsed.projects, [
+      {
+        project: "erp-dcode",
+        entries: [{ name: "HYPERTEXERP", host: "prod4-db.fake.example", port: 1521, sid: "PROD4", username: "fake-d" }],
+        text: DCODE,
+      },
+    ]);
+    assert.deepEqual(
+      diffImport("HYPERTEXERP=old-dcode.fake.example:1521:OLD|fake-d", parsed.projects[0]!.entries, new Set(["HYPERTEXERP"])),
+      [{ name: "HYPERTEXERP", change: "changed", dropsPassword: true }],
+    );
   });
 });
 

@@ -983,3 +983,233 @@ test("호스트가 이름·SID 안에 붙은 같은 가짜 입력이 doctor 성�
     setMaskedValues({ hosts: [], secrets: [] });
   }
 });
+
+function dcodeWebXml(
+  configParam = "<init-param><param-name>config</param-name><param-value>D:/legacy-dcode/WEB-INF/</param-value></init-param>",
+): string {
+  return `<web-app><filter><filter-name>FrameworkFilter</filter-name><filter-class>com.sfw.context.FrameworkFilter</filter-class>${configParam}</filter></web-app>`;
+}
+
+function dcodeSfwConf(options: { udConnections?: string; variables?: string } = {}): string {
+  const ud =
+    options.udConnections ??
+    `<ud_connections><conn id="MSSQL_TEST" url="jdbc:sqlserver://mssql-dev.fake.example:1433;databaseName=test"/></ud_connections>`;
+  const variables =
+    options.variables ??
+    `<variables>
+      <variable id="WORK_DIR"><![CDATA[D:/legacy-dcode/WEB-INF/xfw/]]></variable>
+      <variable id="SERVER_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+      <variable id="SERVER_DOC_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+      <variable id="ATTCH_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+      <variable id="REPORT_DIR"><![CDATA[D:/legacy-dcode/report/]]></variable>
+      <variable id="UPLOAD_DIR"><![CDATA[D:/legacy-dcode/upload/]]></variable>
+    </variables>`;
+  return `<config><ws_connections><conn id="HYPERTEXERP" default="true"/></ws_connections>${ud}${variables}</config>`;
+}
+
+function fakeDcode(
+  name: string,
+  options: { context?: string | null; webXml?: string; sfwConf?: string } = {},
+): string {
+  const dir = path.join(tmp, name);
+  const webapp = path.join(dir, "src", "main", "webapp");
+  write(path.join(dir, "settings.gradle"), "rootProject.name = 'erp-dcode'\n");
+  write(path.join(dir, "gradle/wrapper/gradle-wrapper.jar"));
+  write(path.join(webapp, "WEB-INF/web.xml"), options.webXml ?? dcodeWebXml());
+  write(path.join(webapp, "index.jsp"), "v1");
+  write(path.join(webapp, "WEB-INF/config/sfw_conf.xml"), options.sfwConf ?? dcodeSfwConf());
+  const context = options.context === undefined ? contextXml(DEV_HOST, "DEV") : options.context;
+  if (context !== null) write(path.join(webapp, "META-INF/context.xml"), context);
+  return dir;
+}
+
+const DCODE_SETTINGS = { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: "erp-dcode" };
+
+test("erp-dcode doctor는 MSSQL_TEST에 DB_UNVERIFIED(sfw_conf.xml)를 싣고 인스턴스 파일을 만들지 않는다", async () => {
+  const { otrHome } = teamMachine("dcode-doctor-ok", null);
+  const workspace = fakeDcode("dcode-doctor-ok");
+  const doctor = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", workspace);
+  assert.ok(doctor.ok, JSON.stringify(doctor));
+  const data = doctor.data as DoctorData;
+  assert.equal(data.erpType, "erp-dcode");
+  assert.deepEqual(data.contextResources, ["HYPERTEXERP"]);
+  assert.deepEqual(data.dbNotices, [{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "sfw_conf.xml" }]);
+  assert.deepEqual(data.dbSummary, [
+    { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+    { name: "MSSQL_TEST", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+  ]);
+  assert.deepEqual(
+    data.checks.find((check) => check.name === "dcode-config"),
+    { name: "dcode-config", ok: true, detail: "WEB-INF/web.xml(1곳) · sfw_conf.xml(6곳) 경로 치환 대상 확인" },
+  );
+  assert.ok(data.checks.every((check) => check.ok));
+  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "doctor는 인스턴스 폴더를 만들지 않는다");
+});
+
+test("erp-dcode 설정 치환 대상이 빠지거나 중복되면 doctor·start가 RENDER_FAILED로 막고 안전한 details를 싣는다", async () => {
+  const { otrHome } = teamMachine("dcode-render-fail", null);
+
+  const missingWeb = fakeDcode("dcode-missing-web", { webXml: dcodeWebXml("") });
+  const r1 = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", missingWeb);
+  assert.ok(!r1.ok);
+  assert.equal(r1.error.code, "RENDER_FAILED");
+  assert.equal(r1.error.details?.file, "WEB-INF/web.xml");
+  assert.deepEqual(r1.error.details?.items, ["FrameworkFilter.config"]);
+  assert.deepEqual(r1.error.details?.missing, ["FrameworkFilter.config"]);
+  assert.ok(isDoctorEnvironment(r1.error.details?.environment), JSON.stringify(r1.error.details));
+  assert.deepEqual(r1.error.details?.contextResources, ["HYPERTEXERP"]);
+
+  const duplicatedWeb = fakeDcode("dcode-dup-web", {
+    webXml: dcodeWebXml(
+      "<init-param><param-name>config</param-name><param-value>D:/a/</param-value></init-param><init-param><param-name>config</param-name><param-value>D:/b/</param-value></init-param>",
+    ),
+  });
+  const r2 = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", duplicatedWeb);
+  assert.ok(!r2.ok);
+  assert.equal(r2.error.code, "RENDER_FAILED");
+  assert.equal(r2.error.details?.file, "WEB-INF/web.xml");
+  assert.deepEqual(r2.error.details?.items, ["FrameworkFilter.config"]);
+  assert.deepEqual(r2.error.details?.duplicated, ["FrameworkFilter.config"]);
+  assert.ok(isDoctorEnvironment(r2.error.details?.environment));
+  assert.deepEqual(r2.error.details?.contextResources, ["HYPERTEXERP"]);
+
+  const brokenSfw = fakeDcode("dcode-broken-sfw", {
+    sfwConf: dcodeSfwConf({
+      variables: `<variables>
+        <variable id="SERVER_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+        <variable id="SERVER_DOC_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+        <variable id="ATTCH_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+        <variable id="REPORT_DIR"><![CDATA[D:/legacy-dcode/report/]]></variable>
+        <variable id="UPLOAD_DIR"><![CDATA[D:/legacy-dcode/upload/]]></variable>
+        <variable id="UPLOAD_DIR"><![CDATA[D:/legacy-dcode/upload2/]]></variable>
+      </variables>`,
+    }),
+  });
+  const r3 = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", brokenSfw);
+  assert.ok(!r3.ok);
+  assert.equal(r3.error.code, "RENDER_FAILED");
+  assert.equal(r3.error.details?.file, "WEB-INF/config/sfw_conf.xml");
+  assert.deepEqual(r3.error.details?.items, ["WORK_DIR", "UPLOAD_DIR"]);
+  assert.deepEqual(r3.error.details?.missing, ["WORK_DIR"]);
+  assert.deepEqual(r3.error.details?.duplicated, ["UPLOAD_DIR"]);
+  assert.ok(isDoctorEnvironment(r3.error.details?.environment));
+  assert.deepEqual(r3.error.details?.contextResources, ["HYPERTEXERP"]);
+
+  const startFail = await envelopeOf(otrHome, DCODE_SETTINGS, "start", "--workspace", brokenSfw);
+  assert.equal(!startFail.ok && startFail.error.code, "RENDER_FAILED");
+  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "깨진 설정이면 인스턴스를 만들지 않는다");
+});
+
+test("erp-dcode sync·staging은 web.xml과 sfw_conf.xml의 7개 경로를 인스턴스 경로로 치환하고 원본을 건드리지 않는다", async () => {
+  const { otrHome } = teamMachine("dcode-sync", null);
+  const workspace = fakeDcode("dcode-sync");
+  const srcWebXml = path.join(workspace, "src/main/webapp/WEB-INF/web.xml");
+  const srcSfwConf = path.join(workspace, "src/main/webapp/WEB-INF/config/sfw_conf.xml");
+  const originalWebXml = fs.readFileSync(srcWebXml);
+  const originalSfwConf = fs.readFileSync(srcSfwConf);
+
+  const started = await envelopeOf(otrHome, DCODE_SETTINGS, "start", "--workspace", workspace);
+  assert.equal(!started.ok && started.error.code, "BUILD_FAILED");
+  const { app } = instancePaths(otrHome, workspaceId(workspace));
+  const appPosix = app.replaceAll("\\", "/").replace(/\/+$/, "");
+
+  const first = await envelopeOf(otrHome, DCODE_SETTINGS, "sync", "--workspace", workspace);
+  assert.ok(first.ok, JSON.stringify(first));
+  assert.ok("copied" in first.data && first.data.copied === 3, `index.jsp + web.xml + sfw_conf.xml: ${JSON.stringify(first.data)}`);
+
+  const deployedWebXmlPath = path.join(app, "WEB-INF/web.xml");
+  const deployedSfwConfPath = path.join(app, "WEB-INF/config/sfw_conf.xml");
+  const renderedWebXml = fs.readFileSync(deployedWebXmlPath, "utf8");
+  const renderedSfwConf = fs.readFileSync(deployedSfwConfPath, "utf8");
+
+  assert.ok(renderedWebXml.includes(`<param-value>${appPosix}/WEB-INF/</param-value>`), renderedWebXml);
+  assert.equal(renderedWebXml.includes("D:/legacy-dcode"), false);
+  for (const expected of [
+    `<variable id="WORK_DIR"><![CDATA[${appPosix}/WEB-INF/xfw/]]></variable>`,
+    `<variable id="SERVER_DIR"><![CDATA[${appPosix}]]></variable>`,
+    `<variable id="SERVER_DOC_DIR"><![CDATA[${appPosix}]]></variable>`,
+    `<variable id="ATTCH_DIR"><![CDATA[${appPosix}]]></variable>`,
+    `<variable id="REPORT_DIR"><![CDATA[${appPosix}/report/]]></variable>`,
+    `<variable id="UPLOAD_DIR"><![CDATA[${appPosix}/upload/]]></variable>`,
+  ]) {
+    assert.ok(renderedSfwConf.includes(expected), `${expected}\n---\n${renderedSfwConf}`);
+  }
+  assert.equal(renderedSfwConf.includes("D:/legacy-dcode"), false);
+  assert.ok(fs.readFileSync(srcWebXml).equals(originalWebXml), "원본 web.xml은 바이트 단위로 그대로다");
+  assert.ok(fs.readFileSync(srcSfwConf).equals(originalSfwConf), "원본 sfw_conf.xml은 바이트 단위로 그대로다");
+
+  // 화면을 고쳐 다시 sync해도 치환된 web.xml을 원본 하드코딩 경로로 덮어쓰지 않는다.
+  write(path.join(workspace, "src/main/webapp/index.jsp"), "v2 changed");
+  const second = await envelopeOf(otrHome, DCODE_SETTINGS, "sync", "--workspace", workspace);
+  assert.ok(second.ok, JSON.stringify(second));
+  assert.ok("copied" in second.data && second.data.copied === 1, JSON.stringify(second.data));
+  assert.equal(fs.readFileSync(path.join(app, "index.jsp"), "utf8"), "v2 changed");
+  assert.equal(fs.readFileSync(deployedWebXmlPath, "utf8"), renderedWebXml);
+  assert.equal(fs.readFileSync(deployedSfwConfPath, "utf8"), renderedSfwConf);
+
+  // 설정이 깨지면 RENDER_FAILED로 막고 배포된 파일들을 하나도 덮어쓰지 않는다.
+  write(path.join(workspace, "src/main/webapp/index.jsp"), "v3 broken");
+  write(srcWebXml, dcodeWebXml(""));
+  const blocked = await envelopeOf(otrHome, DCODE_SETTINGS, "sync", "--workspace", workspace);
+  assert.equal(!blocked.ok && blocked.error.code, "RENDER_FAILED");
+  assert.equal(fs.readFileSync(path.join(app, "index.jsp"), "utf8"), "v2 changed");
+  assert.equal(fs.readFileSync(deployedWebXmlPath, "utf8"), renderedWebXml);
+  assert.equal(fs.readFileSync(deployedSfwConfPath, "utf8"), renderedSfwConf);
+
+  // start --no-build의 staging 단계도 erp-dcode 치환 파일 2개를 배포한다.
+  const stagedWorkspace = fakeDcode("dcode-stage");
+  fs.mkdirSync(path.join(stagedWorkspace, "build", "classes", "java", "main"), { recursive: true });
+  const tomcat = path.join(tmp, "dcode-stage-tomcat");
+  for (const file of ["bin/bootstrap.jar", "bin/tomcat-juli.jar", "conf/catalina.properties", "conf/catalina.policy", "conf/logging.properties", "conf/web.xml"]) {
+    write(path.join(tomcat, file));
+  }
+  const stageStart = await envelopeOf(
+    otrHome,
+    { ...DCODE_SETTINGS, OTR_TOMCAT_HOME: tomcat },
+    "start",
+    "--workspace",
+    stagedWorkspace,
+    "--no-build",
+  );
+  assert.equal(!stageStart.ok && stageStart.error.code, "JVM_EXITED", JSON.stringify(stageStart));
+  const stagedApp = instancePaths(otrHome, workspaceId(stagedWorkspace)).app;
+  const stagedAppPosix = stagedApp.replaceAll("\\", "/").replace(/\/+$/, "");
+  assert.ok(fs.readFileSync(path.join(stagedApp, "WEB-INF/web.xml"), "utf8").includes(`<param-value>${stagedAppPosix}/WEB-INF/</param-value>`));
+  assert.ok(
+    fs.readFileSync(path.join(stagedApp, "WEB-INF/config/sfw_conf.xml"), "utf8").includes(`<variable id="WORK_DIR"><![CDATA[${stagedAppPosix}/WEB-INF/xfw/]]></variable>`),
+  );
+});
+
+test("erp-dcode는 다른 프로젝트 운영 지문으로도 PROD_DB_BLOCKED를 막고, 운영 기동에서는 일치 Resource만 PROD로 바꾼다", async () => {
+  const { otrHome } = teamMachine("dcode-prod", null);
+  const blockedWorkspace = fakeDcode("dcode-prod-blocked", { context: contextXml(PROD_DNS_HOST, "PROD1") });
+  const docBlocked = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", blockedWorkspace);
+  assert.equal(!docBlocked.ok && docBlocked.error.code, "PROD_DB_BLOCKED");
+  const startBlocked = await envelopeOf(otrHome, DCODE_SETTINGS, "start", "--workspace", blockedWorkspace);
+  assert.equal(!startBlocked.ok && startBlocked.error.code, "PROD_DB_BLOCKED");
+  assert.equal(fs.existsSync(path.join(otrHome, "instances")), false);
+
+  const factory = contextXml(DEV_HOST, "dev").slice("<Context>".length, -"</Context>".length).replace('name="HYPERTEXERP"', 'name="FACTORY"');
+  const mixed = `<Context>${contextXml(DEV_HOST, "DEV").slice("<Context>".length, -"</Context>".length)}${factory}</Context>`;
+  const prodWorkspace = fakeDcode("dcode-prod-mixed", { context: mixed });
+  const contextFile = path.join(prodWorkspace, "src/main/webapp/META-INF/context.xml");
+  const originalContext = fs.readFileSync(contextFile, "utf8");
+
+  const prodLaunch = await envelopeOf(
+    otrHome,
+    { ...DCODE_SETTINGS, OTR_PROD_DATABASES: PROD_LINES },
+    "start",
+    "--workspace",
+    prodWorkspace,
+    "--allow-prod",
+  );
+  assert.equal(!prodLaunch.ok && prodLaunch.error.code, "BUILD_FAILED", "DB 가드와 dcode 설정 치환 검증을 통과해 빌드까지 갔다");
+  assert.deepEqual(readState(otrHome, workspaceId(prodWorkspace))?.dbSummary, [
+    { name: "HYPERTEXERP", source: "context.xml", target: "PROD ***:1521/prod1" },
+    { name: "FACTORY", source: "context.xml", target: "DEV ***:1521/dev" },
+    { name: "MSSQL_TEST", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+  ]);
+  assert.equal(fs.readFileSync(contextFile, "utf8"), originalContext, "작업트리 context.xml은 바꾸지 않는다");
+  const serialized = JSON.stringify([prodLaunch, readState(otrHome, workspaceId(prodWorkspace))]);
+  for (const secret of [PROD_DNS_HOST, PROD_USER, PROD_PASSWORD]) assert.equal(serialized.includes(secret), false, secret);
+});

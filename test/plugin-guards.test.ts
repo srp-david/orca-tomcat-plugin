@@ -127,7 +127,7 @@ test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
   assert.deepEqual(
     settings.map(({ key, type, default: initial, minimum, maximum }) => ({ key, type, initial, minimum, maximum })),
     [
-      ...["erp-gg", "erp-ggfac"].flatMap((project) => fields.map((field) => text(`${project}.${field}`))),
+      ...["erp-gg", "erp-ggfac", "erp-dcode"].flatMap((project) => fields.map((field) => text(`${project}.${field}`))),
       { key: "pollIntervalSeconds", type: "integer", initial: 10, minimum: 5, maximum: 120 },
       text("cliPath"),
       text("nodePath"),
@@ -138,7 +138,7 @@ test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
 test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 비우면 자동 탐지한다고 알린다", async () => {
   const { TOOL_KEYS } = await import("../plugin/src/contract.ts");
   const settings = manifest.contributes.settings as { key: string; title: string; description: string }[];
-  for (const project of ["erp-gg", "erp-ggfac"]) {
+  for (const project of ["erp-gg", "erp-ggfac", "erp-dcode"]) {
     const paths = settings.filter(({ key }) => key.startsWith(`${project}.`) && (TOOL_KEYS as readonly string[]).includes(key.slice(project.length + 1)));
     assert.deepEqual(paths.map(({ key }) => key), TOOL_KEYS.map((key) => `${project}.${key}`));
     for (const { key, description, title } of paths) {
@@ -152,14 +152,14 @@ test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 비�
 
 test("Orca 설정 화면의 칸은 프로젝트마다 운영 접속 → 경로 4개, 그다음 공통이고, 제목 앞머리로 묶이며 패널 설정 탭 안내는 한 번만 있다", () => {
   const settings = manifest.contributes.settings as { key: string; title: string; description: string }[];
-  assert.equal(settings.length, 13);
+  assert.equal(settings.length, 18);
   for (const { key, title } of settings) {
     const group = key.includes(".") ? key.slice(0, key.indexOf(".")) : "공통";
     assert.ok(title.startsWith(`${group} · `), key);
   }
   assert.equal(settings.filter(({ description }) => /패널 설정 탭/.test(description)).length, 1);
   assert.match(settings[0]!.description, /Tomcat 패널 설정 탭에서 고치는 것이 편합니다/);
-  for (const project of ["erp-gg", "erp-ggfac"]) {
+  for (const project of ["erp-gg", "erp-ggfac", "erp-dcode"]) {
     const prod = settings.find(({ key }) => key === `${project}.prodDatabases`)!;
     assert.match(prod.description, /한 줄에 하나씩 JNDI이름=host:port:SID\|계정/);
     assert.match(prod.description, /비밀번호는 여기에 적지 말고/);
@@ -171,7 +171,7 @@ test("Orca 설정 화면의 칸은 프로젝트마다 운영 접속 → 경로 4
 test("DB 설정은 프로젝트마다 운영 접속 하나(여러 줄)이고 개발 DB 허용 목록 칸은 없으며, 운영 목록은 데이터가 바뀔 수 있다고 알린다", () => {
   const settings = manifest.contributes.settings as { key: string; multiline?: boolean; description: string }[];
   assert.deepEqual(settings.filter(({ key }) => key.endsWith("devDatabases")), [], "개발 DB 허용 목록 칸은 더 이상 선언하지 않는다");
-  for (const project of ["erp-gg", "erp-ggfac"]) {
+  for (const project of ["erp-gg", "erp-ggfac", "erp-dcode"]) {
     const prod = settings.find(({ key }) => key === `${project}.prodDatabases`)!;
     assert.equal(prod.multiline, true);
     for (const phrase of [/운영 데이터가 실제로 바뀔 수 있/, /바로 중지/, /에이전트·CLI 직접 실행은 막힙니다/, /두 단계 확인으로만/, /암호화 보관함/, /개발 DB 그대로/]) {
