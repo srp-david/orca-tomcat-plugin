@@ -2057,6 +2057,27 @@ describe("DB 사전 진단", () => {
     assert.deepEqual([got.status, got.title, got.code, got.fix], ["cli_mismatch", "설정의 CLI가 erp-dcode을(를) 지원하지 않습니다", "UNSUPPORTED_YET", "cli"]);
     assert.match(got.detail, /^\[erp-dcode\] 설정의 CLI가 이 프로젝트를 모르는 이전 버전입니다.*최신 CLI로 바꾸세요/);
   });
+
+  test("CLI가 단일 레이블 MSSQL 호스트를 ***로 가린 doctor 응답은 db-preview 요약과 경고 모두 (이름 숨김)으로 보인다", async () => {
+    const h = harness();
+    const dcode = h.erpWorktree("dcode", "erp-dcode");
+    h.focused = h.addWorkspace(dcode);
+    await h.start();
+    await shown(h);
+    const output = JSON.parse(doctorOk(dcode, "erp-dcode"));
+    output.data.dbSummary = [
+      { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+      { name: "***", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+    ];
+    output.data.dbNotices = [{ code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" }];
+    const { selected } = await answer(h, 0, JSON.stringify(output));
+    assert.equal(selected?.dbPreflight.detail, "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): sfw_conf.xml의 (이름 숨김)");
+    assert.ok(
+      selected?.dbPreflight.warnings.includes(
+        "sfw_conf.xml의 (이름 숨김)은(는) 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
+      ),
+    );
+  });
 });
 
 describe("state.json 조회", () => {

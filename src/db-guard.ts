@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { UNVERIFIED_TARGET, type DbMode, type DbNotice, type DbSource, type DbTarget } from "../plugin/src/contract.ts";
-import { databaseFingerprint } from "./config.ts";
+import { databaseFingerprint, mssqlHostsIn } from "./config.ts";
 import { OtrError } from "./errors.ts";
 import { decodeXml, tokenizeXml, type XmlAttribute, type XmlToken } from "./xml.ts";
 
@@ -134,11 +134,12 @@ function attributeMap(attributes: XmlAttribute[]): Map<string, string> {
 
 const HOST_IN_VALUE = /@(?:\/\/)?([A-Za-z0-9._-]+)/g;
 
-/** 글에 든 호스트(@ 뒤, TNS의 HOST=). 목록에 없는 호스트(지문으로만 아는 운영 대상 등)도 이름에서 가리려고 모은다. */
+/** 글에 든 호스트(@ 뒤, TNS의 HOST=, MSSQL URL). 목록에 없는 호스트도 이름·로그에서 가리려고 모은다. */
 function hostsIn(texts: readonly string[]): string[] {
   return texts.flatMap((value) => [
     ...[...value.matchAll(HOST_IN_VALUE)].map((match) => match[1]!),
     ...[...value.matchAll(/\(\s*HOST\s*=\s*([A-Za-z0-9._-]+)\s*\)/gi)].map((match) => match[1]!),
+    ...mssqlHostsIn(value),
   ]);
 }
 

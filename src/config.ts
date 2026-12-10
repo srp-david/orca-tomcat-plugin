@@ -382,6 +382,22 @@ export function configuredHosts(home: string, env: Env = process.env): string[] 
   return [...fromFiles, ...fromSettings];
 }
 
+const LOCAL_HOST = /^(?:127\.0\.0\.1|0\.0\.0\.0|localhost)$/i;
+
+/** 출력 가림용 MSSQL JDBC URL 호스트 수집(DB 가드 판정·운영 지문에는 쓰지 않는다). */
+export function mssqlHostsIn(text: string): string[] {
+  const found: string[] = [];
+  for (const match of text.matchAll(/jdbc:(?:jtds:)?sqlserver:\/\/([A-Za-z0-9._-]+)/gi)) {
+    found.push(match[1]!);
+  }
+  for (const url of text.matchAll(/jdbc:sqlserver:[^"'<>\s]*/gi)) {
+    for (const match of url[0].matchAll(/[;:?]\s*serverName\s*=\s*([A-Za-z0-9._-]+)/gi)) {
+      found.push(match[1]!);
+    }
+  }
+  return found.filter((host) => !LOCAL_HOST.test(host));
+}
+
 /**
  * 작업트리 DB 설정 파일(context.xml·sfw_conf.xml, 지정한 context.xml)에 든 호스트. 개발 DB 허용 목록이 없어진 뒤에도
  * 개발 호스트가 출력·오류·로그 발췌에 남지 않게, 명령 대상 작업트리에서 읽히는 만큼 모은다. 읽지 못하면 건너뛴다.
@@ -401,7 +417,8 @@ export function workspaceHosts(workspacePath: string, contextXml: string | null 
       [
         ...[...source.matchAll(/jdbc:[^"'<>\s]*?@(?:\/\/)?([A-Za-z0-9._-]+)/gi)].map((match) => match[1]!),
         ...[...source.matchAll(/\(\s*HOST\s*=\s*([A-Za-z0-9._-]+)\s*\)/gi)].map((match) => match[1]!),
-      ].filter((host) => !/^(127\.0\.0\.1|0\.0\.0\.0|localhost)$/i.test(host)),
+        ...mssqlHostsIn(source),
+      ].filter((host) => !LOCAL_HOST.test(host)),
     );
   });
 }

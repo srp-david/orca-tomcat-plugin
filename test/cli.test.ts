@@ -1044,10 +1044,36 @@ test("erp-dcode doctor는 MSSQL_TEST에 DB_UNVERIFIED(sfw_conf.xml)를 싣고 �
   );
   assert.ok(data.checks.every((check) => check.ok));
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "doctor는 인스턴스 폴더를 만들지 않는다");
+
+  const maskedHost = "mssqlfake";
+  const maskedWorkspace = fakeDcode("dcode-doc-mssql-mask", {
+    sfwConf: dcodeSfwConf({
+      udConnections: `<ud_connections><conn id="${maskedHost}_TEST" url="jdbc:sqlserver://${maskedHost}:1433;databaseName=test"/></ud_connections>`,
+    }),
+  });
+  const maskedRes = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", maskedWorkspace);
+  assert.ok(maskedRes.ok && "checks" in maskedRes.data, JSON.stringify(maskedRes));
+  assert.equal(JSON.stringify(maskedRes).toLowerCase().includes(maskedHost), false, JSON.stringify(maskedRes));
+  assert.deepEqual(maskedRes.data.dbNotices, [{ code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" }]);
+  assert.deepEqual(maskedRes.data.dbSummary, [
+    { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+    { name: "***", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+  ]);
 });
 
 test("erp-dcode 설정 치환 대상이 빠지거나 중복되면 doctor·start가 RENDER_FAILED로 막고 안전한 details를 싣는다", async () => {
+  const assertSafeRenderFields = (details: Record<string, unknown> | undefined, forbidden: string[]) => {
+    assert.ok(details !== undefined);
+    const fieldsOnly = JSON.stringify({
+      file: details.file,
+      items: details.items,
+      missing: details.missing,
+      duplicated: details.duplicated,
+    });
+    for (const secret of forbidden) assert.equal(fieldsOnly.includes(secret), false, secret);
+  };
   const { otrHome } = teamMachine("dcode-render-fail", null);
+  const tomcatHome = DCODE_SETTINGS.OTR_TOMCAT_HOME;
 
   const missingWeb = fakeDcode("dcode-missing-web", { webXml: dcodeWebXml("") });
   const r1 = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", missingWeb);
@@ -1056,6 +1082,7 @@ test("erp-dcode 설정 치환 대상이 빠지거나 중복되면 doctor·start�
   assert.equal(r1.error.details?.file, "WEB-INF/web.xml");
   assert.deepEqual(r1.error.details?.items, ["FrameworkFilter.config"]);
   assert.deepEqual(r1.error.details?.missing, ["FrameworkFilter.config"]);
+  assertSafeRenderFields(r1.error.details, [missingWeb, otrHome, tomcatHome]);
   assert.ok(isDoctorEnvironment(r1.error.details?.environment), JSON.stringify(r1.error.details));
   assert.deepEqual(r1.error.details?.contextResources, ["HYPERTEXERP"]);
 
@@ -1070,6 +1097,7 @@ test("erp-dcode 설정 치환 대상이 빠지거나 중복되면 doctor·start�
   assert.equal(r2.error.details?.file, "WEB-INF/web.xml");
   assert.deepEqual(r2.error.details?.items, ["FrameworkFilter.config"]);
   assert.deepEqual(r2.error.details?.duplicated, ["FrameworkFilter.config"]);
+  assertSafeRenderFields(r2.error.details, [duplicatedWeb, otrHome, tomcatHome]);
   assert.ok(isDoctorEnvironment(r2.error.details?.environment));
   assert.deepEqual(r2.error.details?.contextResources, ["HYPERTEXERP"]);
 
@@ -1092,11 +1120,18 @@ test("erp-dcode 설정 치환 대상이 빠지거나 중복되면 doctor·start�
   assert.deepEqual(r3.error.details?.items, ["WORK_DIR", "UPLOAD_DIR"]);
   assert.deepEqual(r3.error.details?.missing, ["WORK_DIR"]);
   assert.deepEqual(r3.error.details?.duplicated, ["UPLOAD_DIR"]);
+  assertSafeRenderFields(r3.error.details, [brokenSfw, otrHome, tomcatHome]);
   assert.ok(isDoctorEnvironment(r3.error.details?.environment));
   assert.deepEqual(r3.error.details?.contextResources, ["HYPERTEXERP"]);
 
   const startFail = await envelopeOf(otrHome, DCODE_SETTINGS, "start", "--workspace", brokenSfw);
-  assert.equal(!startFail.ok && startFail.error.code, "RENDER_FAILED");
+  assert.ok(!startFail.ok);
+  assert.equal(startFail.error.code, "RENDER_FAILED");
+  assert.deepEqual(Object.keys(startFail.error.details ?? {}).sort(), ["duplicated", "file", "items", "missing"]);
+  const startDetailsText = JSON.stringify(startFail.error.details);
+  for (const forbidden of [brokenSfw, otrHome, tomcatHome, "192.0.2.10", "fake-password"]) {
+    assert.equal(startDetailsText.includes(forbidden), false, forbidden);
+  }
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "깨진 설정이면 인스턴스를 만들지 않는다");
 
   const nestedWeb = fakeDcode("dcode-nested-web", {
@@ -1184,7 +1219,13 @@ test("erp-dcode sync·staging은 web.xml과 sfw_conf.xml의 7개 경로를 인�
   write(path.join(workspace, "src/main/webapp/index.jsp"), "v3 broken");
   write(srcWebXml, dcodeWebXml(""));
   const blocked = await envelopeOf(otrHome, DCODE_SETTINGS, "sync", "--workspace", workspace);
-  assert.equal(!blocked.ok && blocked.error.code, "RENDER_FAILED");
+  assert.ok(!blocked.ok);
+  assert.equal(blocked.error.code, "RENDER_FAILED");
+  assert.deepEqual(Object.keys(blocked.error.details ?? {}).sort(), ["file", "items", "missing"]);
+  const syncDetailsText = JSON.stringify(blocked.error.details);
+  for (const forbidden of [workspace, otrHome, "192.0.2.10", "fake-password"]) {
+    assert.equal(syncDetailsText.includes(forbidden), false, forbidden);
+  }
   assert.equal(fs.readFileSync(path.join(app, "index.jsp"), "utf8"), "v2 changed");
   assert.equal(fs.readFileSync(deployedWebXmlPath, "utf8"), renderedWebXml);
   assert.equal(fs.readFileSync(deployedSfwConfPath, "utf8"), renderedSfwConf);

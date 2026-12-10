@@ -259,3 +259,34 @@ test("작업트리 DB 설정의 호스트는 XML 숫자 참조를 풀어 모은�
   assert.ok(hosts.includes("dev-db.fake.example"), hosts.join(","));
   assert.ok(hosts.includes("tns.fake.example"), hosts.join(","));
 });
+
+test("workspaceHosts는 판정 불가 MSSQL JDBC URL의 호스트도 수집하고 로컬 주소는 제외한다", () => {
+  const worktree = path.join(tmp, "mssql-hosts");
+  const context = path.join(worktree, "src", "main", "webapp", "META-INF", "context.xml");
+  const sfwConf = path.join(worktree, "src", "main", "webapp", "WEB-INF", "config", "sfw_conf.xml");
+  fs.mkdirSync(path.dirname(context), { recursive: true });
+  fs.mkdirSync(path.dirname(sfwConf), { recursive: true });
+  fs.writeFileSync(
+    context,
+    `<Context>
+      <Resource name="DUZON" url="jdbc:sqlserver://duzonfake:1433;DatabaseName=duzon"/>
+      <Resource name="LOCAL" url="jdbc:sqlserver://localhost:1433;DatabaseName=local"/>
+      <Resource name="LOOP" url="jdbc:sqlserver://;serverName=127.0.0.1;portNumber=1433"/>
+    </Context>`,
+  );
+  fs.writeFileSync(
+    sfwConf,
+    `<config><ud_connections>
+      <conn id="M1" url="jdbc:sqlserver://mssqlfake\\SQLEXPRESS:1433;databaseName=test"/>
+      <conn id="M2" url="JDBC:JTDS:SQLSERVER://jtdsfake:1433/db"/>
+      <conn id="M3" url="jdbc:sqlserver://;SERVERNAME=&#115;rvfake;databaseName=test"/>
+    </ud_connections></config>`,
+  );
+  const hosts = workspaceHosts(worktree);
+  for (const expected of ["duzonfake", "mssqlfake", "jtdsfake", "srvfake"]) {
+    assert.ok(hosts.includes(expected), `${expected} in ${hosts.join(",")}`);
+  }
+  for (const local of ["localhost", "127.0.0.1", "0.0.0.0"]) {
+    assert.equal(hosts.includes(local), false, local);
+  }
+});

@@ -15,7 +15,8 @@ import {
   type DbLists,
 } from "../src/db-guard.ts";
 import { OtrError } from "../src/errors.ts";
-import { redactEnvelope, setSecretValues } from "../src/redact.ts";
+import { analyzeLogs } from "../src/health.ts";
+import { redact, redactEnvelope, setSecretValues } from "../src/redact.ts";
 import { prodFingerprints } from "../plugin/src/db-lines.ts";
 
 const DEV_HOST = "192.0.2.10";
@@ -425,6 +426,41 @@ test("MSSQL_TEST(sfw_conf.xml)와 DUZON_ACTION(context.xml)은 개발 기동에�
 
   const prodDuzon: DatabaseTarget = { name: "DUZON_ACTION", host: PROD_HOST, port: 1521, sid: "PROD1" };
   blockedWith("URL_UNRECOGNIZED", () => guardWith(prodStart([prodDuzon]), ctx, sfw(mssqlConn)));
+});
+
+test("판정 불가 MSSQL 연결의 단일 레이블 호스트를 출력 가림용 hosts에 모아 이름·요약·경고·로그 발췌에서 가린다", () => {
+  const sfwBody = `<ud_connections>
+    <conn id="mssqlfake_TEST" url="jdbc:sqlserver://mssqlfake:1433;databaseName=test" username="fake-u" password="${PASSWORD}"/>
+    <conn id="jtdsfake_DS" url="JDBC:JTDS:SQLSERVER://jtdsfake:1433/db" username="fake-u" password="${PASSWORD}"/>
+    <conn id="srvfake_DS" url="jdbc:sqlserver://;serverName=srvfake;portNumber=1433;databaseName=test" username="fake-u" password="${PASSWORD}"/>
+    <conn id="LOCAL_MSSQL" url="jdbc:sqlserver://localhost:1433;databaseName=local" username="fake-u" password="${PASSWORD}"/>
+  </ud_connections>`;
+  const report = guard(context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", DEV_URL)), sfw(sfwBody));
+  assert.equal(report.dbMode, "dev");
+  for (const host of ["mssqlfake", "jtdsfake", "srvfake"]) {
+    assert.ok(report.hosts.includes(host), `${host} in ${report.hosts.join(",")}`);
+  }
+  assert.equal(report.hosts.includes("localhost"), false);
+  assert.deepEqual(report.notices, [
+    { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
+    { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
+    { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
+    { code: "DB_UNVERIFIED", name: "LOCAL_MSSQL", source: "sfw_conf.xml" },
+  ]);
+  const sfwSummary = report.dbSummary.filter(({ source }) => source === "sfw_conf.xml");
+  assert.deepEqual(
+    sfwSummary.map(({ name }) => name),
+    ["***", "***", "***", "LOCAL_MSSQL"],
+  );
+  for (const host of ["mssqlfake", "jtdsfake", "srvfake"]) {
+    assert.equal(JSON.stringify(report.dbSummary).toLowerCase().includes(host), false, host);
+    assert.equal(JSON.stringify(report.notices).toLowerCase().includes(host), false, host);
+    assert.equal(report.cautions.join("\n").toLowerCase().includes(host), false, host);
+    assert.equal(redact(`failed connecting to ${host}`, report.hosts), "failed connecting to ***");
+    const logFindings = analyzeLogs(`ERROR: FRAMEWORK LOADING PROCESS ${host}`, report.connections, report.hosts, "erp-dcode");
+    assert.equal(logFindings.fatal?.code, "CONTEXT_FAILED");
+    assert.equal(logFindings.fatal?.message.toLowerCase().includes(host), false);
+  }
 });
 
 test("redactEnvelope은 호스트·비밀과 겹쳐도 dbNotices.source와 RENDER_FAILED 구조 필드를 보존한다", () => {
