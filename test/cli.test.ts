@@ -1045,19 +1045,25 @@ test("erp-dcode doctor는 MSSQL_TEST에 DB_UNVERIFIED(sfw_conf.xml)를 싣고 �
   assert.ok(data.checks.every((check) => check.ok));
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "doctor는 인스턴스 폴더를 만들지 않는다");
 
-  const maskedHosts = ["mssqlfake", "mssqlappfake", "mssqlbracefake", "mssqlaliasfake"];
+  const maskedHosts = ["mssqlfake", "mssqlappfake", "mssqlbracefake", "mssqlaliasfake", "mssqlcommentfake"];
   const maskedWorkspace = fakeDcode("dcode-doc-mssql-mask", {
+    context: `<Context>
+      <Resource name="HYPERTEXERP" auth="Container" type="javax.sql.DataSource" driverClassName="oracle.jdbc.driver.OracleDriver" url="jdbc:oracle:thin:@${DEV_HOST}:1521:DEV" username="fake-u" password="fake-password"/>
+      <!-- <Resource name="OLD_COMMENT" url="jdbc:sqlserver://mssqlcommentfake" /> -->
+    </Context>`,
     sfwConf: dcodeSfwConf({
       udConnections: `<ud_connections>
         <conn id="mssqlfake_TEST" url="jdbc:sqlserver://mssqlfake:1433;databaseName=test"/>
         <conn id="mssqlappfake_APP" url="jdbc:sqlserver://;applicationName=My App;serverName=mssqlappfake;databaseName=DEV"/>
         <conn id="mssqlbracefake_BRACE" url="jdbc:sqlserver://;serverName={mssqlbracefake};databaseName=DEV"/>
         <conn id="mssqlaliasfake_ALIAS" url="jdbc:sqlserver://;applicationName={a;b};server={mssqlaliasfake\\INST:1433};databaseName=DEV"/>
+        <conn id="mssqlcommentfake_REF" url="jdbc:sqlserver://localhost:1433;databaseName=local"/>
       </ud_connections>`,
     }),
   });
   const maskedRes = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", maskedWorkspace);
   assert.ok(maskedRes.ok && "checks" in maskedRes.data, JSON.stringify(maskedRes));
+  assert.deepEqual(maskedRes.data.contextResources, ["HYPERTEXERP"]);
   const rawMasked = JSON.stringify(maskedRes).toLowerCase();
   for (const host of maskedHosts) {
     assert.equal(rawMasked.includes(host), false, `${host} in ${rawMasked}`);

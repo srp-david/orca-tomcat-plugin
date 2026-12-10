@@ -420,7 +420,7 @@ function extractMssqlHost(raw: string): string | null {
     const ipv6 = value.slice(1, close).trim();
     return ipv6 === "" || LOCAL_HOST.test(ipv6) || !/^[0-9A-Fa-f:]+$/.test(ipv6) ? null : ipv6;
   }
-  const sep = value.search(/[\\:,]/);
+  const sep = value.search(/[\\:,\s"']/);
   if (sep >= 0) value = value.slice(0, sep);
   value = value.trim();
   return MSSQL_HOST.test(value) && !LOCAL_HOST.test(value) ? value : null;
@@ -512,7 +512,7 @@ export function mssqlHostsIn(text: string): string[] {
   return [...new Set(found)];
 }
 
-function xmlTextSegments(xml: string): string[] {
+function xmlTextSegments(xml: string, scanComments = true): string[] {
   const segments: string[] = [];
   let i = 0;
   while (i < xml.length) {
@@ -524,13 +524,11 @@ function xmlTextSegments(xml: string): string[] {
       }
       segments.push(xml.slice(i + 9, end));
       i = end + 3;
-    } else if (xml.startsWith("<!--", i)) {
+    } else if (scanComments && xml.startsWith("<!--", i)) {
       const end = xml.indexOf("-->", i + 4);
-      if (end < 0) {
-        segments.push(xml.slice(i + 4));
-        break;
-      }
-      segments.push(xml.slice(i + 4, end));
+      const body = end < 0 ? xml.slice(i + 4) : xml.slice(i + 4, end);
+      segments.push(...xmlTextSegments(body, false));
+      if (end < 0) break;
       i = end + 3;
     } else if (xml[i] === "<") {
       i += 1;

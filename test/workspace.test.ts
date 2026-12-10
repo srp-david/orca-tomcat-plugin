@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { configuredHosts, consumePanelLaunch, environmentOf, loadConfig, loadToolPaths, readSetup, requireProdGuard, workspaceHosts } from "../src/config.ts";
 import { detectWorkspace, workspaceId } from "../src/detector.ts";
 import { OtrError } from "../src/errors.ts";
+import { redact } from "../src/redact.ts";
 
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-ws-")));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -316,4 +317,56 @@ test("workspaceHosts는 판정 불가 MSSQL JDBC URL의 속성 공백·중괄호
   fs.writeFileSync(brokenContext, `<Context><Resource url="jdbc:sqlserver://;applicationName=My App;serverName={mssqlbrokenfake}`);
   const brokenHosts = workspaceHosts(broken);
   assert.ok(brokenHosts.includes("mssqlbrokenfake"), brokenHosts.join(","));
+});
+
+test("workspaceHosts는 활성·주석 처리된 MSSQL·Oracle Resource의 호스트를 모두 수집해 redact로 가린다", () => {
+  const worktree = path.join(tmp, "commented-hosts");
+  const context = path.join(worktree, "src", "main", "webapp", "META-INF", "context.xml");
+  const sfwConf = path.join(worktree, "src", "main", "webapp", "WEB-INF", "config", "sfw_conf.xml");
+  fs.mkdirSync(path.dirname(context), { recursive: true });
+  fs.mkdirSync(path.dirname(sfwConf), { recursive: true });
+  fs.writeFileSync(
+    context,
+    `<Context>
+      <Resource name="ORACLE_ACTIVE" url="jdbc:oracle:thin:@db.example.active:1521:DEV"/>
+      <!-- <Resource name="ORACLE_OLD" url="jdbc:oracle:thin:@db.example.comment:1521:OLD"/> -->
+      <Resource name="MSSQL_PORT" url="jdbc:sqlserver://mssql-port.fake.example:1433"/>
+      <Resource name="MSSQL_BARE" url="jdbc:sqlserver://mssql-bare.fake.example"/>
+      <Resource name="MSSQL_PROP" url="jdbc:sqlserver://mssql-prop.fake.example;databaseName=DEV"/>
+      <Resource name="MSSQL_APP" url="jdbc:sqlserver://;applicationName=My App;serverName=mssql-app.fake.example;databaseName=DEV"/>
+      <!--
+        <Resource name="MSSQL_OLD_PORT" url="jdbc:sqlserver://mssql-cport.fake.example:1433" />
+        <Resource name="MSSQL_OLD_BARE" url="jdbc:sqlserver://mssql-cbare.fake.example" />
+        <Resource name="MSSQL_OLD_BARE_SINGLE" url='jdbc:sqlserver://mssqlcbare1' />
+        <Resource name="MSSQL_OLD_PROP" url="jdbc:sqlserver://mssql-cprop.fake.example;databaseName=DEV" />
+        <Resource name="MSSQL_OLD_APP" url='jdbc:sqlserver://;applicationName="My App";serverName={mssql-capp.fake.example};databaseName=DEV' />
+      -->
+    </Context>`,
+  );
+  fs.writeFileSync(
+    sfwConf,
+    `<config><ud_connections>
+      <!-- <conn id="OLD_SFW" url="jdbc:sqlserver://mssql-csfw.fake.example"/> -->
+      <!-- old plain: "jdbc:sqlserver://mssql-cplain.fake.example" -->
+    </ud_connections></config>`,
+  );
+  const hosts = workspaceHosts(worktree);
+  for (const expected of [
+    "db.example.active",
+    "db.example.comment",
+    "mssql-port.fake.example",
+    "mssql-bare.fake.example",
+    "mssql-prop.fake.example",
+    "mssql-app.fake.example",
+    "mssql-cport.fake.example",
+    "mssql-cbare.fake.example",
+    "mssqlcbare1",
+    "mssql-cprop.fake.example",
+    "mssql-capp.fake.example",
+    "mssql-csfw.fake.example",
+    "mssql-cplain.fake.example",
+  ]) {
+    assert.ok(hosts.includes(expected), `${expected} in ${hosts.join(",")}`);
+    assert.equal(redact(`failed connecting to ${expected}`, hosts), "failed connecting to ***", expected);
+  }
 });
