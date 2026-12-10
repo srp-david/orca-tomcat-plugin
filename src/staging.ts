@@ -15,6 +15,7 @@ import {
   decodeXml,
   escapeXmlAttribute,
   escapeXmlText,
+  normalizeAsciiXmlDeclaration,
   tokenizeXml,
   wrapXmlCdata,
   type XmlAttribute,
@@ -252,16 +253,6 @@ function parseXmlTree(tokens: XmlToken[]): XmlElement {
   return root!;
 }
 
-function findElements(root: XmlElement, name: string): XmlElement[] {
-  const found: XmlElement[] = [];
-  const visit = (element: XmlElement) => {
-    if (element.name === name) found.push(element);
-    for (const child of element.children) visit(child);
-  };
-  visit(root);
-  return found;
-}
-
 interface TextReplacement {
   start: number;
   end: number;
@@ -283,7 +274,7 @@ function applyReplacements(text: string, replacements: TextReplacement[]): Buffe
     cursor = replacement.end;
   }
   output += text.slice(cursor);
-  return Buffer.from(output, "utf8");
+  return Buffer.from(normalizeAsciiXmlDeclaration(output), "utf8");
 }
 
 function toPosixAppDir(appDir: string): string {
@@ -294,7 +285,8 @@ export function renderDcodeWebXml(original: Uint8Array, appDir: string): Buffer 
   const text = decodeXml(original);
   const root = parseXmlTree(tokenizeXml(text));
   const targets: XmlElement[] = [];
-  for (const filter of findElements(root, "filter")) {
+  const filters = root.name === "web-app" ? root.children.filter((child) => child.name === "filter") : [];
+  for (const filter of filters) {
     const isFrameworkFilter = filter.children.some(
       (child) =>
         child.name === "filter-class" &&
@@ -329,11 +321,17 @@ export function renderDcodeWebXml(original: Uint8Array, appDir: string): Buffer 
   return applyReplacements(text, [replaceElementBody(text, targets[0]!, escapeXmlText(`${appPosix}/WEB-INF/`))]);
 }
 
+/** S-Framework 1.0 SFWEngin은 각 variable의 getLastChild().getTextContent()만 읽으므로 ]]> 포함 경로는 분할 CDATA 대신 단일 텍스트 노드로 쓴다. */
+function serializeSfwVariable(value: string): string {
+  return value.includes("]]>") ? escapeXmlText(value) : wrapXmlCdata(value);
+}
+
 export function renderDcodeSfwConf(original: Uint8Array, appDir: string): Buffer {
   const text = decodeXml(original);
   const root = parseXmlTree(tokenizeXml(text));
   const matches = new Map<DcodeSfwPathVariable, XmlElement[]>(DCODE_SFW_PATH_VARIABLES.map((name) => [name, []]));
-  for (const variables of findElements(root, "variables")) {
+  const variablesBlocks = root.name === "config" ? root.children.filter((child) => child.name === "variables") : [];
+  for (const variables of variablesBlocks) {
     for (const child of variables.children) {
       if (child.name !== "variable") continue;
       const id = child.attributes.find((attribute) => attribute.name === "id")?.value as DcodeSfwPathVariable | undefined;
@@ -369,7 +367,7 @@ export function renderDcodeSfwConf(original: Uint8Array, appDir: string): Buffer
     UPLOAD_DIR: `${appPosix}/upload/`,
   };
   const replacements = DCODE_SFW_PATH_VARIABLES.map((name) =>
-    replaceElementBody(text, matches.get(name)![0]!, wrapXmlCdata(values[name])),
+    replaceElementBody(text, matches.get(name)![0]!, serializeSfwVariable(values[name])),
   );
   return applyReplacements(text, replacements);
 }

@@ -19,7 +19,7 @@ import {
   syncLibs,
   syncWebapp,
 } from "../src/staging.ts";
-import { escapeXmlText, tokenizeXml, wrapXmlCdata } from "../src/xml.ts";
+import { decodeXml, escapeXmlText, tokenizeXml, wrapXmlCdata } from "../src/xml.ts";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "otr-staging-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -632,16 +632,21 @@ const DCODE_SFW_CONF = `\uFEFF<?xml version="1.0" encoding="UTF-8"?>\r
 </config>\r
 `;
 
-test("renderDcodeSfwConf는 활성 variables 안의 6개 경로 변수만 CDATA로 치환하고 나머지를 보존한다", () => {
-  const appDir = "C:\\home\\a]]>b\\app\\";
+test("renderDcodeSfwConf는 활성 variables 안의 6개 경로 변수를 일반 경로에서는 CDATA로 치환하고 나머지를 보존한다", () => {
+  const appDir = "C:\\home\\inst-dcode\\app\\";
   const rendered = renderDcodeSfwConf(Buffer.from(DCODE_SFW_CONF), appDir).toString("utf8");
   assert.ok(rendered.startsWith("\uFEFF<?xml"));
   assert.ok(rendered.includes(`<variable id="WORK_DIR"><![CDATA[/outside/variables/]]></variable>`));
   assert.ok(rendered.includes(`<!-- <variable id="WORK_DIR"><![CDATA[/commented/]]></variable> -->`));
   assert.ok(rendered.includes(`<variable id="OTHER"><![CDATA[/keep/other/]]></variable>`));
 
+  const appPosix = "C:/home/inst-dcode/app";
+  assert.ok(rendered.includes(`<variable id="WORK_DIR"><![CDATA[${appPosix}/WEB-INF/xfw/]]></variable>`));
+  assert.ok(rendered.includes(`<variable id="SERVER_DIR"><![CDATA[${appPosix}]]></variable>`));
+  assert.ok(rendered.includes(`<variable id="UPLOAD_DIR"><![CDATA[${appPosix}/upload/]]></variable>`));
+
   const tokens = tokenizeXml(rendered);
-  const insideVariables = new Map<string, string>();
+  const insideVariables = new Map<string, string[]>();
   let inVariables = false;
   let currentVar: string | null = null;
   for (const token of tokens) {
@@ -649,17 +654,16 @@ test("renderDcodeSfwConf는 활성 variables 안의 6개 경로 변수만 CDATA�
       if (token.name === "variables") inVariables = true;
       else if (inVariables && token.name === "variable") {
         currentVar = token.attributes.find((attribute) => attribute.name === "id")?.value ?? null;
-        if (currentVar !== null) insideVariables.set(currentVar, "");
+        if (currentVar !== null) insideVariables.set(currentVar, []);
       }
     } else if (token.kind === "end") {
       if (token.name === "variable") currentVar = null;
       else if (token.name === "variables") inVariables = false;
     } else if (currentVar !== null) {
-      insideVariables.set(currentVar, (insideVariables.get(currentVar) ?? "") + token.text);
+      insideVariables.get(currentVar)!.push(token.text);
     }
   }
-  const appPosix = "C:/home/a]]>b/app";
-  assert.deepEqual(Object.fromEntries(insideVariables), {
+  const expected: Record<string, string> = {
     OTHER: "/keep/other/",
     WORK_DIR: `${appPosix}/WEB-INF/xfw/`,
     SERVER_DIR: appPosix,
@@ -667,7 +671,126 @@ test("renderDcodeSfwConf는 활성 variables 안의 6개 경로 변수만 CDATA�
     ATTCH_DIR: appPosix,
     REPORT_DIR: `${appPosix}/report/`,
     UPLOAD_DIR: `${appPosix}/upload/`,
-  });
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    assert.deepEqual(insideVariables.get(key), [value], key);
+  }
+});
+
+test("renderDcodeSfwConf는 ]]>가 포함된 경로를 단일 텍스트 노드로 이스케이프해 getLastChild에서도 전체 값이 읽히게 한다", () => {
+  const appDir = "C:\\home\\a]]>b\\app\\";
+  const rendered = renderDcodeSfwConf(Buffer.from(DCODE_SFW_CONF), appDir).toString("utf8");
+  const appPosix = "C:/home/a]]>b/app";
+  assert.ok(rendered.includes(`<variable id="SERVER_DIR">C:/home/a]]&gt;b/app</variable>`));
+  assert.ok(rendered.includes(`<variable id="WORK_DIR">C:/home/a]]&gt;b/app/WEB-INF/xfw/</variable>`));
+  assert.equal(rendered.includes(`]]]]><![CDATA[>`), false);
+
+  const tokens = tokenizeXml(decodeXml(Buffer.from(rendered, "utf8")));
+  const textTokensByVar = new Map<string, string[]>();
+  let inVariables = false;
+  let currentVar: string | null = null;
+  for (const token of tokens) {
+    if (token.kind === "start") {
+      if (token.name === "variables") inVariables = true;
+      else if (inVariables && token.name === "variable") {
+        currentVar = token.attributes.find((attribute) => attribute.name === "id")?.value ?? null;
+        if (currentVar !== null) textTokensByVar.set(currentVar, []);
+      }
+    } else if (token.kind === "end") {
+      if (token.name === "variable") currentVar = null;
+      else if (token.name === "variables") inVariables = false;
+    } else if (currentVar !== null) {
+      textTokensByVar.get(currentVar)!.push(token.text);
+    }
+  }
+  assert.deepEqual(textTokensByVar.get("SERVER_DIR"), [appPosix]);
+  assert.deepEqual(textTokensByVar.get("WORK_DIR"), [`${appPosix}/WEB-INF/xfw/`]);
+  assert.deepEqual(textTokensByVar.get("UPLOAD_DIR"), [`${appPosix}/upload/`]);
+});
+
+test("renderDcodeWebXml과 renderDcodeSfwConf는 루트 직계 자식만 인정하고 잘못된 계층은 RENDER_FAILED로 막는다", () => {
+  const nestedWebXml = `<web-app><unused><filter><filter-class>com.sfw.context.FrameworkFilter</filter-class><init-param><param-name>config</param-name><param-value>C:/old/</param-value></init-param></filter></unused></web-app>`;
+  assert.throws(
+    () => renderDcodeWebXml(Buffer.from(nestedWebXml), "C:\\inst\\app"),
+    (error: unknown) =>
+      error instanceof OtrError &&
+      error.code === "RENDER_FAILED" &&
+      error.details?.file === "WEB-INF/web.xml" &&
+      Array.isArray(error.details?.missing) &&
+      error.details.missing.includes("FrameworkFilter.config"),
+  );
+
+  const wrongRootWebXml = `<other><filter><filter-class>com.sfw.context.FrameworkFilter</filter-class><init-param><param-name>config</param-name><param-value>C:/old/</param-value></init-param></filter></other>`;
+  assert.throws(
+    () => renderDcodeWebXml(Buffer.from(wrongRootWebXml), "C:\\inst\\app"),
+    (error: unknown) => error instanceof OtrError && error.code === "RENDER_FAILED",
+  );
+
+  const bothWebXml = `<web-app>
+    <unused><filter><filter-class>com.sfw.context.FrameworkFilter</filter-class><init-param><param-name>config</param-name><param-value>C:/decoy/</param-value></init-param></filter></unused>
+    <filter><filter-class>com.sfw.context.FrameworkFilter</filter-class><init-param><param-name>config</param-name><param-value>C:/real/</param-value></init-param></filter>
+  </web-app>`;
+  const renderedWeb = renderDcodeWebXml(Buffer.from(bothWebXml), "C:\\inst\\app").toString("utf8");
+  assert.ok(renderedWeb.includes("<param-value>C:/decoy/</param-value>"));
+  assert.ok(renderedWeb.includes("<param-value>C:/inst/app/WEB-INF/</param-value>"));
+
+  const varsBlock = `<variables>
+    <variable id="WORK_DIR"><![CDATA[C:/old/xfw/]]></variable>
+    <variable id="SERVER_DIR"><![CDATA[C:/old]]></variable>
+    <variable id="SERVER_DOC_DIR"><![CDATA[C:/old]]></variable>
+    <variable id="ATTCH_DIR"><![CDATA[C:/old]]></variable>
+    <variable id="REPORT_DIR"><![CDATA[C:/old/report/]]></variable>
+    <variable id="UPLOAD_DIR"><![CDATA[C:/old/upload/]]></variable>
+  </variables>`;
+  assert.throws(
+    () => renderDcodeSfwConf(Buffer.from(`<config><other>${varsBlock}</other></config>`), "C:\\inst\\app"),
+    (error: unknown) =>
+      error instanceof OtrError &&
+      error.code === "RENDER_FAILED" &&
+      error.details?.file === "WEB-INF/config/sfw_conf.xml" &&
+      Array.isArray(error.details?.missing) &&
+      error.details.missing.length === 6,
+  );
+  assert.throws(
+    () => renderDcodeSfwConf(Buffer.from(`<other>${varsBlock}</other>`), "C:\\inst\\app"),
+    (error: unknown) => error instanceof OtrError && error.code === "RENDER_FAILED",
+  );
+
+  const bothSfwConf = `<config><other>${varsBlock.replaceAll("C:/old", "C:/decoy")}</other>${varsBlock}</config>`;
+  const renderedSfw = renderDcodeSfwConf(Buffer.from(bothSfwConf), "C:\\inst\\app").toString("utf8");
+  assert.ok(renderedSfw.includes("<![CDATA[C:/decoy/xfw/]]>"));
+  assert.ok(renderedSfw.includes("<![CDATA[C:/inst/app/WEB-INF/xfw/]]>"));
+});
+
+test("US-ASCII 선언의 web.xml·sfw_conf.xml에 한글 경로를 렌더링하면 UTF-8 선언으로 바꿔 파싱을 유지한다", () => {
+  const koreanApp = "C:\\개발\\인스턴스\\app";
+  for (const decl of [
+    `<?xml version="1.0" encoding="US-ASCII"?>`,
+    `\uFEFF<?xml version="1.0" encoding='us-ascii' standalone="no"?>`,
+  ]) {
+    const webXml = `${decl}\n<web-app><filter><filter-class>com.sfw.context.FrameworkFilter</filter-class><init-param><param-name>config</param-name><param-value>C:/old/</param-value></init-param></filter></web-app>`;
+    const outWeb = renderDcodeWebXml(Buffer.from(webXml, "utf8"), koreanApp);
+    const webText = decodeXml(outWeb);
+    assert.match(webText, /^\uFEFF?<\?xml[^>]*encoding=(["'])UTF-8\1/);
+    assert.doesNotMatch(webText, /us-ascii/i);
+    assert.ok(webText.includes("C:/개발/인스턴스/app/WEB-INF/"));
+    assert.ok(tokenizeXml(webText).length > 0);
+
+    const sfwConf = `${decl}\n<config><variables>
+      <variable id="WORK_DIR"><![CDATA[C:/old/xfw/]]></variable>
+      <variable id="SERVER_DIR"><![CDATA[C:/old]]></variable>
+      <variable id="SERVER_DOC_DIR"><![CDATA[C:/old]]></variable>
+      <variable id="ATTCH_DIR"><![CDATA[C:/old]]></variable>
+      <variable id="REPORT_DIR"><![CDATA[C:/old/report/]]></variable>
+      <variable id="UPLOAD_DIR"><![CDATA[C:/old/upload/]]></variable>
+    </variables></config>`;
+    const outSfw = renderDcodeSfwConf(Buffer.from(sfwConf, "utf8"), koreanApp);
+    const sfwText = decodeXml(outSfw);
+    assert.match(sfwText, /^\uFEFF?<\?xml[^>]*encoding=(["'])UTF-8\1/);
+    assert.doesNotMatch(sfwText, /us-ascii/i);
+    assert.ok(sfwText.includes("<![CDATA[C:/개발/인스턴스/app/WEB-INF/xfw/]]>"));
+    assert.ok(tokenizeXml(sfwText).length > 0);
+  }
 });
 
 test("renderDcodeSfwConf는 누락·중복 변수를 DCODE_SFW_PATH_VARIABLES 순서로 보고하며 RENDER_FAILED를 던진다", () => {

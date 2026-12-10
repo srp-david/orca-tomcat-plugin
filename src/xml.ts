@@ -138,3 +138,7 @@ export function escapeXmlText(value: string): string {
 export function wrapXmlCdata(value: string): string {
   return `<![CDATA[${value.replaceAll("]]>", "]]]]><![CDATA[>")}]]>`;
 }
+
+export function normalizeAsciiXmlDeclaration(text: string): string {
+  return text.replace(/^(\uFEFF?<\?xml\s[^>]*?\bencoding\s*=\s*)(["'])us-ascii\2/i, "$1$2UTF-8$2");
+}

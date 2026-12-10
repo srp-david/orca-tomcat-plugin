@@ -1098,6 +1098,41 @@ test("erp-dcode 설정 치환 대상이 빠지거나 중복되면 doctor·start�
   const startFail = await envelopeOf(otrHome, DCODE_SETTINGS, "start", "--workspace", brokenSfw);
   assert.equal(!startFail.ok && startFail.error.code, "RENDER_FAILED");
   assert.equal(fs.existsSync(path.join(otrHome, "instances")), false, "깨진 설정이면 인스턴스를 만들지 않는다");
+
+  const nestedWeb = fakeDcode("dcode-nested-web", {
+    webXml: `<?xml version="1.0" encoding="UTF-8"?>
+<web-app>
+  <unused><filter><filter-class>com.sfw.context.FrameworkFilter</filter-class><init-param><param-name>config</param-name><param-value>D:/legacy/</param-value></init-param></filter></unused>
+</web-app>`,
+  });
+  const nestedWebRes = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", nestedWeb);
+  assert.equal(!nestedWebRes.ok && nestedWebRes.error.code, "RENDER_FAILED");
+  assert.equal(!nestedWebRes.ok && nestedWebRes.error.details?.file, "WEB-INF/web.xml");
+  assert.deepEqual(!nestedWebRes.ok && nestedWebRes.error.details?.missing, ["FrameworkFilter.config"]);
+
+  const nestedSfw = fakeDcode("dcode-nested-sfw", {
+    sfwConf: dcodeSfwConf({
+      variables: `<other><variables>
+        <variable id="WORK_DIR"><![CDATA[D:/legacy-dcode/xfw/]]></variable>
+        <variable id="SERVER_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+        <variable id="SERVER_DOC_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+        <variable id="ATTCH_DIR"><![CDATA[D:/legacy-dcode]]></variable>
+        <variable id="REPORT_DIR"><![CDATA[D:/legacy-dcode/report/]]></variable>
+        <variable id="UPLOAD_DIR"><![CDATA[D:/legacy-dcode/upload/]]></variable>
+      </variables></other>`,
+    }),
+  });
+  const nestedSfwRes = await envelopeOf(otrHome, DCODE_SETTINGS, "doctor", "--workspace", nestedSfw);
+  assert.equal(!nestedSfwRes.ok && nestedSfwRes.error.code, "RENDER_FAILED");
+  assert.equal(!nestedSfwRes.ok && nestedSfwRes.error.details?.file, "WEB-INF/config/sfw_conf.xml");
+  assert.deepEqual(!nestedSfwRes.ok && nestedSfwRes.error.details?.missing, [
+    "WORK_DIR",
+    "SERVER_DIR",
+    "SERVER_DOC_DIR",
+    "ATTCH_DIR",
+    "REPORT_DIR",
+    "UPLOAD_DIR",
+  ]);
 });
 
 test("erp-dcode sync·staging은 web.xml과 sfw_conf.xml의 7개 경로를 인스턴스 경로로 치환하고 원본을 건드리지 않는다", async () => {
