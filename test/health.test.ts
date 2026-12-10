@@ -268,7 +268,10 @@ test("S-Framework 1.0 FrameworkFilter.init가 삼킨 초기화 실패와 IOExcep
   const host = "dev-db.fake.example";
   for (const text of [
     `ERROR: FRAMEWORK LOADING PROCESS ${host} password=fake-password`,
-    `java.io.FileNotFoundException: C:\\inst\\WEB-INF\\config\\sfw_conf.xml (No such file) ${host}`,
+    `java.io.FileNotFoundException: C:\\inst\\${host}\\WEB-INF\\config\\sfw_conf.xml (No such file)`,
+    `java.io.FileNotFoundException: C:/app/WEB-INF/config/sfw_conf.xml (지정된 파일을 찾을 수 없습니다)`,
+    `java.io.FileNotFoundException: C:/Program Files (x86)/app/WEB-INF/config/sfw_conf.xml (No such file or directory)`,
+    `java.io.FileNotFoundException: C:/app/WEB-INF/log4j.properties`,
     `java.io.FileNotFoundException: C:\\inst\\WEB-INF\\config\\log4j.properties (지정된 경로를 찾을 수 없습니다)`,
     `log4j:ERROR Could not read configuration file [C:\\inst\\WEB-INF\\config\\log4j.properties]. ${host}`,
     `javax.xml.parsers.ParserConfigurationException: bad parser ${host}\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:101)\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:42)`,
@@ -298,9 +301,15 @@ test("FrameworkFilter·SFWEngin 프레임이 없는 일반 IOException과 유사
     `java.io.FileNotFoundException: C:/upload/mylog4j.properties.old (missing)`,
     `java.io.FileNotFoundException: C:/upload/mylog4j.properties (missing)`,
     `java.io.FileNotFoundException: C:/upload/sfw_conf.xml2 (missing)`,
+    `java.io.FileNotFoundException: C:/tmp/log4j.properties+copy (No such file)`,
+    `java.io.FileNotFoundException: C:/archive/sfw_conf.xml/copy.txt (No such file)`,
+    `java.io.FileNotFoundException: C:/archive/sfw_conf.xml/ (Is a directory)`,
+    `java.io.FileNotFoundException: C:\\archive\\sfw_conf.xml\\ (Is a directory)`,
     `java.io.IOException: ClientAbortException\n\tat org.apache.catalina.connector.OutputBuffer.flush(OutputBuffer.java:300)\n정보: initialized com.sfw.context.FrameworkFilter.init`,
   ]) {
-    assert.equal(analyze(text).fatal, null, text);
+    for (const erpType of [undefined, "erp-dcode"] as const) {
+      assert.equal(analyzeLogs(text, connections, [], erpType).fatal, null, `${erpType ?? "default"}: ${text}`);
+    }
   }
 });
 

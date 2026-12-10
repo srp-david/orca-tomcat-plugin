@@ -31,21 +31,29 @@ const LEVELS = {
 };
 const JNDI_FAILURE = /JNDI lookup failed|NameNotFoundException|NamingException/;
 const SFW1_LOADING_ERROR = /ERROR:\s*FRAMEWORK LOADING PROCESS/;
-const SFW1_FILE_NOT_FOUND = /\bFileNotFoundException\b/;
-const SFW1_CONFIG_FILE = /(?:^|[\\/\s:'"(\[])(?:sfw_conf\.xml|log4j\.properties)(?![\p{L}\p{N}._-])/iu;
+const SFW1_FILE_NOT_FOUND_MESSAGE = /\bFileNotFoundException\s*:\s*(.+)$/;
+const SFW1_CONFIG_BASENAMES = new Set(["sfw_conf.xml", "log4j.properties"]);
 const SFW1_LOG4J_ERROR = /log4j:ERROR Could not read configuration file/;
 const SFW1_TRACE_EXCEPTION = /\b(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Exception|Error)\b/;
 const SFW1_TRACE_FRAME = /^\s+at\s+(?:com\.sfw\.context\.FrameworkFilter\.init|com\.sfw\.core\.SFWEngin\.StartEngine)\b/;
 const STACK_CONTINUATION = /^\s+(?:at\s+|\.\.\.\s+\d+\s+more\b)|^\s*(?:Caused by|Suppressed):\s+/;
 const CHAINED_CAUSE = /^\s*(?:Caused by|Suppressed):\s+/;
 
+function isSfw1ConfigFileNotFound(line: string): boolean {
+  const match = SFW1_FILE_NOT_FOUND_MESSAGE.exec(line);
+  if (match === null) return false;
+  let target = match[1]!.trim().replace(/\s+\([^()]*\)$/, "").trim();
+  if ((target.startsWith('"') && target.endsWith('"')) || (target.startsWith("'") && target.endsWith("'"))) {
+    target = target.slice(1, -1).trim();
+  }
+  if (target === "" || target.endsWith("/") || target.endsWith("\\")) return false;
+  const basename = target.split(/[/\\]/).at(-1) ?? "";
+  return SFW1_CONFIG_BASENAMES.has(basename.toLowerCase());
+}
+
 function findSfw1InitFailure(lines: readonly string[]): string | null {
   for (const line of lines) {
-    if (
-      SFW1_LOADING_ERROR.test(line) ||
-      (SFW1_FILE_NOT_FOUND.test(line) && SFW1_CONFIG_FILE.test(line)) ||
-      SFW1_LOG4J_ERROR.test(line)
-    ) {
+    if (SFW1_LOADING_ERROR.test(line) || isSfw1ConfigFileNotFound(line) || SFW1_LOG4J_ERROR.test(line)) {
       return line;
     }
   }
