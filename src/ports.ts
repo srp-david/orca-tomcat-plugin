@@ -1,6 +1,6 @@
 import net from "node:net";
 import path from "node:path";
-import type { InstancePorts, InstanceState } from "../plugin/src/contract.ts";
+import type { ErpType, InstancePorts, InstanceState } from "../plugin/src/contract.ts";
 import { OtrError } from "./errors.ts";
 import { assertManagedRoots } from "./managed-path.ts";
 import { instancePaths, isLockHeld, isProcessAlive, listStates, withLock } from "./state.ts";
@@ -11,6 +11,17 @@ const RANGES = {
   jdwp: [15005, 15104],
 } as const;
 type Purpose = keyof typeof RANGES;
+
+/** 같은 /hypertexERP/ 경로를 쓰는 프로젝트끼리 브라우저 캐시·sessionStorage가 섞이지 않도록 프로젝트별 HTTP 대역을 나눈다. */
+export const HTTP_PORT_BANDS: Readonly<Record<ErpType, readonly [number, number]>> = {
+  "erp-gg": [18080, 18109],
+  "erp-ggfac": [18110, 18139],
+  "erp-dcode": [18140, 18169],
+};
+
+export function httpPortRange(erpType?: ErpType): readonly [number, number] {
+  return erpType === undefined ? RANGES.http : HTTP_PORT_BANDS[erpType];
+}
 
 const CONNECT_TIMEOUT_MS = 3_000;
 const REGISTRY_WAIT_MS = 10_000;
@@ -48,6 +59,7 @@ function holdsPorts(home: string, state: InstanceState): boolean {
 export interface PortRequest {
   home: string;
   id: string;
+  erpType?: ErpType;
   previous: InstancePorts | null;
   http: number | "auto";
   jdwp: number | "auto" | "off";
@@ -81,8 +93,10 @@ export async function allocatePorts<T>(request: PortRequest, reserve: (ports: In
             port: requested,
           });
         }
-        if (previous !== null && (await available(previous))) return previous;
-        const [first, last] = RANGES[purpose];
+        const [first, last] = purpose === "http" ? httpPortRange(request.erpType) : RANGES[purpose];
+        // 구버전 state.json에 다른 대역 HTTP 포트가 남아 있으면 자기 프로젝트 대역으로 자동 이관한다.
+        const canReuse = purpose !== "http" || (previous !== null && first <= previous && previous <= last);
+        if (previous !== null && canReuse && (await available(previous))) return previous;
         for (let port = first; port <= last; port++) {
           if (await available(port)) return port;
         }

@@ -9,7 +9,7 @@ CLI 7개 명령의 전체 옵션, `start`/`sync` 배포·스테이징 정책, �
 ## 아키텍처와 작업트리 격리
 
 - **여러 ERP 프로젝트:** `erp-gg` · `erp-ggfac` · `erp-dcode` 세 프로젝트의 작업트리를 기동합니다. 경로·운영 접속·운영 비밀번호는 프로젝트마다 따로 둡니다(JNDI 이름은 같아도 운영 DB가 다르기 때문입니다). `erp-dcode`(S-Framework 1.0)는 인스턴스 복사본의 `web.xml`·`sfw_conf.xml` 경로만 치환해 원본 작업트리를 건드리지 않고 띄웁니다.
-- **작업트리별 격리 Tomcat:** 작업트리마다 `CATALINA_BASE`를 따로 만들고, Gradle 증분 빌드 결과와 webapp을 그 안에 복사해 Tomcat 7을 띄웁니다. 여러 작업트리를 동시에 띄워도 포트·로그·세션·WebSquare 홈이 섞이지 않습니다.
+- **작업트리별 격리 Tomcat:** 작업트리마다 `CATALINA_BASE`를 따로 만들고, Gradle 증분 빌드 결과와 webapp을 그 안에 복사해 Tomcat 7을 띄웁니다. 여러 작업트리를 동시에 띄워도 포트·로그·세션·WebSquare 홈이 섞이지 않으며, 기본 HTTP 포트 대역(`18080~18179`)도 프로젝트별로 분리해(`erp-gg` `18080~18109` · `erp-ggfac` `18110~18139` · `erp-dcode` `18140~18169`) 같은 컨텍스트 경로(`/hypertexERP/`)를 쓰는 세 프로젝트를 번갈아 띄울 때 브라우저 캐시(`login.css`·`websquare.html` 등)와 `sessionStorage`가 충돌하지 않도록 격리합니다.
 - **원본 작업트리 무오염:** 원본 ERP 저장소의 추적 파일과 `META-INF/context.xml`은 건드리지 않습니다. Tomcat은 복사본만 봅니다.
 - **두 가지 쓰는 법:** 독립 CLI 런처 `orca-tomcat-runner`(1안, Node.js 24, 외부 런타임 의존성 0)와 Orca 로컬 dev 플러그인 `tomcat-runner`(3안)입니다. 플러그인은 CLI를 호출하는 얇은 UI입니다.
 
@@ -46,7 +46,7 @@ remove   --id <hash> [--instance <uuid>] [--json]
 
 - `--workspace`를 생략하면 현재 폴더를 씁니다.
 - `start`는 빌드 300초와 준비 확인 120초(`--timeout`으로 변경)를 따로 잽니다. `--no-build`면 빌드를 건너뜁니다.
-- `--port`를 주지 않으면 HTTP 포트를 자동으로 고릅니다. 직전에 쓰던 포트가 비어 있으면 다시 씁니다. `--debug`는 JDWP를 켜고, 포트를 생략하면 자동으로 고릅니다.
+- `--port`를 주지 않으면 프로젝트별 기본 HTTP 대역(`erp-gg` `18080~18109` · `erp-ggfac` `18110~18139` · `erp-dcode` `18140~18169`)에서 빈 포트를 자동으로 고릅니다. 직전에 쓰던 포트가 자기 프로젝트 대역 안에 있고 비어 있으면 다시 쓰며, 구버전 `state.json` 등으로 대역 밖 직전 포트(`18080` 등)가 남아 있으면 `start`·`restart` 시 자기 프로젝트 대역의 빈 포트로 자동 이관합니다. 명시적으로 `--port <n>`을 주면 프로젝트 대역 밖 포트도 비어 있을 때 그대로 허용합니다. `--debug`는 JDWP를 켜고, 포트를 생략하면 자동으로 고릅니다.
 - `--context-xml`로 작업트리 밖의 `context.xml`을 명시할 수 있습니다. 명시하지 않으면 작업트리의 `src/main/webapp/META-INF/context.xml`만 씁니다.
 - `--json`은 stdout에 문서 하나만 내고 진행 문구는 stderr로 보냅니다. 종료 코드는 성공 0, 실패 1, 인자 오류 2입니다.
 - `--db-lists`(이전 플러그인은 `--split-settings`)는 Orca 플러그인이 `doctor`·`start`·`restart`·`sync`에 붙이는 호환 표시입니다. 동작은 바뀌지 않으므로 터미널에서는 쓸 필요가 없습니다.
@@ -72,7 +72,7 @@ remove   --id <hash> [--instance <uuid>] [--json]
 | Java 클래스, jar | `restart` | JVM이 잡고 있는 클래스와 jar는 `sync`가 바꾸지 않습니다. |
 
 - `sync`는 한 번이라도 `start`한 작업트리에서만 됩니다. `src/main/webapp`을 맞추고, `WEB-INF/config/sfw_conf.xml`은 DB 가드로 다시 검사한 뒤 검사본을 배포합니다. `erp-dcode`는 `start`·`sync` 모두 경로를 치환한 `WEB-INF/web.xml`과 `WEB-INF/config/sfw_conf.xml`을 인스턴스 복사본에만 배포하며, 원본의 고정 경로가 치환본을 덮어쓰지 않도록 webapp 동기화(`syncWebapp`)에서 `WEB-INF/web.xml`도 건너뜁니다.
-- `restart`는 직전 포트·디버그·`--context-xml` 설정을 다시 씁니다. 새 설정이 DB 가드에 막히면 실행 중인 서버를 끄기 전에 멈춥니다. `--no-build`를 주지 않으면 빌드도 다시 합니다.
+- `restart`는 직전 디버그·`--context-xml` 설정을 그대로 쓰고, HTTP 포트는 프로젝트 기본 대역 안에서 비어 있으면 직전 포트를 유지하며, 사용 중이거나 구버전 `state.json` 등으로 대역 밖(`18080` 등)이면 자기 프로젝트 대역의 첫 빈 포트를 고릅니다. 새 설정이 DB 가드에 막히면 실행 중인 서버를 끄기 전에 멈춥니다. `--no-build`를 주지 않으면 빌드도 다시 합니다.
 
 `sync`(그리고 `start`의 webapp 복사)는 경로마다 정책을 다르게 적용합니다(`src/staging.ts`). 경로는 `src/main/webapp` 기준이며 대소문자를 가리지 않습니다.
 

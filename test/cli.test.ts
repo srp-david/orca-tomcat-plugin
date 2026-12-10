@@ -12,6 +12,7 @@ import {
   isInstanceState,
   type DoctorData,
   type Envelope,
+  type ErpType,
   type Failure,
   type Success,
 } from "../plugin/src/contract.ts";
@@ -19,9 +20,10 @@ import { environmentView } from "../plugin/src/environment-view.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { databaseFingerprint } from "../src/config.ts";
 import { analyzeLogs } from "../src/health.ts";
+import { isPortFree } from "../src/ports.ts";
 import { redact, redactEnvelope, setMaskedValues } from "../src/redact.ts";
 import { workspaceId } from "../src/detector.ts";
-import { acquireLock, instancePaths, readState } from "../src/state.ts";
+import { acquireLock, instancePaths, readState, writeState } from "../src/state.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const tmp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "otr-cli-")));
@@ -1294,4 +1296,124 @@ test("erp-dcode는 다른 프로젝트 운영 지문으로도 PROD_DB_BLOCKED를
   assert.equal(fs.readFileSync(contextFile, "utf8"), originalContext, "작업트리 context.xml은 바꾸지 않는다");
   const serialized = JSON.stringify([prodLaunch, readState(otrHome, workspaceId(prodWorkspace))]);
   for (const secret of [PROD_DNS_HOST, PROD_USER, PROD_PASSWORD]) assert.equal(serialized.includes(secret), false, secret);
+});
+
+function fakeProjectWorkspace(erpType: ErpType, name: string): string {
+  if (erpType === "erp-dcode") return fakeDcode(name);
+  const dir = fakeErp(name);
+  if (erpType === "erp-ggfac") write(path.join(dir, "settings.gradle"), "rootProject.name = 'erp-ggfac'\n");
+  return dir;
+}
+
+async function findFreePortOrNull(first: number, last: number): Promise<number | null> {
+  for (let port = first; port <= last; port++) {
+    if (await isPortFree(port)) return port;
+  }
+  return null;
+}
+
+async function findFreePortDesc(first: number, last: number): Promise<number> {
+  for (let port = last; port >= first; port--) {
+    if (await isPortFree(port)) return port;
+  }
+  throw new Error(`테스트용 빈 포트가 ${first}~${last} 대역에 없습니다.`);
+}
+
+const EXPECTED_HTTP_BANDS: Readonly<Record<ErpType, readonly [number, number]>> = {
+  "erp-gg": [18080, 18109],
+  "erp-ggfac": [18110, 18139],
+  "erp-dcode": [18140, 18169],
+};
+
+test("start는 erp-gg·erp-ggfac·erp-dcode에 각 프로젝트 HTTP 대역 포트와 URL을 state.json에 기록한다", async () => {
+  const { otrHome } = teamMachine("port-bands-start", null);
+  for (const erpType of ["erp-gg", "erp-ggfac", "erp-dcode"] as const) {
+    const [first, last] = EXPECTED_HTTP_BANDS[erpType];
+    const workspace = fakeProjectWorkspace(erpType, `port-band-start-${erpType}`);
+    const started = await envelopeOf(
+      otrHome,
+      { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: erpType },
+      "start",
+      "--workspace",
+      workspace,
+    );
+    assert.equal(!started.ok && started.error.code, "BUILD_FAILED", `${erpType}: ${JSON.stringify(started)}`);
+    const state = readState(otrHome, workspaceId(workspace));
+    assert.ok(state !== null && isInstanceState(state), erpType);
+    assert.equal(state.erpType, erpType);
+    assert.ok(state.ports.http >= first && state.ports.http <= last, `${erpType}: ${state.ports.http} not in ${first}~${last}`);
+    assert.equal(state.url, `http://127.0.0.1:${state.ports.http}/hypertexERP/`, erpType);
+  }
+});
+
+test("구버전 state.json에 18080 대역 포트가 남은 erp-ggfac·erp-dcode는 start·restart 시 자기 대역으로 이관하고 URL을 갱신한다", async () => {
+  for (const erpType of ["erp-ggfac", "erp-dcode"] as const) {
+    const [first, last] = EXPECTED_HTTP_BANDS[erpType];
+    const otherBand = erpType === "erp-ggfac" ? EXPECTED_HTTP_BANDS["erp-dcode"] : EXPECTED_HTTP_BANDS["erp-ggfac"];
+    const freeOutOfBand =
+      (await findFreePortOrNull(18080, 18109)) ??
+      (await findFreePortOrNull(otherBand[0], otherBand[1])) ??
+      (await findFreePortOrNull(18170, 18179));
+    const legacyPorts = freeOutOfBand === null || freeOutOfBand === 18080 ? [18080] : [18080, freeOutOfBand];
+    const env = { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: erpType };
+    for (const command of ["start", "restart"] as const) {
+      for (const legacyPort of legacyPorts) {
+        const label = `${erpType}-${command}-${legacyPort}`;
+        const { otrHome } = teamMachine(`port-migrate-${label}`, null);
+        const workspace = fakeProjectWorkspace(erpType, `port-migrate-${label}`);
+        const id = workspaceId(workspace);
+        const seeded = await envelopeOf(otrHome, env, "start", "--workspace", workspace);
+        assert.equal(!seeded.ok && seeded.error.code, "BUILD_FAILED", label);
+        const previous = readState(otrHome, id);
+        assert.ok(previous !== null);
+        writeState(otrHome, {
+          ...previous,
+          status: "stopped",
+          phase: "idle",
+          pid: null,
+          ports: { ...previous.ports, http: legacyPort },
+          url: `http://127.0.0.1:${legacyPort}/hypertexERP/`,
+        });
+
+        const rerun = await envelopeOf(otrHome, env, command, "--workspace", workspace);
+        assert.equal(!rerun.ok && rerun.error.code, "BUILD_FAILED", `${label}: ${JSON.stringify(rerun)}`);
+        const migrated = readState(otrHome, id);
+        assert.ok(migrated !== null && isInstanceState(migrated), label);
+        assert.notEqual(migrated.ports.http, legacyPort, label);
+        assert.ok(migrated.ports.http >= first && migrated.ports.http <= last, `${label}: ${migrated.ports.http} not in ${first}~${last}`);
+        assert.equal(migrated.url, `http://127.0.0.1:${migrated.ports.http}/hypertexERP/`, label);
+      }
+    }
+  }
+});
+
+test("자기 대역 안의 빈 HTTP 포트가 기록된 erp-gg·erp-ggfac·erp-dcode는 restart 시 그 포트를 그대로 유지한다", async () => {
+  for (const erpType of ["erp-gg", "erp-ggfac", "erp-dcode"] as const) {
+    const [first, last] = EXPECTED_HTTP_BANDS[erpType];
+    const chosenPort = await findFreePortDesc(first + 1, last);
+    const { otrHome } = teamMachine(`port-keep-${erpType}`, null);
+    const workspace = fakeProjectWorkspace(erpType, `port-keep-${erpType}`);
+    const id = workspaceId(workspace);
+    const env = { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: erpType };
+
+    const seeded = await envelopeOf(otrHome, env, "start", "--workspace", workspace);
+    assert.equal(!seeded.ok && seeded.error.code, "BUILD_FAILED", erpType);
+    const previous = readState(otrHome, id);
+    assert.ok(previous !== null);
+    writeState(otrHome, {
+      ...previous,
+      status: "stopped",
+      phase: "idle",
+      pid: null,
+      ports: { ...previous.ports, http: chosenPort },
+      url: `http://127.0.0.1:${chosenPort}/hypertexERP/`,
+    });
+
+    const restarted = await envelopeOf(otrHome, env, "restart", "--workspace", workspace);
+    assert.equal(!restarted.ok && restarted.error.code, "BUILD_FAILED", `${erpType}: ${JSON.stringify(restarted)}`);
+    const kept = readState(otrHome, id);
+    assert.ok(kept !== null && isInstanceState(kept), erpType);
+    assert.equal(kept.ports.http, chosenPort, erpType);
+    assert.equal(kept.url, `http://127.0.0.1:${chosenPort}/hypertexERP/`, erpType);
+  }
 });

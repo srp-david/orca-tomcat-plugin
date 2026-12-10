@@ -6,9 +6,9 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { isInstanceState, type InstanceState } from "../plugin/src/contract.ts";
+import { isInstanceState, type ErpType, type InstanceState } from "../plugin/src/contract.ts";
 import { OtrError } from "../src/errors.ts";
-import { allocatePorts as allocate, isPortFree, type PortRequest } from "../src/ports.ts";
+import { allocatePorts as allocate, HTTP_PORT_BANDS, httpPortRange, isPortFree, type PortRequest } from "../src/ports.ts";
 import { acquireLock, instancePaths, isLockHeld, listStates, readState, withInstanceLock, withLock, writeState } from "../src/state.ts";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "otr-state-"));
@@ -257,4 +257,279 @@ test("listStates는 인스턴스 폴더가 아닌 항목을 건너뛴다", () =>
   const listing = listStates(home);
   assert.deepEqual(listing.states.map((entry) => entry.id), ["aaaaaaaaaaaa"]);
   assert.deepEqual(listing.invalidIds, ["dddddddddddd"]);
+});
+
+async function findFreePortOrNull(first: number, last: number, skip = new Set<number>()): Promise<number | null> {
+  for (let port = first; port <= last; port++) {
+    if (!skip.has(port) && (await isPortFree(port))) return port;
+  }
+  return null;
+}
+
+async function firstFreePort(first: number, last: number, skip = new Set<number>()): Promise<number> {
+  const port = await findFreePortOrNull(first, last, skip);
+  if (port === null) throw new Error(`테스트용 빈 포트가 ${first}~${last} 대역에 없습니다.`);
+  return port;
+}
+
+test("프로젝트별 기본 HTTP 포트 대역과 미지정 폴백 대역에서 첫 빈 포트를 할당한다", async () => {
+  assert.deepEqual(HTTP_PORT_BANDS, {
+    "erp-gg": [18080, 18109],
+    "erp-ggfac": [18110, 18139],
+    "erp-dcode": [18140, 18169],
+  });
+  assert.deepEqual(httpPortRange(), [18080, 18179]);
+
+  const cases: readonly { erpType: ErpType; band: readonly [number, number] }[] = [
+    { erpType: "erp-gg", band: [18080, 18109] },
+    { erpType: "erp-ggfac", band: [18110, 18139] },
+    { erpType: "erp-dcode", band: [18140, 18169] },
+  ];
+
+  for (const { erpType, band } of cases) {
+    assert.deepEqual(httpPortRange(erpType), band);
+    const expected = await firstFreePort(band[0], band[1]);
+    const ports = await allocatePorts({
+      home: newHome(),
+      id: "bbbbbbbbbbbb",
+      erpType,
+      previous: null,
+      http: "auto",
+      jdwp: "off",
+    });
+    assert.equal(ports.http, expected, erpType);
+    assert.ok(ports.http >= band[0] && ports.http <= band[1], erpType);
+  }
+
+  const fallbackExpected = await firstFreePort(18080, 18179);
+  const fallback = await allocatePorts({
+    home: newHome(),
+    id: "bbbbbbbbbbbb",
+    previous: null,
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.equal(fallback.http, fallbackExpected);
+});
+
+test("구버전 previous.http=18080이 남은 erp-ggfac·erp-dcode는 자기 대역 첫 빈 포트로 자동 이관한다", async () => {
+  const shutdown = await firstFreePort(18500, 18599);
+
+  for (const erpType of ["erp-ggfac", "erp-dcode"] as const) {
+    const [first, last] = HTTP_PORT_BANDS[erpType];
+    const expected = await firstFreePort(first, last);
+    const otherBand = erpType === "erp-ggfac" ? HTTP_PORT_BANDS["erp-dcode"] : HTTP_PORT_BANDS["erp-ggfac"];
+    const freeOutOfBand =
+      (await findFreePortOrNull(18080, 18109)) ??
+      (await findFreePortOrNull(otherBand[0], otherBand[1])) ??
+      (await findFreePortOrNull(18170, 18179));
+    const legacyCandidates = freeOutOfBand === null || freeOutOfBand === 18080 ? [18080] : [18080, freeOutOfBand];
+
+    for (const legacyHttp of legacyCandidates) {
+      const ports = await allocatePorts({
+        home: newHome(),
+        id: "bbbbbbbbbbbb",
+        erpType,
+        previous: { http: legacyHttp, shutdown, jdwp: null },
+        http: "auto",
+        jdwp: "off",
+      });
+      assert.notEqual(ports.http, legacyHttp, `${erpType} legacy ${legacyHttp}`);
+      assert.equal(ports.http, expected, `${erpType} legacy ${legacyHttp}`);
+      assert.equal(ports.shutdown, shutdown, `${erpType} shutdown 유지`);
+    }
+  }
+});
+
+test("자기 대역 내부·양 끝 경계값은 재사용하고 인접 대역 경계값은 재사용하지 않는다", async () => {
+  const shutdown = await firstFreePort(18500, 18599);
+  const cases: readonly {
+    erpType: ErpType;
+    inBand: readonly number[];
+    outOfBand: readonly number[];
+  }[] = [
+    { erpType: "erp-gg", inBand: [18080, 18095, 18109], outOfBand: [18110] },
+    { erpType: "erp-ggfac", inBand: [18110, 18125, 18139], outOfBand: [18109, 18140] },
+    { erpType: "erp-dcode", inBand: [18140, 18155, 18169], outOfBand: [18139, 18170] },
+  ];
+
+  for (const { erpType, inBand, outOfBand } of cases) {
+    const [first, last] = HTTP_PORT_BANDS[erpType];
+    const expectedFirst = await firstFreePort(first, last);
+    let reusedInBand = 0;
+
+    for (const candidate of inBand) {
+      const candidateFree = await isPortFree(candidate);
+      const ports = await allocatePorts({
+        home: newHome(),
+        id: "bbbbbbbbbbbb",
+        erpType,
+        previous: { http: candidate, shutdown, jdwp: null },
+        http: "auto",
+        jdwp: "off",
+      });
+      if (candidateFree) {
+        assert.equal(ports.http, candidate, `${erpType} in-band ${candidate}`);
+        reusedInBand++;
+      } else {
+        assert.equal(ports.http, expectedFirst, `${erpType} occupied in-band ${candidate}`);
+      }
+    }
+    if (reusedInBand === 0) {
+      const fallbackReuse = (await findFreePortOrNull(first, last, new Set([expectedFirst]))) ?? expectedFirst;
+      const ports = await allocatePorts({
+        home: newHome(),
+        id: "bbbbbbbbbbbb",
+        erpType,
+        previous: { http: fallbackReuse, shutdown, jdwp: null },
+        http: "auto",
+        jdwp: "off",
+      });
+      assert.equal(ports.http, fallbackReuse, `${erpType} fallback in-band ${fallbackReuse}`);
+      reusedInBand++;
+    }
+    assert.ok(reusedInBand > 0, `${erpType} 대역 내 재사용 검증이 최소 1건 실행돼야 한다`);
+
+    for (const candidate of outOfBand) {
+      const ports = await allocatePorts({
+        home: newHome(),
+        id: "bbbbbbbbbbbb",
+        erpType,
+        previous: { http: candidate, shutdown, jdwp: null },
+        http: "auto",
+        jdwp: "off",
+      });
+      assert.notEqual(ports.http, candidate, `${erpType} out-of-band ${candidate}`);
+      assert.equal(ports.http, expectedFirst, `${erpType} out-of-band ${candidate}`);
+    }
+  }
+
+  const fallbackFirst = await firstFreePort(18080, 18179);
+  const outOfFallback = await firstFreePort(18180, 18199);
+  const fallbackPorts = await allocatePorts({
+    home: newHome(),
+    id: "bbbbbbbbbbbb",
+    previous: { http: outOfFallback, shutdown, jdwp: null },
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.notEqual(fallbackPorts.http, outOfFallback);
+  assert.equal(fallbackPorts.http, fallbackFirst);
+});
+
+test("다른 프로젝트의 살아 있는 인스턴스가 타 프로젝트 대역 포트를 점유하면 건너뛴다", async () => {
+  const home = newHome();
+  const [first, last] = HTTP_PORT_BANDS["erp-ggfac"];
+  const occupied = await firstFreePort(first, last);
+  const nextFree = await firstFreePort(first, last, new Set([occupied]));
+  const shutdown = await firstFreePort(18500, 18599);
+
+  writeState(
+    home,
+    state(home, "aaaaaaaaaaaa", {
+      erpType: "erp-gg",
+      ports: { http: occupied, shutdown, jdwp: null },
+    }),
+  );
+
+  const ports = await allocatePorts({
+    home,
+    id: "bbbbbbbbbbbb",
+    erpType: "erp-ggfac",
+    previous: null,
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.notEqual(ports.http, occupied);
+  assert.equal(ports.http, nextFree);
+});
+
+test("명시적 HTTP 포트 지정은 프로젝트 대역 밖이어도 사용 가능하면 허용한다", async () => {
+  const inGgBand = await firstFreePort(18080, 18109);
+  const inReserveBand = await firstFreePort(18170, 18179);
+
+  const ggfacOnGgPort = await allocatePorts({
+    home: newHome(),
+    id: "bbbbbbbbbbbb",
+    erpType: "erp-ggfac",
+    previous: null,
+    http: inGgBand,
+    jdwp: "off",
+  });
+  assert.equal(ggfacOnGgPort.http, inGgBand);
+
+  const dcodeOnReservePort = await allocatePorts({
+    home: newHome(),
+    id: "cccccccccccc",
+    erpType: "erp-dcode",
+    previous: null,
+    http: inReserveBand,
+    jdwp: "off",
+  });
+  assert.equal(dcodeOnReservePort.http, inReserveBand);
+});
+
+test("프로젝트 대역이 포화되면 다른 대역을 침범하지 않고 PORT_CONFLICT와 대역 문자열을 낸다", async () => {
+  const home = newHome();
+  const [dcodeFirst, dcodeLast] = HTTP_PORT_BANDS["erp-dcode"];
+  for (let port = dcodeFirst; port <= dcodeLast; port++) {
+    const offset = port - dcodeFirst;
+    const id = (offset + 1).toString(16).padStart(12, "0");
+    writeState(
+      home,
+      state(home, id, {
+        erpType: "erp-dcode",
+        ports: { http: port, shutdown: 18500 + offset, jdwp: null },
+      }),
+    );
+  }
+
+  const expectDcodeExhausted = (error: unknown) =>
+    error instanceof OtrError &&
+    error.code === "PORT_CONFLICT" &&
+    error.message === `${dcodeFirst}~${dcodeLast} 대역에 빈 포트가 없습니다.`;
+
+  await assert.rejects(
+    allocatePorts({
+      home,
+      id: "eeeeeeeeeeee",
+      erpType: "erp-dcode",
+      previous: null,
+      http: "auto",
+      jdwp: "off",
+    }),
+    expectDcodeExhausted,
+  );
+
+  await assert.rejects(
+    allocatePorts({
+      home,
+      id: "ffffffffffff",
+      erpType: "erp-dcode",
+      previous: { http: 18080, shutdown: 18590, jdwp: null },
+      http: "auto",
+      jdwp: "off",
+    }),
+    expectDcodeExhausted,
+  );
+
+  const ggPorts = await allocatePorts({
+    home,
+    id: "aaaa11111111",
+    erpType: "erp-gg",
+    previous: null,
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.ok(ggPorts.http >= 18080 && ggPorts.http <= 18109);
+
+  const ggfacPorts = await allocatePorts({
+    home,
+    id: "bbbb22222222",
+    erpType: "erp-ggfac",
+    previous: null,
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.ok(ggfacPorts.http >= 18110 && ggfacPorts.http <= 18139);
 });

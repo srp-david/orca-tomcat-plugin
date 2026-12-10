@@ -56,7 +56,7 @@
     <td width="54%" valign="top">
       <ul>
         <li><strong>원본 무오염:</strong> 링크/정션 없이 복사 배포, 원본 <code>META-INF/context.xml</code> 불변</li>
-        <li><strong>포트 자동 격리:</strong> HTTP <code>18080~18179</code> · Shutdown <code>18500~18599</code> · JDWP <code>15005~15104</code> (모두 <code>127.0.0.1</code> 바인드)</li>
+        <li><strong>포트 자동 격리:</strong> HTTP <code>18080~18179</code>(<code>erp-gg</code> <code>18080~18109</code> · <code>erp-ggfac</code> <code>18110~18139</code> · <code>erp-dcode</code> <code>18140~18169</code> — 같은 <code>/hypertexERP/</code> 경로의 브라우저 캐시·<code>sessionStorage</code> 격리) · Shutdown <code>18500~18599</code> · JDWP <code>15005~15104</code> (모두 <code>127.0.0.1</code> 바인드)</li>
         <li><strong><code>erp-dcode</code> 자동 치환:</strong> 인스턴스 복사본의 <code>web.xml</code>·<code>sfw_conf.xml</code> 7곳 경로만 치환하고 <code>log/</code> 폴더 생성</li>
         <li><strong>QA 봇 지원:</strong> 3개 프로젝트 모두 로컬 QA에서 별도 승인 없이 자동 기동·종료</li>
       </ul>
@@ -135,7 +135,7 @@ Orca 없이 터미널에서도 동일한 CLI를 직접 실행할 수 있습니�
 | `doctor` | 작업트리 종류·경로 4개·운영 지문·`context.xml`·DB 가드 사전 점검 (Tomcat 미기동) |
 | `start` | DB 가드 확인 → Gradle 빌드 → 인스턴스 복사 → Tomcat 7 기동 및 준비 확인 |
 | `sync` | 실행 중인 JVM 유지한 채 `src/main/webapp` 화면·JSP·쿼리 파일만 빠르게 동기화 |
-| `restart` | 직전 포트·디버그·`--context-xml` 설정으로 중지 후 재빌드·재기동 |
+| `restart` | 프로젝트 대역 내 비어 있는 직전 포트(사용 중·대역 밖이면 대역 첫 빈 포트로 할당)·디버그·`--context-xml` 설정으로 중지 후 재빌드·재기동 |
 | `stop` | PID·실행경로·`-Dotr.instance`·리스너 소유권 검증 후 정상 종료 (`--id` 지원) |
 | `status` | 현재 작업트리 또는 `--all` 전체 인스턴스 상태 조회 |
 | `remove` | 작업트리가 삭제되고 중지된 인스턴스 폴더(`--id <hash>`) 안전 정리 |

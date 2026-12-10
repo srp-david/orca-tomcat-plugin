@@ -292,7 +292,7 @@ async function startLocked(runtime: Runtime, prepared: PreparedStart, signal: Ab
   const instanceUuid = randomUUID();
   const sessionCookieName = `JSESSIONID_${workspace.id}`;
   let state = await allocatePorts(
-    { home, id: workspace.id, previous: previous?.ports ?? null, http: options.port, jdwp: options.debug },
+    { home, id: workspace.id, erpType: workspace.erpType, previous: previous?.ports ?? null, http: options.port, jdwp: options.debug },
     (ports) =>
       writeState(home, {
         schemaVersion: 1,
