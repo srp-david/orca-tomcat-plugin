@@ -110,6 +110,8 @@ export type DbPreflight = {
   detail: string;
   code: string | null;
   fix: PreflightFix;
+  /** 모든 프로젝트 운영 지문(또는 예전 공통 운영 접속) 오류일 때 true다. 표시 문구 마스킹과 무관하게 패널이 판정한다. */
+  globalProd?: true;
   /** 기동은 막지 않지만 알릴 DB 설정 경고(보조 JNDI Resource 없음, 판정 불가 접속, 운영 목록 비어 있음 등) */
   warnings: string[];
 };

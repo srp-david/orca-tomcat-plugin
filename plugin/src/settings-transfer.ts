@@ -202,7 +202,7 @@ export function parseImport(raw: string): ParsedImport {
   const secret = secretKey(data, []);
   if (secret !== null) return fail(secret, true);
   if (!isRecord(data)) return fail("파일 맨 위가 JSON 객체가 아닙니다. 내보낸 파일의 내용을 그대로 붙여넣으세요.");
-  if (data.format !== SETTINGS_FILE_FORMAT) return fail(`format이 ${SETTINGS_FILE_FORMAT}가 아닙니다. Tomcat Runner 설정 탭에서 내보낸 파일인지 확인하세요.`);
+  if (data.format !== SETTINGS_FILE_FORMAT) return fail(`format이 ${SETTINGS_FILE_FORMAT}가 아닙니다. Tomcat Runner 공유 탭에서 내보낸 파일인지 확인하세요.`);
   if (data.version !== SETTINGS_FILE_VERSION) return fail(`지원하지 않는 version입니다. 이 플러그인은 version ${SETTINGS_FILE_VERSION} 파일만 읽습니다.`);
   const unknown = unknownKey(data, ["format", "version", "projects"], []);
   if (unknown !== null) return fail(unknown);

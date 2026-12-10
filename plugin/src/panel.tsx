@@ -69,6 +69,7 @@ import {
   prodNames,
   prodTargets,
   stripProdPasswords,
+  targetOf as prodTargetOf,
   type EditableKey,
   type SettingsField,
   type SettingsValues,
@@ -99,20 +100,19 @@ type ArmedRemove = Omit<RemoveArmed, "requestId" | "expiresInSeconds">;
 const armedRemove = atom<ArmedRemove | null>(null);
 let awaitingRemove: string | null = null;
 
-const TABS = ["run", "instances", "settings"] as const;
+const TABS = ["run", "instances", "settings", "share"] as const;
 type TabKey = (typeof TABS)[number];
 /** 마지막으로 본 탭. 이 플러그인의 다음 패널 실행에도 남는다. */
 const tab = atom<string>("runnerTab", "run", { persist: "plugin" });
 
 /**
- * 설정 탭의 정보성 안내(조작 결과·문제 상태와 상관없이 늘 보이는 설명). 닫거나 처음 보인 뒤 7일이 지나면 숨긴다.
+ * 설정·공유 탭의 정보성 안내(조작 결과·문제 상태와 상관없이 늘 보이는 설명). 닫거나 처음 보인 뒤 7일이 지나면 숨긴다.
  * 기억 값(플러그인 저장소)의 열쇠는 안내 이름과 글의 해시라, 글이 바뀌면 다시 보인다. 설정 값은 넣지 않는다.
- * needsSettings인 안내는 설정을 읽어야 그려지는 설정 폼 안에 있다.
+ * 지금 탭과 펼친 구역에서 실제로 그리는 안내만 7일을 센다.
  */
 const TIPS = {
   sameValues: { close: "설정 값 설명 닫기", text: "Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다." },
   prodPurpose: {
-    needsSettings: true,
     close: "운영 DB 접속 설명 닫기",
     text: "운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.",
   },
@@ -141,11 +141,16 @@ const forms = atom<Record<Project, ProjectForm> | null>(null);
 /** 설정 탭에서 고른 프로젝트. 고르지 않았으면 실행 탭에서 고른 작업트리의 프로젝트를 따른다. */
 const chosenProject = atom<Project | null>(null);
 const fieldErrors = atom<Partial<Record<Project, Partial<Record<SettingsField, string>>>>>({});
+const loadError = atom<string | null>(null);
 const saveError = atom<string | null>(null);
 const saveNotice = atom<string | null>(null);
 const saving = atom(false);
 /** 설정 탭 구역을 사람이 펼치거나 접은 기록(`프로젝트:구역`). 없으면 문제가 있을 때만 펼친다. */
 const sectionOpen = atom<Record<string, boolean>>({});
+/** 프로젝트별로 직전 스냅샷에서 본 운영 DB·실행 경로 문제 표식. 새 문제가 생기거나 원인이 바뀌면 접어 둔 구역을 다시 펼친다. */
+let lastProdProblem: Partial<Record<Project, string | null>> = {};
+let lastPathProblem: Partial<Record<Project, string | null>> = {};
+let settingsLoadSeq = 0;
 let awaitingToken: { requestId: string; submit: (token: string) => Promise<void>; fail: (message: string) => void } | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 const SAVE_WAIT_MS = 10_000;
@@ -155,6 +160,8 @@ type OpenedImport = { text: string; projects: ImportedProject[]; base: Partial<R
 const openedImport = atom<OpenedImport | null>(null);
 const importText = atom("");
 const importOpen = atom(false);
+/** 다른 탭(예전 버전의 설정 탭 등)에서 재열기 복원이 거절됐을 때 공유 탭 안내를 보여 주기 위한 표시. */
+const restoredImportError = atom(false);
 
 type ExportScope = Project | "all";
 const exportScope = atom<ExportScope>("all");
@@ -302,10 +309,12 @@ function createVisibilityReporter(): VisibilityReporter {
 export function setup(ctx: PanelContext): () => void {
   visible = ctx.visible;
   visibility = createVisibilityReporter();
+  lastProdProblem = {};
+  lastPathProblem = {};
+  settingsLoadSeq = 0;
   ctx.subscriptions.push(
     plugin.on("runner.changed", (next) => {
-      set(snapshot, next);
-      keepCurrentTipsSeen();
+      applySnapshot(next);
       visibility.forgetAcknowledgement();
       visibility.want(read(visible));
     }),
@@ -355,10 +364,12 @@ function shownValues(values: Record<string, JsonValue>, project: Project): Setti
   ) as SettingsValues;
 }
 
-/** 설정을 다시 읽는다. 고치는 중이 아닌 칸은 새 값으로 바꾸고, 고치는 칸은 입력을 그대로 둔다. */
+/** 설정을 다시 읽는다. 고치는 중이 아닌 칸은 새 값으로 바꾸고, 고치는 칸은 입력을 그대로 둔다. 응답 순서가 뒤바뀌어도 최신 요청만 반영한다. */
 async function loadSettings(): Promise<void> {
+  const seq = (settingsLoadSeq += 1);
   try {
     const values = await settings.get();
+    if (seq !== settingsLoadSeq) return;
     const before = read(forms);
     const next = Object.fromEntries(
       PROJECTS.map((project) => {
@@ -372,10 +383,14 @@ async function loadSettings(): Promise<void> {
       }),
     ) as Record<Project, ProjectForm>;
     set(forms, next);
+    set(loadError, null);
+    const currentState = read(snapshot);
+    if (currentState !== null) syncAutoOpen(currentState);
     keepCurrentTipsSeen();
     if (read(openedImport) === null) restoreImport();
   } catch (error) {
-    set(saveError, `설정을 읽지 못했습니다: ${messageOf(error)}`);
+    if (seq !== settingsLoadSeq) return;
+    set(loadError, `설정을 읽지 못했습니다: ${messageOf(error)}`);
   }
 }
 
@@ -398,6 +413,7 @@ function keptPasswords(project: Project, current: ProjectForm, draft: SettingsVa
 
 function setFieldErrors(project: Project, fields: Partial<Record<SettingsField, string>>): void {
   set(fieldErrors, { ...read(fieldErrors), [project]: fields });
+  if (fields.prodDatabases !== undefined || fields.passwords !== undefined) toggle(project, "prod", true);
 }
 
 function updateForm(project: Project, change: (form: ProjectForm) => ProjectForm): void {
@@ -408,6 +424,7 @@ function updateForm(project: Project, change: (form: ProjectForm) => ProjectForm
 }
 
 function editSetting(project: Project, key: EditableKey, value: string): void {
+  if (key === "prodDatabases") toggle(project, "prod", true);
   updateForm(project, (form) => {
     const bases = { ...form.bases };
     if (!(key in bases)) bases[key] = form.baseline[key];
@@ -438,6 +455,7 @@ function editedCount(form: ProjectForm): number {
 }
 
 function editPassword(project: Project, name: string, value: string | null): void {
+  toggle(project, "prod", true);
   updateForm(project, (form) => ({ ...form, passwords: { ...form.passwords, [name]: value } }));
 }
 
@@ -514,9 +532,82 @@ export function tipKey(id: string, text: string): string {
 
 const keyOfTip = (id: TipId) => tipKey(id, TIPS[id].text);
 
+function prodProblemSignature(state: RunnerSnapshot, project: Project): string | null {
+  const list = state.prodAllowlist[project];
+  if (list !== null && list.error !== null) return tipKey("prod", `error:${list.error}`);
+  const secrets = state.prodSecrets[project];
+  if (prodReady(list) && secrets.blocked !== null) {
+    const baseline = read(forms)?.[project].baseline.prodDatabases;
+    const entries = baseline === undefined ? [] : parseProdSetting(baseline).entries;
+    const missing = secrets.saved
+      .map((saved, index) => {
+        if (saved) return "";
+        const entry = entries[index];
+        return entry !== undefined ? `${index}:${entry.name}=${prodTargetOf(entry)}` : `${index}:${list.entries[index] ?? ""}`;
+      })
+      .filter(Boolean)
+      .join("\n");
+    return tipKey("prod", `blocked:${secrets.blocked}\n${missing}`);
+  }
+  return null;
+}
+
+function pathProblemSignature(state: RunnerSnapshot, project: Project): string | null {
+  const environment = environmentFor(state, project);
+  if (environment === null) return null;
+  const failed = environment.paths.filter(({ ok }) => !ok).map(({ label, value }) => `${label}:${value}`);
+  return failed.length === 0 ? null : tipKey("paths", failed.join("\n"));
+}
+
+/**
+ * 새 문제나 원인 변경이 감지되면 수동으로 접어 둔 기록(`false`)을 지워 기본 펼침으로 되돌린다.
+ * 문제가 해소되면 자동 펼침이었던 구역은 다시 기본 접힘으로 돌아간다(직접 펼치거나 편집한 `true`는 유지).
+ */
+function syncAutoOpen(state: RunnerSnapshot): void {
+  const currentOpen = read(sectionOpen);
+  let nextOpen: Record<string, boolean> | null = null;
+  const resetCollapsed = (key: string) => {
+    if (currentOpen[key] !== false) return;
+    nextOpen ??= { ...currentOpen };
+    delete nextOpen[key];
+  };
+  for (const project of PROJECTS) {
+    const signature = prodProblemSignature(state, project);
+    const previous = lastProdProblem[project];
+    if (signature !== null && signature !== previous) resetCollapsed(`${project}:prod`);
+    lastProdProblem[project] = signature;
+    if (environmentFor(state, project) !== null) {
+      const pathSignature = pathProblemSignature(state, project);
+      const previousPath = lastPathProblem[project];
+      if (pathSignature !== null && pathSignature !== previousPath) resetCollapsed(`${project}:paths`);
+      lastPathProblem[project] = pathSignature;
+    }
+  }
+  if (nextOpen !== null) set(sectionOpen, nextOpen);
+}
+
+function applySnapshot(next: RunnerSnapshot): void {
+  set(snapshot, next);
+  syncAutoOpen(next);
+  keepCurrentTipsSeen();
+}
+
+function hasProdFieldErrors(project: Project): boolean {
+  const errors = read(fieldErrors)[project];
+  return errors?.prodDatabases !== undefined || errors?.passwords !== undefined;
+}
+
+function isProdSectionOpen(state: RunnerSnapshot, project: Project): boolean {
+  return isOpen(project, "prod", problemsOf(state, project).prod);
+}
+
 function drawableTips(): TipId[] {
-  if (tabOf(read(tab)) !== "settings" || read(snapshot) === null) return [];
-  return (Object.keys(TIPS) as TipId[]).filter((id) => read(forms) !== null || !("needsSettings" in TIPS[id]));
+  const state = read(snapshot);
+  if (state === null) return [];
+  const current = tabOf(read(tab));
+  if (current === "share") return ["transfer"];
+  if (current !== "settings") return [];
+  return read(forms) !== null && isProdSectionOpen(state, projectShown(state)) ? ["sameValues", "prodPurpose"] : ["sameValues"];
 }
 
 function keepCurrentTipsSeen(): void {
@@ -554,12 +645,14 @@ function Tip({ id }: { id: TipId }) {
 
 function showTab(value: TabKey): void {
   set(tab, value);
+  if (value === "share") set(restoredImportError, false);
   keepCurrentTipsSeen();
 }
 
 function notifyTransfer(notice: TransferNotice | null): void {
   clearTimeout(transferTimer);
   set(transferNotice, notice);
+  if (notice === null) set(restoredImportError, false);
   if (notice !== null && notice.tone !== "danger") transferTimer = setTimeout(() => set(transferNotice, null), TRANSFER_NOTICE_MS);
 }
 
@@ -569,7 +662,7 @@ function notifyTransfer(notice: TransferNotice | null): void {
  */
 function exportContent(scope: ExportScope): { json: string | null; notes: string[] } | null {
   const all = read(forms);
-  if (all === null) return null;
+  if (all === null || read(loadError) !== null) return null;
   const chosen = scope === "all" ? PROJECTS : [scope];
   const { json, notes } = buildExport(Object.fromEntries(chosen.map((project) => [project, all[project].baseline.prodDatabases])));
   const unsaved = chosen.some((project) => editedCount(all[project]) > 0) ? ["설정 탭에서 저장하지 않은 변경은 포함되지 않습니다. 저장된 값으로 만들었습니다."] : [];
@@ -604,12 +697,13 @@ function showExportContent(scope: ExportScope): void {
 
 const importFailed = (message: string): TransferNotice => ({ tone: "danger", title: "가져오지 못했습니다", lines: [message] });
 
-function openImport(text: string): void {
+function openImport(text: string, fromRestore = false): void {
   const all = read(forms);
-  if (all === null) return;
+  if (all === null || read(loadError) !== null) return;
   const refuse = (message: string) => {
     closeImport();
     notifyTransfer(importFailed(message));
+    if (fromRestore && tabOf(read(tab)) !== "share") set(restoredImportError, true);
   };
   const parsed = parseImport(text);
   if (!parsed.ok) {
@@ -634,7 +728,7 @@ function restoreImport(): void {
   if (stored === null) return;
   const text = typeof stored === "string" ? stored : typeof stored === "object" && typeof (stored as { text?: unknown }).text === "string" ? (stored as { text: string }).text : null;
   if (text === null) return set(rememberedImport, null);
-  openImport(text);
+  openImport(text, true);
 }
 
 function closeImport(): void {
@@ -677,11 +771,11 @@ async function submitImport(token: string, pending: OpenedImport, shown: Project
       return;
     }
     await loadSettings();
-    if (!projects.includes(shown)) set(chosenProject, projects[0] ?? shown);
+    if (!projects.includes(shown)) selectProject(projects[0] ?? shown);
     notifyTransfer({
       tone: "success",
       title: "설정을 가져왔습니다",
-      lines: [`${projects.join(", ")} 운영 DB 접속을 파일의 목록으로 바꿨습니다.`, "운영 비밀번호는 각자 설정 탭에서 입력하세요. 비밀번호가 없는 운영 접속은 위 비밀번호 칸에 없음으로 보입니다."],
+      lines: [`${projects.join(", ")} 운영 DB 접속을 파일의 목록으로 바꿨습니다.`, "운영 비밀번호는 각자 설정 탭에서 입력하세요. 비밀번호가 없는 운영 접속은 설정 탭의 비밀번호 칸에 없음으로 보입니다."],
     });
   } catch (error) {
     closeImport();
@@ -694,8 +788,7 @@ async function submitImport(token: string, pending: OpenedImport, shown: Project
 
 async function load(name: "runner.snapshot" | "runner.refresh", input?: { opened: boolean }): Promise<void> {
   try {
-    set(snapshot, name === "runner.snapshot" ? await plugin.request(name, input) : await plugin.request(name));
-    keepCurrentTipsSeen();
+    applySnapshot(name === "runner.snapshot" ? await plugin.request(name, input) : await plugin.request(name));
     set(failure, null);
   } catch (error) {
     set(failure, messageOf(error));
@@ -721,7 +814,7 @@ async function choose(workspaceKey: string): Promise<void> {
   set(failure, null);
   try {
     const reply = await plugin.request("runner.selectWorkspace", { workspaceKey });
-    if (!("ok" in reply)) set(snapshot, reply);
+    if (!("ok" in reply)) applySnapshot(reply);
     else if (!reply.ok) set(failure, reply.message);
   } catch (error) {
     set(failure, messageOf(error));
@@ -736,9 +829,10 @@ async function openUrl(url: string): Promise<void> {
   }
 }
 
-/** 실행 탭에서 설정 탭으로 간다. 그 작업트리의 프로젝트 설정을 연다. */
-function openSettings(project: Project): void {
+/** 실행 탭에서 설정 탭으로 간다. 그 작업트리의 프로젝트 설정을 열고, 고칠 구역이 있으면 펼친다. */
+function openSettings(project: Project, focus?: "prod" | "paths"): void {
   set(chosenProject, project);
+  if (focus !== undefined) toggle(project, focus, true);
   showTab("settings");
 }
 
@@ -818,7 +912,7 @@ function confirmProd(armed: ArmedProd, instance: InstanceCore | null): Promise<v
   return send(() => plugin.request("runner.restart", { ...targetOf(instance), prodToken: token }));
 }
 
-function prodReady(list: ProdAllowlistView | null): boolean {
+function prodReady(list: ProdAllowlistView | null): list is ProdAllowlistView {
   return list !== null && list.error === null && list.count > 0;
 }
 
@@ -1017,7 +1111,7 @@ function Details({ instance }: { instance: CardInstance }) {
 async function dismissNotice(actionId: string): Promise<void> {
   try {
     const reply = await plugin.request("runner.dismissNotice", { actionId });
-    if (!("ok" in reply)) set(snapshot, reply);
+    if (!("ok" in reply)) applySnapshot(reply);
   } catch (error) {
     set(failure, messageOf(error));
   }
@@ -1044,10 +1138,10 @@ function CodeTag({ code }: { code: string | null }) {
   );
 }
 
-function SettingsButton({ project }: { project: Project }) {
+function SettingsButton({ project, focus }: { project: Project; focus?: "prod" | "paths" }) {
   return (
     <Row>
-      <Button size="xs" variant="outline" icon="settings" onPress={() => openSettings(project)}>
+      <Button size="xs" variant="outline" icon="settings" onPress={() => openSettings(project, focus)}>
         {`${project} 설정 열기`}
       </Button>
     </Row>
@@ -1062,6 +1156,28 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
   const { dbPreflight: preflight, instance, erpType: project } = workspace;
   const secrets = state.prodSecrets[project];
   const list = state.prodAllowlist[project];
+  const found = problemsOf(state, project);
+  const ownProdInvalid = list !== null && list.error !== null;
+  const isGlobalProdPreflight = preflight.code === "PROD_LIST_INVALID" || preflight.globalProd === true;
+  const legacyProdBroken = state.legacy.conflicts.includes("prodDatabases") || state.legacy.pending.includes("prodDatabases");
+  const invalidProdProjects = PROJECTS.filter((entry) => {
+    const item = state.prodAllowlist[entry];
+    return item !== null && item.error !== null;
+  });
+  const globalTargets = isGlobalProdPreflight
+    ? invalidProdProjects.length > 0
+      ? invalidProdProjects
+      : legacyProdBroken
+        ? [LEGACY_PROJECT]
+        : []
+    : [];
+  const settingsTarget = found.paths > 0 || ownProdInvalid ? project : (globalTargets[0] ?? project);
+  const preflightFocus =
+    found.paths > 0
+      ? "paths"
+      : ownProdInvalid || globalTargets.length > 0 || (isGlobalProdPreflight && found.prod) || state.dbGuard.prodListEmpty
+        ? "prod"
+        : undefined;
   const quiet = preflight.status === "dev_ready" || preflight.status === "checking";
   return (
     <>
@@ -1084,7 +1200,12 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
           <Stack gap="xs">
             <Text size="sm">{preflight.detail}</Text>
             <CodeTag code={preflight.code} />
-            {preflight.fix === "settings" ? <SettingsButton project={project} /> : null}
+            {preflight.fix === "settings" && isGlobalProdPreflight && invalidProdProjects.length > 1 ? (
+              <Text muted size="xs">
+                {`형식 오류가 있는 프로젝트: ${invalidProdProjects.join(", ")}`}
+              </Text>
+            ) : null}
+            {preflight.fix === "settings" ? <SettingsButton project={settingsTarget} focus={preflightFocus} /> : null}
           </Stack>
         </Callout>
       )}
@@ -1103,14 +1224,14 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
         <Callout tone="warning" title={`${project} 운영 DB 접속 형식이 틀렸습니다`}>
           <Stack gap="xs">
             <Text size="sm">{`${list.error} 고치기 전에는 ${project} 운영 DB로 기동할 수 없습니다.`}</Text>
-            <SettingsButton project={project} />
+            <SettingsButton project={project} focus="prod" />
           </Stack>
         </Callout>
       ) : prodReady(list) && secrets.blocked !== null ? (
         <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
           <Stack gap="xs">
             <Text size="sm">{secrets.blocked}</Text>
-            <SettingsButton project={project} />
+            <SettingsButton project={project} focus="prod" />
           </Stack>
         </Callout>
       ) : null}
@@ -1609,7 +1730,15 @@ function isOpen(project: Project, section: string, problem: boolean): boolean {
 }
 
 function toggle(project: Project, section: string, open: boolean): void {
-  set(sectionOpen, { ...read(sectionOpen), [`${project}:${section}`]: open });
+  const key = `${project}:${section}`;
+  if (read(sectionOpen)[key] === open) return;
+  set(sectionOpen, { ...read(sectionOpen), [key]: open });
+  keepCurrentTipsSeen();
+}
+
+function selectProject(project: Project): void {
+  set(chosenProject, project);
+  keepCurrentTipsSeen();
 }
 
 function DbGuardNotice({ state }: { state: RunnerSnapshot }) {
@@ -1642,13 +1771,13 @@ function LegacyNotice({ state }: { state: RunnerSnapshot }) {
 
 function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Project }) {
   const all = read(forms);
+  const readFailure = read(loadError);
   if (all === null) {
-    const problem = read(saveError);
-    return problem === null ? (
+    return readFailure === null ? (
       <Skeleton lines={3} label="설정을 읽는 중" />
     ) : (
       <Callout tone="danger" title="설정을 읽지 못했습니다">
-        <Text size="sm">{problem}</Text>
+        <Text size="sm">{readFailure}</Text>
       </Callout>
     );
   }
@@ -1666,61 +1795,78 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
   const environment = environmentFor(state, project);
   const pathErrors = TOOL_KEYS.filter((key) => errors[key] !== undefined).length;
   const pathCount = TOOL_KEYS.filter((key) => draft[key].trim() !== "").length;
+  const prodEdited =
+    ("prodDatabases" in form.bases && draft.prodDatabases !== form.bases.prodDatabases ? 1 : 0) + Object.keys(passwordChanges(form)).length;
+  const prodDescription = [
+    prodStatus(list, secrets),
+    ...(secrets.protection === "unavailable" ? ["보관함 사용 불가"] : secrets.protection === "unknown" ? ["보관함 확인 필요"] : []),
+    ...(hasProdFieldErrors(project) ? ["오류 확인 필요"] : []),
+    ...(prodEdited > 0 ? [`고침 ${prodEdited}`] : []),
+  ].join(" · ");
+  const prodOpen = isProdSectionOpen(state, project);
   const problem = read(saveError);
   const notice = read(saveNotice);
   return (
     <Stack gap="sm">
-      <Stack gap="sm">
-        <Row gap="xs" align="center" justify="between" wrap>
-          <Text weight="medium">운영 DB 접속</Text>
-          <Badge tone={found.prod ? "warning" : list === null ? "neutral" : "success"}>{prodStatus(list, secrets)}</Badge>
-        </Row>
-        <Tip id="prodPurpose" />
-        {secrets.blocked === null || list === null ? null : (
-          <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
-            <Text size="sm">{secrets.blocked}</Text>
-          </Callout>
-        )}
-        <Field
-          label="접속 줄"
-          description={`한 줄에 ${PROD_FORMAT}. 이름은 작업트리 context.xml의 Resource 이름(이름이 없는 Resource는 운영 기동에서도 개발 DB 그대로). 비밀번호는 아래 칸에.`}
-          error={errors.prodDatabases}
-        >
-          <Textarea
-            label={`${project} 운영 DB 접속`}
-            labelHidden
-            rows={3}
-            value={draft.prodDatabases}
-            placeholder={PROD_FORMAT}
-            invalid={errors.prodDatabases !== undefined}
-            disabled={busy}
-            onChange={(value) => editSetting(project, "prodDatabases", value)}
-          />
-        </Field>
-        {usable || secrets.blocked !== null ? null : (
-          <Callout tone="warning" title="암호화 보관함을 쓸 수 없음">
-            <Text size="sm">
-              {secrets.protection === "unavailable"
-                ? "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다."
-                : "Orca 암호화 보관함의 상태를 확인하지 못해 운영 비밀번호를 저장하지 않습니다. Orca를 다시 시작한 뒤 확인하세요."}
-            </Text>
-          </Callout>
-        )}
-        {names.length === 0 ? null : (
-          <Field label={`${project} 운영 비밀번호`} description="Orca 암호화 보관함(OS 키링)에 저장되고 다시 보이지 않습니다." error={errors.passwords}>
-            <Stack gap="sm">
-              {names.map((name) => (
-                <PasswordRow key={name} project={project} name={name} saved={stored.has(name)} edit={form.passwords[name]} usable={usable} busy={busy} />
-              ))}
-            </Stack>
+      {readFailure === null ? null : (
+        <Callout tone="danger" title="설정을 읽지 못했습니다">
+          <Text size="sm">{readFailure}</Text>
+        </Callout>
+      )}
+      <Collapsible title="운영 DB 접속" description={prodDescription} open={prodOpen} onChange={(open) => toggle(project, "prod", open)}>
+        <Stack gap="sm">
+          <Tip id="prodPurpose" />
+          {list !== null && list.error !== null ? (
+            <Callout tone="warning" title={`${project} 운영 DB 접속 형식이 틀렸습니다`}>
+              <Text size="sm">{list.error}</Text>
+            </Callout>
+          ) : null}
+          {secrets.blocked === null || list === null ? null : (
+            <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
+              <Text size="sm">{secrets.blocked}</Text>
+            </Callout>
+          )}
+          <Field
+            label="접속 줄"
+            description={`한 줄에 ${PROD_FORMAT}. 이름은 작업트리 context.xml의 Resource 이름(이름이 없는 Resource는 운영 기동에서도 개발 DB 그대로). 비밀번호는 아래 칸에.`}
+            error={errors.prodDatabases}
+          >
+            <Textarea
+              label={`${project} 운영 DB 접속`}
+              labelHidden
+              rows={3}
+              value={draft.prodDatabases}
+              placeholder={PROD_FORMAT}
+              invalid={errors.prodDatabases !== undefined}
+              disabled={busy}
+              onChange={(value) => editSetting(project, "prodDatabases", value)}
+            />
           </Field>
-        )}
-        {names.length > 0 || errors.passwords === undefined ? null : (
-          <Text tone="danger" size="xs">
-            {errors.passwords}
-          </Text>
-        )}
-      </Stack>
+          {usable || secrets.blocked !== null ? null : (
+            <Callout tone="warning" title="암호화 보관함을 쓸 수 없음">
+              <Text size="sm">
+                {secrets.protection === "unavailable"
+                  ? "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다."
+                  : "Orca 암호화 보관함의 상태를 확인하지 못해 운영 비밀번호를 저장하지 않습니다. Orca를 다시 시작한 뒤 확인하세요."}
+              </Text>
+            </Callout>
+          )}
+          {names.length === 0 ? null : (
+            <Field label={`${project} 운영 비밀번호`} description="Orca 암호화 보관함(OS 키링)에 저장되고 다시 보이지 않습니다." error={errors.passwords}>
+              <Stack gap="sm">
+                {names.map((name) => (
+                  <PasswordRow key={name} project={project} name={name} saved={stored.has(name)} edit={form.passwords[name]} usable={usable} busy={busy} />
+                ))}
+              </Stack>
+            </Field>
+          )}
+          {names.length > 0 || errors.passwords === undefined ? null : (
+            <Text tone="danger" size="xs">
+              {errors.passwords}
+            </Text>
+          )}
+        </Stack>
+      </Collapsible>
       <Collapsible
         title="실행 경로 (고급)"
         description={`${pathCount}/4 직접 지정 · 비우면 자동 탐지${found.paths > 0 ? ` · 경로 문제 ${found.paths}곳` : ""}`}
@@ -1887,9 +2033,9 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
   const pending = read(openedImport);
   const busy = read(saving);
   const draft = read(importText);
+  const unavailable = read(forms) === null || read(loadError) !== null;
   return (
     <Stack gap="sm">
-      <Text weight="medium">설정 내보내기·가져오기</Text>
       <Tip id="transfer" />
       <Row gap="xs" align="end" wrap>
         <Box grow>
@@ -1902,10 +2048,10 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
             }}
           />
         </Box>
-        <Button size="sm" variant="outline" disabled={read(forms) === null} onPress={() => exportSettings(scope)}>
+        <Button size="sm" variant="outline" disabled={unavailable} onPress={() => exportSettings(scope)}>
           내보내기
         </Button>
-        <Button size="sm" variant="ghost" disabled={read(forms) === null} onPress={() => showExportContent(scope)}>
+        <Button size="sm" variant="ghost" disabled={unavailable} onPress={() => showExportContent(scope)}>
           내용 보기
         </Button>
       </Row>
@@ -1935,7 +2081,7 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
               />
             </Field>
             <Row gap="xs">
-              <Button size="sm" variant="outline" disabled={busy || draft.trim() === "" || read(forms) === null} onPress={() => openImport(read(importText))}>
+              <Button size="sm" variant="outline" disabled={busy || draft.trim() === "" || unavailable} onPress={() => openImport(read(importText))}>
                 미리보기
               </Button>
             </Row>
@@ -1947,8 +2093,47 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
   );
 }
 
+/** 이전 버전의 설정 탭 등에서 복원된 가져오기 미리보기·거절 안내를 공유 탭으로 연결한다. */
+function RestoredImportBanner() {
+  if (read(openedImport) !== null) {
+    return (
+      <Callout tone="warning" title="가져오기 미리보기가 공유 탭에 열려 있습니다">
+        <Stack gap="xs">
+          <Text size="sm">미리보기 확인과 저장·취소는 공유 탭에서 합니다.</Text>
+          <Row>
+            <Button size="xs" variant="outline" onPress={() => showTab("share")}>
+              공유 탭 열기
+            </Button>
+          </Row>
+        </Stack>
+      </Callout>
+    );
+  }
+  const notice = read(transferNotice);
+  if (!read(restoredImportError) || notice === null) return null;
+  return (
+    <Callout tone="danger" title={notice.title}>
+      <Stack gap="xs">
+        {notice.lines.map((line) => (
+          <Text key={line} size="sm">
+            {line}
+          </Text>
+        ))}
+        <Row gap="xs">
+          <Button size="xs" variant="outline" onPress={() => showTab("share")}>
+            공유 탭 열기
+          </Button>
+          <Button size="xs" variant="ghost" onPress={() => notifyTransfer(null)}>
+            닫기
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  );
+}
+
 /**
- * 설정 탭. 프로젝트 고르기(기본: 실행 탭에서 고른 작업트리의 프로젝트) → 운영 DB 접속·비밀번호(주 구역) → 실행 경로(고급, 기본 접힘) 순서다.
+ * 설정 탭. 프로젝트 고르기(기본: 실행 탭에서 고른 작업트리의 프로젝트) → 운영 DB 접속·비밀번호(문제가 없으면 접힘) → 실행 경로(고급, 문제가 없으면 접힘) 순서다.
  * 저장은 고른 프로젝트 몫만 한다. Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값이다.
  */
 function SettingsTab({ state }: { state: RunnerSnapshot }) {
@@ -1967,14 +2152,30 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
         value={project}
         options={PROJECTS.map((value) => ({ value, label: projectLabel(state, value, all?.[value]) }))}
         onChange={(value) => {
-          if (isProject(value)) set(chosenProject, value);
+          if (isProject(value)) selectProject(value);
         }}
       />
       <Tip id="sameValues" />
+      <RestoredImportBanner />
       <LegacyNotice state={state} />
       <DbGuardNotice state={state} />
       <SettingsForm state={state} project={project} />
-      <Separator />
+    </Stack>
+  );
+}
+
+/** 공유 탭. 팀원에게 프로젝트별 운영 DB 접속을 내보내거나 가져온다. */
+function ShareTab({ state }: { state: RunnerSnapshot }) {
+  const project = projectShown(state);
+  const readFailure = read(loadError);
+  return (
+    <Stack gap="md">
+      <Heading level={3}>설정 내보내기·가져오기</Heading>
+      {readFailure === null ? null : (
+        <Callout tone="danger" title="설정을 읽지 못했습니다">
+          <Text size="sm">{readFailure}</Text>
+        </Callout>
+      )}
       <SettingsTransfer state={state} shown={project} />
     </Stack>
   );
@@ -2008,6 +2209,9 @@ export default function Panel() {
           </Tab>
           <Tab value="settings" label="설정" icon="settings">
             <SettingsTab state={state} />
+          </Tab>
+          <Tab value="share" label="공유" icon="package">
+            <ShareTab state={state} />
           </Tab>
         </Tabs>
       )}

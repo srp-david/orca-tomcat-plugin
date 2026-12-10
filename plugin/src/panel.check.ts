@@ -22,7 +22,7 @@ const SETTINGS = {
   "erp-dcode.prodDatabases": "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d",
 };
 
-const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" = "run", remembered: Record<string, JsonValue> = {}) => ({
+const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" | "share" = "run", remembered: Record<string, JsonValue> = {}) => ({
   requests: {
     "runner.snapshot": snapshot,
     "runner.refresh": snapshot,
@@ -76,7 +76,7 @@ export default defineCheck({
   "db-unverified": scene(scenarios["db-unverified"]),
   "erp-dcode-unverified": scene(scenarios["erp-dcode-unverified"]),
   "settings-tab-erp-dcode": scene(scenarios["erp-dcode-unverified"], "settings"),
-  "settings-tab-export": scene(scenarios["prod-running"], "settings"),
-  "settings-tab-import-preview": scene(scenarios["prod-running"], "settings", IMPORT_PREVIEW),
-  "settings-tab-import-error": scene(scenarios["prod-running"], "settings", IMPORT_ERROR),
+  "share-tab-export": scene(scenarios["prod-running"], "share"),
+  "share-tab-import-preview": scene(scenarios["prod-running"], "share", IMPORT_PREVIEW),
+  "share-tab-import-error": scene(scenarios["prod-running"], "share", IMPORT_ERROR),
 });

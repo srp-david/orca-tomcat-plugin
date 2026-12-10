@@ -10,6 +10,7 @@
   - `plugin/orca-plugin.json`은 최소 권한 4개(`workspace:read`·`settings:own`·`storage:own`·`secrets:own`)와 설정 18칸(프로젝트별 5칸 × 3 + 공통 3칸)만 선언한다.
   - 개발 DB 허용 목록(`devDatabases`·`allowed-dev-databases.json`)은 폐기되어 기동 판정에 쓰지 않으며(남은 설정 값은 자동 비움, 호스트 가림에만 참고), 모든 프로젝트 운영 DB 접속의 합집합 지문(`prod-fingerprints.json` / `OTR_PROD_FINGERPRINTS`)으로 운영 DB만 차단한다.
   - 운영 비밀번호는 `secrets:own`(`prodPasswords.<프로젝트>`)에만 보관하며 파일·설정 내보내기(`plugin/src/settings-transfer.ts`)·출력에 포함하지 않는다. 운영 DB 기동은 패널 두 단계 확인(`--allow-prod` + `OTR_PROD_DATABASES`)으로만 허용한다.
+  - 패널(`plugin/src/panel.tsx`)은 4개 탭(`실행`·`인스턴스`·`설정`·`공유`)으로 구성하며, 설정 내보내기·가져오기는 `공유` 탭에 분리한다. `설정` 탭의 `운영 DB 접속`과 `실행 경로 (고급)` 구역은 문제가 없으면 기본 접힘이며 오류·검증 실패·차단 문제 시 자동 펼침된다.
 - **민감정보·공개 저장소 위생:** 실제 DB 호스트·사설 IPv4·이메일·사용자 홈 경로·SID·계정·비밀번호·토큰은 코드·문서·테스트 픽스처에 절대 넣지 않는다. 모든 DB 테스트는 가짜 호스트/계정 픽스처를 사용한다. 커밋 메시지에 `Co-Authored-By` 줄을 넣지 않고, `.local`/`.scratch`/`.vstack`/`plugin/.orca` 등 미추적·생성 파일은 커밋하지 않는다.
 - **원본 ERP 저장소 보호:** 대상 ERP 저장소의 Git 추적 파일·체크아웃·메인 checkout을 수정하지 않는다. 하드링크·정션 배포와 `allowLinking`을 쓰지 않는다.
 - **Windows 실행 안전:** `child_process` 호출에서 `shell: true`·`exec`/`spawnSync`/`taskkill`을 쓰지 않는다. Gradle은 JDK 17 `java.exe -jar gradle/wrapper/gradle-wrapper.jar`로, Tomcat은 JDK 8 `java.exe` + `org.apache.catalina.startup.Bootstrap`으로 직접 기동한다.

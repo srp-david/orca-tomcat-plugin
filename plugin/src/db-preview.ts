@@ -54,7 +54,7 @@ const LABELS: Record<DbPreflightStatus, string> = {
   unknown: "사전 진단 불가",
 };
 
-type Judged = { status: DbPreflightStatus; title: string; detail: string; fix: PreflightFix };
+type Judged = { status: DbPreflightStatus; title: string; detail: string; fix: PreflightFix; globalProd?: true };
 
 /**
  * CLI가 보낸 오류 문구는 싣지 않는다(다른 버전의 CLI가 호스트명이나 토큰을 문구에 남길 수 있다). 대신 오류 코드와
@@ -67,7 +67,7 @@ const HEX_RUN = /[0-9a-f]{32,}/i;
 
 const CHECKING = preflight({ status: "checking", title: "", detail: "", fix: null }, null);
 
-function preflight({ status, title, detail, fix }: Judged, code: string | null, warnings: string[] = []): DbPreflight {
+function preflight({ status, title, detail, fix, globalProd }: Judged, code: string | null, warnings: string[] = []): DbPreflight {
   // 모든 글은 고정 문구나 검증한 부품으로 조립한 것이다.
   return {
     status,
@@ -76,6 +76,7 @@ function preflight({ status, title, detail, fix }: Judged, code: string | null, 
     detail: clampComposed(detail, MAX_FACT_BYTES),
     code,
     fix,
+    ...(globalProd ? { globalProd } : {}),
     warnings: warnings.map((warning) => clampComposed(warning, MAX_FACT_BYTES)),
   };
 }
@@ -165,6 +166,7 @@ function configInvalid(project: ErpType, details: Record<string, unknown> | unde
         detail:
           "어느 프로젝트의 운영 DB 접속 형식이 틀렸거나 지문 파일(prod-fingerprints.json)을 읽지 못해 DB 접속을 판정하지 않습니다. 설정 탭에서 프로젝트마다 운영 DB 접속을 확인하세요.",
         fix: "settings",
+        globalProd: true,
       };
     case "project":
       return {
@@ -327,6 +329,7 @@ const LAUNCH_FAILURES: Record<string, Judged> = {
     title: "운영 DB 접속 형식이 틀린 프로젝트가 있습니다",
     detail: "모든 프로젝트의 운영 DB를 막는 지문을 만들 수 없어 DB 점검을 하지 않았습니다. 설정 탭에서 프로젝트마다 운영 DB 접속을 확인하세요.",
     fix: "settings",
+    globalProd: true,
   },
 };
 
