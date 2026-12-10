@@ -104,8 +104,13 @@ const FIXED_ENVIRONMENT_PATHS = ["paths.key", "paths.source", "ignoredDevLists"]
 const FIXED_PATHS = new Set([
   "command",
   "error.code",
+  "error.details.file",
+  "error.details.items",
+  "error.details.missing",
+  "error.details.duplicated",
   "data.checks.name",
   "data.dbNotices.code",
+  "data.dbNotices.source",
   ...["data.environment", "error.details.environment"].flatMap((prefix) =>
     FIXED_ENVIRONMENT_PATHS.map((field) => `${prefix}.${field}`),
   ),

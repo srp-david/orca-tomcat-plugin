@@ -440,7 +440,7 @@ export function guardDatabases({ contextXml, sfwConfXml, lists }: GuardInput): G
     cautions: unverified.map(({ source, name }) => unverifiedWarning(source, name)),
     notices: [
       ...missing.map((id) => ({ code: "SECONDARY_JNDI_MISSING" as const, name: displayName(id, lists) })),
-      ...unverified.map(({ name }) => ({ code: "DB_UNVERIFIED" as const, name })),
+      ...unverified.map(({ source, name }) => ({ code: "DB_UNVERIFIED" as const, name, source })),
     ],
     hosts: [...new Set([...context.hosts, ...sfw.hosts])],
   };

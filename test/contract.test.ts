@@ -149,6 +149,24 @@ test("doctor의 environment는 네 경로를 정해진 순서로, 출처는 정�
   assert.equal(doctor({ ...validEnvironment(), prodFingerprints: null }), true, "지문을 읽지 못했으면 null이다");
 });
 
+test("doctor의 dbNotices는 source 생략(이전 CLI)과 정해진 두 파일 이름을 받아들이고 잘못된 source·여분 키는 거부한다", () => {
+  const doctor = (dbNotices: unknown) => envelope("doctor", { ...validData.doctor![0], dbNotices });
+  assert.equal(doctor([{ code: "DB_UNVERIFIED", name: "MSSQL_TEST" }]), true, "이전 CLI는 source를 싣지 않는다");
+  assert.equal(doctor([{ code: "SECONDARY_JNDI_MISSING", name: "FACTORY" }]), true);
+  for (const source of ["context.xml", "sfw_conf.xml"]) {
+    assert.equal(doctor([{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", source }]), true, source);
+  }
+  for (const bad of [
+    [{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "web.xml" }],
+    [{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: 123 }],
+    [{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: null }],
+    [{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "context.xml", extra: "x" }],
+    [{ code: "DB_UNVERIFIED", name: "MSSQL_TEST", extra: "x" }],
+  ]) {
+    assert.equal(doctor(bad), false, JSON.stringify(bad));
+  }
+});
+
 test("인스턴스 id는 12자리 소문자 16진수다", () => {
   assert.equal(isInstanceId("0123456789ab"), true);
   for (const bad of ["0123456789AB", "0123456789a", "0123456789abc", "../../../../x", "", 1, null]) {

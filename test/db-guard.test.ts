@@ -15,6 +15,7 @@ import {
   type DbLists,
 } from "../src/db-guard.ts";
 import { OtrError } from "../src/errors.ts";
+import { redactEnvelope, setSecretValues } from "../src/redact.ts";
 import { prodFingerprints } from "../plugin/src/db-lines.ts";
 
 const DEV_HOST = "192.0.2.10";
@@ -143,7 +144,7 @@ test("판정할 수 없는 접속은 운영 지문과 다르면 경고하고 개
     const report = guard(context(resource("HYPERTEXERP", DEV_URL), extra));
     assert.equal(report.dbMode, "dev", url);
     assert.deepEqual(report.dbSummary[1], { name: "FACTORY", source: "context.xml", target: UNVERIFIED_TARGET });
-    assert.deepEqual(report.notices, [{ code: "DB_UNVERIFIED", name: "FACTORY" }]);
+    assert.deepEqual(report.notices, [{ code: "DB_UNVERIFIED", name: "FACTORY", source: "context.xml" }]);
     assert.match(report.cautions[0] ?? "", /context\.xml의 FACTORY은\(는\) 접속 형식을 판정할 수 없어/);
     assert.deepEqual(report.warnings, [], "판정 불가는 기동 결과를 degraded로 만들지 않는다");
     assert.equal(report.resources[1]!.xml, extra, "판정 불가 Resource도 그대로 넘긴다");
@@ -220,6 +221,7 @@ test("sfw_conf.xml의 ud_connections 직접 연결과 본문의 JDBC URL도 운�
   blockedWith("PROD_DB_BLOCKED", () => guard(bothDev, sfw(`<variable id="X"><![CDATA[jdbc:oracle:thin:@${PROD_HOST}:1521:prod1]]></variable>`)));
   const unverified = guard(bothDev, sfw(conn(`jdbc:sqlserver://${DEV_HOST}:1433;DataBaseName=dev`)));
   assert.deepEqual(unverified.dbSummary.at(-1), { name: "DIRECT", source: "sfw_conf.xml", target: UNVERIFIED_TARGET });
+  assert.deepEqual(unverified.notices, [{ code: "DB_UNVERIFIED", name: "DIRECT", source: "sfw_conf.xml" }]);
   assert.equal(guard(bothDev, sfw(`<ud_connections><conn id="DIRECT"/></ud_connections>`)).dbSummary.at(-1)?.target, UNVERIFIED_TARGET);
   const loose = guard(bothDev, sfw(`<variable id="X"><![CDATA[jdbc:oracle:thin:@${DEV_HOST}:1521:dev]]></variable>`));
   assert.deepEqual(loose.dbSummary.at(-1), { name: "(본문)", source: "sfw_conf.xml", target: UNVERIFIED_TARGET });
@@ -404,4 +406,75 @@ test("context.xml의 Resource 이름은 판정이 막혀도 가린 값으로 모
   const xml = context(resource("HYPERTEXERP", PROD_URL), resource("FACTORY", DEV_URL), resource(hostLike, `jdbc:oracle:thin:@${hostLike}:1521:X`));
   assert.deepEqual(contextResourceNames(Buffer.from(xml), allowed), ["HYPERTEXERP", "FACTORY", "***"]);
   assert.deepEqual(contextResourceNames(Buffer.from("<Context>"), allowed), []);
+});
+
+test("MSSQL_TEST(sfw_conf.xml)와 DUZON_ACTION(context.xml)은 개발 기동에서 출처를 담은 판정 불가 경고로 통과하고, 운영 교체 대상이면 URL_UNRECOGNIZED로 막는다", () => {
+  const duzonUrl = `jdbc:sqlserver://${DEV_HOST}:1433;DatabaseName=duzon_dev`;
+  const mssqlConn = `<ud_connections><conn id="MSSQL_TEST" type="MSSQL" url="jdbc:sqlserver://${DEV_HOST}:1433;DatabaseName=test_dev" username="fake-u" password="${PASSWORD}"/></ud_connections>`;
+  const ctx = context(resource("HYPERTEXERP", DEV_URL), resource("FACTORY", DEV_URL), resource("DUZON_ACTION", duzonUrl));
+  const report = guard(ctx, sfw(mssqlConn));
+  assert.equal(report.dbMode, "dev");
+  assert.deepEqual(report.notices, [
+    { code: "DB_UNVERIFIED", name: "DUZON_ACTION", source: "context.xml" },
+    { code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "sfw_conf.xml" },
+  ]);
+  assert.deepEqual(report.warnings, []);
+  assert.equal(report.cautions.length, 2);
+  assert.match(report.cautions[0]!, /context\.xml의 DUZON_ACTION/);
+  assert.match(report.cautions[1]!, /sfw_conf\.xml의 MSSQL_TEST/);
+
+  const prodDuzon: DatabaseTarget = { name: "DUZON_ACTION", host: PROD_HOST, port: 1521, sid: "PROD1" };
+  blockedWith("URL_UNRECOGNIZED", () => guardWith(prodStart([prodDuzon]), ctx, sfw(mssqlConn)));
+});
+
+test("redactEnvelope은 호스트·비밀과 겹쳐도 dbNotices.source와 RENDER_FAILED 구조 필드를 보존한다", () => {
+  setSecretValues(["WORK_DIR", "config"]);
+  try {
+    const okEnvelope = redactEnvelope(
+      {
+        schemaVersion: 1,
+        ok: true,
+        command: "doctor",
+        data: {
+          dbNotices: [
+            { code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "sfw_conf.xml" },
+            { code: "DB_UNVERIFIED", name: "DUZON_ACTION", source: "context.xml" },
+          ],
+        },
+      },
+      ["context", "sfw_conf", "config", "WORK_DIR"],
+    );
+    assert.deepEqual(okEnvelope.data.dbNotices, [
+      { code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "sfw_conf.xml" },
+      { code: "DB_UNVERIFIED", name: "DUZON_ACTION", source: "context.xml" },
+    ]);
+
+    const failEnvelope = redactEnvelope(
+      {
+        schemaVersion: 1,
+        ok: false,
+        command: "doctor",
+        error: {
+          code: "RENDER_FAILED",
+          message: "config WORK_DIR failed",
+          details: {
+            file: "WEB-INF/config/sfw_conf.xml",
+            items: ["FrameworkFilter.config", "WORK_DIR"],
+            missing: ["WORK_DIR"],
+            duplicated: ["SERVER_DIR"],
+          },
+        },
+      },
+      ["config", "WORK_DIR", "SERVER_DIR"],
+    );
+    assert.equal(failEnvelope.error.message, "*** *** failed");
+    assert.deepEqual(failEnvelope.error.details, {
+      file: "WEB-INF/config/sfw_conf.xml",
+      items: ["FrameworkFilter.config", "WORK_DIR"],
+      missing: ["WORK_DIR"],
+      duplicated: ["SERVER_DIR"],
+    });
+  } finally {
+    setSecretValues([]);
+  }
 });

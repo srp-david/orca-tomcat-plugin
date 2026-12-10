@@ -7,12 +7,16 @@ import {
   ALLOWLIST_FILE,
   DB_SOURCES,
   isDoctorEnvironment,
+  RENDER_FILES,
+  RENDER_ITEMS,
   TOOL_KEYS,
   type DbNotice,
   type DbTarget,
   type DoctorEnvironment,
   type ErpType,
   type ErrorCode,
+  type RenderFile,
+  type RenderItem,
 } from "./contract.ts";
 import { environmentView } from "./environment-view.ts";
 import type { Workspace } from "./monitor.ts";
@@ -81,8 +85,11 @@ function safeName(name: unknown): string {
   return typeof name === "string" && !isMaskedName(name) && SAFE_NAME.test(name) && !HEX_RUN.test(name) ? name : "(이름 숨김)";
 }
 
+const sourceOf = (source: unknown): string =>
+  (DB_SOURCES as readonly unknown[]).includes(source) ? (source as string) : "DB 설정 파일";
+
 /**
- * 개발 기동 판정 요약(`개발 DB(운영 목록에 없음): HYPERTEXERP, FACTORY · 판정 불가: X`). 이름이 가려졌거나(`***`) 모양이 다르면 이름만 숨긴다.
+ * 개발 기동 판정 요약(`개발 DB(운영 목록에 없음): HYPERTEXERP, FACTORY · 판정 불가(개발로 봄): sfw_conf.xml의 X`). 이름이 가려졌거나(`***`) 모양이 다르면 이름만 숨긴다.
  * 대상의 모양이 다르면(가린 SID가 아님) 판정 불가로 센다.
  */
 function summaryText(dbSummary: readonly DbTarget[]): string {
@@ -92,9 +99,11 @@ function summaryText(dbSummary: readonly DbTarget[]): string {
   });
   const unverified = dbSummary.filter((entry) => !verified.includes(entry));
   const names = (entries: readonly DbTarget[]) => clampList(entries.map(({ name }) => safeName(name)));
+  const unverifiedNames = (entries: readonly DbTarget[]) =>
+    clampList(entries.map(({ source, name }) => `${sourceOf(source)}의 ${safeName(name)}`));
   return [
     ...(verified.length === 0 ? [] : [`개발 DB(운영 목록에 없음): ${names(verified)}`]),
-    ...(unverified.length === 0 ? [] : [`판정 불가(개발로 봄): ${names(unverified)}`]),
+    ...(unverified.length === 0 ? [] : [`판정 불가(개발로 봄): ${unverifiedNames(unverified)}`]),
   ].join(" · ");
 }
 
@@ -105,8 +114,7 @@ function violationsText(details: Record<string, unknown> | undefined, code: stri
   const list = Array.isArray(details?.violations) ? details.violations : [];
   const items = list.flatMap((entry) => {
     if (!isRecord(entry) || entry.code !== code) return [];
-    const source = (DB_SOURCES as readonly unknown[]).includes(entry.source) ? (entry.source as string) : "DB 설정 파일";
-    return [`${source}의 ${safeName(entry.name)}`];
+    return [`${sourceOf(entry.source)}의 ${safeName(entry.name)}`];
   });
   return items.length === 0 ? null : clampList([...new Set(items)]);
 }
@@ -179,6 +187,43 @@ function configInvalid(project: ErpType, details: Record<string, unknown> | unde
   }
 }
 
+const renderItemLabel = (item: RenderItem): string =>
+  item === "FrameworkFilter.config" ? "FrameworkFilter의 config" : item;
+
+function renderItems(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const valid = value.filter((entry): entry is RenderItem => (RENDER_ITEMS as readonly unknown[]).includes(entry));
+  return [...new Set(valid)].map(renderItemLabel);
+}
+
+function renderFailed(project: ErpType, details: Record<string, unknown> | undefined): Judged {
+  const file = (RENDER_FILES as readonly unknown[]).includes(details?.file) ? (details!.file as RenderFile) : null;
+  const missing = renderItems(details?.missing);
+  const duplicated = renderItems(details?.duplicated);
+  const listed = renderItems(details?.items);
+  const parts: string[] = [];
+  if (missing.length > 0) parts.push(`누락: ${clampList(missing)}`);
+  if (duplicated.length > 0) parts.push(`중복: ${clampList(duplicated)}`);
+  if (parts.length === 0 && listed.length > 0) {
+    parts.push(clampList(listed));
+  } else if (parts.length > 0) {
+    const covered = new Set([...missing, ...duplicated]);
+    const extra = listed.filter((item) => !covered.has(item));
+    if (extra.length > 0) parts.push(`확인 필요: ${clampList(extra)}`);
+  }
+  const where = file ?? "설정 파일";
+  const what = parts.length === 0 ? "대상" : `대상(${parts.join(" · ")})`;
+  const guide = file === null
+    ? "작업트리 설정 파일(WEB-INF/web.xml, WEB-INF/config/sfw_conf.xml)을 확인하세요."
+    : `${file}을(를) 확인하세요.`;
+  return {
+    status: "config_issue",
+    title: "인스턴스 경로 치환 대상을 확인하세요",
+    detail: `[${project}] 작업트리 ${where}에서 인스턴스 경로로 치환할 ${what}을 정확히 하나씩 찾지 못했습니다. ${guide}`,
+    fix: "workspace",
+  };
+}
+
 /** doctor 실패 봉투를 판정한다. 지원하지 않는 코드는 코드만 보이고 다시 점검하게 한다. */
 function describeFailure(code: ErrorCode, details: Record<string, unknown> | undefined, project: ErpType): Judged {
   switch (code) {
@@ -228,6 +273,8 @@ function describeFailure(code: ErrorCode, details: Record<string, unknown> | und
         detail: `[${project}] 작업트리의 context.xml 또는 sfw_conf.xml에 안전하게 해석할 수 없는 내용(DOCTYPE, 외부 참조 등)이 있습니다. 파일을 확인하세요.`,
         fix: "workspace",
       };
+    case "RENDER_FAILED":
+      return renderFailed(project, details);
     case "CONFIG_MISSING":
       return configMissing(project, details);
     case "CONFIG_INVALID":
@@ -286,11 +333,14 @@ const LAUNCH_FAILURES: Record<string, Judged> = {
 };
 
 /** 기동을 막지 않는 DB 설정 경고. CLI의 구조(dbNotices)로만 만든다. */
-function noticeText({ code, name }: DbNotice): string | null {
+function noticeText({ code, name, source }: DbNotice): string | null {
   if (code === "SECONDARY_JNDI_MISSING") {
     return `보조 JNDI ${safeName(name)}의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다.`;
   }
   if (code === "DB_UNVERIFIED") {
+    if ((DB_SOURCES as readonly unknown[]).includes(source)) {
+      return `${source}의 ${safeName(name)}은(는) 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.`;
+    }
     return `${safeName(name)}의 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.`;
   }
   return null;
@@ -311,6 +361,7 @@ function unresolvedPaths(environment: DoctorEnvironment, project: ErpType): Judg
 function fingerprintOf(workspacePath: string, otrRoot: string, settingsKey: string): string {
   const files = [
     path.win32.join(workspacePath, "src", "main", "webapp", "META-INF", "context.xml"),
+    path.win32.join(workspacePath, "src", "main", "webapp", "WEB-INF", "web.xml"),
     path.win32.join(workspacePath, "src", "main", "webapp", "WEB-INF", "config", "sfw_conf.xml"),
     path.join(otrRoot, "config.json"),
     path.join(otrRoot, ALLOWLIST_FILE),

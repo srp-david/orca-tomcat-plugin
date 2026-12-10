@@ -292,7 +292,24 @@ export type DbNoticeCode = (typeof DB_NOTICE_CODES)[number];
 export interface DbNotice {
   code: DbNoticeCode;
   name: string;
+  source?: DbSource;
 }
+
+export const RENDER_FILES = ["WEB-INF/web.xml", "WEB-INF/config/sfw_conf.xml"] as const;
+export type RenderFile = (typeof RENDER_FILES)[number];
+
+export const DCODE_SFW_PATH_VARIABLES = [
+  "WORK_DIR",
+  "SERVER_DIR",
+  "SERVER_DOC_DIR",
+  "ATTCH_DIR",
+  "REPORT_DIR",
+  "UPLOAD_DIR",
+] as const;
+export type DcodeSfwPathVariable = (typeof DCODE_SFW_PATH_VARIABLES)[number];
+
+export const RENDER_ITEMS = ["FrameworkFilter.config", ...DCODE_SFW_PATH_VARIABLES] as const;
+export type RenderItem = (typeof RENDER_ITEMS)[number];
 
 /**
  * CONFIG_MISSING·CONFIG_INVALID 오류의 details.kind. 어느 설정이 원인인지 패널이 나눠 보이는 데 쓴다.
@@ -507,6 +524,14 @@ export function isDoctorEnvironment(value: unknown): value is DoctorEnvironment 
   );
 }
 
+function isDbNotice(value: unknown): value is DbNotice {
+  if (!isRecord(value)) return false;
+  const required = Object.keys(value).filter((key) => key !== "source");
+  if (required.length !== 2 || !required.includes("code") || !required.includes("name")) return false;
+  if (!(DB_NOTICE_CODES as readonly unknown[]).includes(value.code) || typeof value.name !== "string") return false;
+  return !("source" in value) || value.source === undefined || (DB_SOURCES as readonly unknown[]).includes(value.source);
+}
+
 function isDoctorData(value: unknown): value is DoctorData {
   return (
     isRecord(value) &&
@@ -518,11 +543,7 @@ function isDoctorData(value: unknown): value is DoctorData {
     isDbSummary(value.dbSummary) &&
     value.dbConnectivity === "unverified" &&
     isDoctorEnvironment(value.environment) &&
-    (value.dbNotices === undefined ||
-      (Array.isArray(value.dbNotices) &&
-        value.dbNotices.every(
-          (notice) => hasExactStrings(notice, ["code", "name"]) && (DB_NOTICE_CODES as readonly unknown[]).includes((notice as Record<string, unknown>).code),
-        ))) &&
+    (value.dbNotices === undefined || (Array.isArray(value.dbNotices) && value.dbNotices.every(isDbNotice))) &&
     (value.contextResources === undefined ||
       (Array.isArray(value.contextResources) && value.contextResources.every((name) => typeof name === "string")))
   );

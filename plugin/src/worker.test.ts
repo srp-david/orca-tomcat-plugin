@@ -1484,18 +1484,27 @@ describe("DB 사전 진단", () => {
     assert.equal(doctors(h).length, 3);
     await answer(h, 2, doctorOk(dir));
 
+    const webXml = path.join(dir, "src", "main", "webapp", "WEB-INF", "web.xml");
+    const nextTime = new Date(Date.now() + 60_000);
+    fs.writeFileSync(webXml, "<web-app/>");
+    fs.utimesSync(webXml, nextTime, nextTime);
+    await shown(h, false);
+    await shown(h, true);
+    assert.equal(doctors(h).length, 4, "WEB-INF/web.xml이 바뀌면 사전 진단 캐시를 무효화한다");
+    await answer(h, 3, doctorOk(dir));
+
     await h.worker.request("runner.refresh");
-    assert.equal(doctors(h).length, 4);
+    assert.equal(doctors(h).length, 5);
     assert.equal((await preflight(h))?.status, "checking");
     await h.worker.request("runner.refresh");
     await shown(h, false);
     await shown(h, true);
-    assert.equal(doctors(h).length, 4);
-    await answer(h, 3, doctorOk(dir));
     assert.equal(doctors(h).length, 5);
     await answer(h, 4, doctorOk(dir));
+    assert.equal(doctors(h).length, 6);
+    await answer(h, 5, doctorOk(dir));
     assert.equal((await preflight(h))?.status, "dev_ready");
-    assert.equal(doctors(h).length, 5);
+    assert.equal(doctors(h).length, 6);
   });
 
   test("doctor 실패 코드를 배지로 바꾸고 접속 정보를 가린다", async () => {
@@ -1557,7 +1566,7 @@ describe("DB 사전 진단", () => {
     const { selected } = await answer(h, failures.length, JSON.stringify(summary));
     assert.equal(selected?.dbPreflight.status, "dev_ready");
     assert.equal(leaked.test(selected!.dbPreflight.detail), false);
-    assert.match(selected!.dbPreflight.detail, /^개발 DB\(운영 목록에 없음\): HYPERTEXERP, \(이름 숨김\) · 판정 불가\(개발로 봄\): SUB$/);
+    assert.match(selected!.dbPreflight.detail, /^개발 DB\(운영 목록에 없음\): HYPERTEXERP, \(이름 숨김\) · 판정 불가\(개발로 봄\): sfw_conf\.xml의 SUB$/);
 
     await h.worker.request("runner.refresh");
     doctors(h)[failures.length + 1]!.child.emit("error", new Error(`spawn ${host} ${token}`));
@@ -1585,7 +1594,7 @@ describe("DB 사전 진단", () => {
     assert.equal(new RegExp(`${token}|db\.example\.invalid|dev-1`).test(detail), false, detail);
     assert.equal(
       detail,
-      "개발 DB(운영 목록에 없음): HYPERTEXERP, ALLOWED · 판정 불가(개발로 봄): TOKEN, DOMAIN, DASH",
+      "개발 DB(운영 목록에 없음): HYPERTEXERP, ALLOWED · 판정 불가(개발로 봄): context.xml의 TOKEN, sfw_conf.xml의 DOMAIN, sfw_conf.xml의 DASH",
     );
   });
 
@@ -1907,6 +1916,30 @@ describe("DB 사전 진단", () => {
       ["MIXED_DB_BLOCKED", { dev: 1, prod: 1 }, "unknown", "기동 전 점검이 실패했습니다", /새로고침해 다시 점검하세요/, null],
       ["DEFAULT_JNDI_MISSING", undefined, "config_issue", "기본 JNDI 설정이 빠져 있습니다", /보통 HYPERTEXERP/, "workspace"],
       ["CONTEXT_XML_MISSING", { path: "C:\\x" }, "context_missing", "context.xml 파일이 없습니다", /context\.xml\.example을 참고해/, "workspace"],
+      [
+        "RENDER_FAILED",
+        { file: "WEB-INF/web.xml", items: ["FrameworkFilter.config", leak] },
+        "config_issue",
+        "인스턴스 경로 치환 대상을 확인하세요",
+        /^\[erp-gg\] 작업트리 WEB-INF\/web\.xml.*FrameworkFilter의 config/,
+        "workspace",
+      ],
+      [
+        "RENDER_FAILED",
+        { file: "WEB-INF/config/sfw_conf.xml", missing: ["WORK_DIR", leak], duplicated: ["SERVER_DIR"] },
+        "config_issue",
+        "인스턴스 경로 치환 대상을 확인하세요",
+        /^\[erp-gg\] 작업트리 WEB-INF\/config\/sfw_conf\.xml.*누락: WORK_DIR.*중복: SERVER_DIR/,
+        "workspace",
+      ],
+      [
+        "RENDER_FAILED",
+        { file: `C:\\secret\\${leak}`, items: [leak], missing: ["BAD_VAR"] },
+        "config_issue",
+        "인스턴스 경로 치환 대상을 확인하세요",
+        /^\[erp-gg\] 작업트리 설정 파일에서 인스턴스 경로로 치환할 대상을/,
+        "workspace",
+      ],
       ["UNSUPPORTED_YET", { detected: "erp-gg" }, "cli_mismatch", "설정의 CLI가 erp-gg을(를) 지원하지 않습니다", /최신 CLI로 바꾸세요/, "cli"],
       ["REGISTRY_BUSY", undefined, "unknown", "기동 전 점검이 실패했습니다", /새로고침해 다시 점검하세요/, null],
     ];
@@ -1926,18 +1959,31 @@ describe("DB 사전 진단", () => {
     await h.start();
     await shown(h);
     const output = JSON.parse(doctorOk(dir));
+    output.data.dbSummary = [
+      { name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" },
+      { name: "MSSQL_TEST", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+      { name: "***", source: "sfw_conf.xml", target: "DEV 판정 불가" },
+    ];
     output.data.dbNotices = [
       { code: "SECONDARY_JNDI_MISSING", name: "FACTORY" },
       { code: "SECONDARY_JNDI_MISSING", name: "a".repeat(40) + "f".repeat(40) },
       { code: "DB_UNVERIFIED", name: "MSSQL_TEST" },
+      { code: "DB_UNVERIFIED", name: "MSSQL_TEST", source: "sfw_conf.xml" },
+      { code: "DB_UNVERIFIED", name: "***", source: "sfw_conf.xml" },
     ];
     const { selected } = await answer(h, 0, JSON.stringify(output));
     assert.equal(selected?.dbPreflight.status, "dev_ready");
+    assert.equal(
+      selected?.dbPreflight.detail,
+      "개발 DB(운영 목록에 없음): HYPERTEXERP · 판정 불가(개발로 봄): sfw_conf.xml의 MSSQL_TEST, sfw_conf.xml의 (이름 숨김)",
+    );
     assert.deepEqual(selected?.dbPreflight.warnings, [
       PROD_LIST_EMPTY_WARNING,
       "보조 JNDI FACTORY의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다.",
       "보조 JNDI (이름 숨김)의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다.",
       "MSSQL_TEST의 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
+      "sfw_conf.xml의 MSSQL_TEST은(는) 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
+      "sfw_conf.xml의 (이름 숨김)은(는) 접속 형식을 판정할 수 없어 운영 DB 접속과 같은지 확인하지 못했습니다. 개발 DB로 보고 띄웁니다. 운영 DB가 아닌지 작업트리 DB 설정을 확인하세요.",
     ]);
     // 어느 프로젝트에든 운영 접속이 생기면 운영 목록 경고는 사라진다.
     await h.orca.settings.set("erp-ggfac.prodDatabases", "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w");
