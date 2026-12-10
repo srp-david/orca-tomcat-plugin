@@ -698,7 +698,6 @@ test("renderDcodeSfwConf는 누락·중복 변수를 DCODE_SFW_PATH_VARIABLES �
     },
   );
 
-  // 누락만 있으면 duplicated 키를 넣지 않고, 중복만 있으면 missing 키를 넣지 않는다.
   assert.throws(
     () => renderDcodeSfwConf(Buffer.from("<config><variables/></config>"), "C:\\app"),
     (error: unknown) => {
@@ -752,18 +751,15 @@ test("erp-dcode syncWebapp은 web.xml을 무시하고 prepare·deploy 함수가 
   assert.deepEqual(deployDcodeSfwConf(app, verified), { copied: 1, skipped: 0, removed: 0 });
   assert.deepEqual(deployDcodeSfwConf(app, verified), { copied: 0, skipped: 1, removed: 0 });
 
-  // erp-dcode syncWebapp은 이미 배포된 렌더링 web.xml을 덮어쓰거나 지우지 않는다.
   syncWebapp(workspace, app, "erp-dcode");
   assert.equal(read("WEB-INF/web.xml"), prepared.webXml.toString("utf8"));
   assert.equal(read("WEB-INF/config/sfw_conf.xml"), prepared.sfwConf.toString("utf8"));
   assert.deepEqual(snapshot(workspace), beforeWorkspace);
 
-  // erp-gg / erp-ggfac는 기존대로 web.xml을 그대로 복사한다.
   const ggApp = path.join(path.dirname(app), "gg-app");
   syncWebapp(workspace, ggApp, "erp-gg");
   assert.equal(fs.readFileSync(path.join(ggApp, "WEB-INF/web.xml"), "utf8"), DCODE_WEB_XML);
 
-  // 원본 web.xml이 없어도 erp-dcode syncWebapp은 배포된 web.xml을 지우지 않고, prepareDcodeConfigs는 RENDER_FAILED다.
   removeSource("WEB-INF/web.xml");
   syncWebapp(workspace, app, "erp-dcode");
   assert.equal(read("WEB-INF/web.xml"), prepared.webXml.toString("utf8"));

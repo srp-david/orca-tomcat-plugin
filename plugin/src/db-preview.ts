@@ -88,10 +88,6 @@ function safeName(name: unknown): string {
 const sourceOf = (source: unknown): string =>
   (DB_SOURCES as readonly unknown[]).includes(source) ? (source as string) : "DB 설정 파일";
 
-/**
- * 개발 기동 판정 요약(`개발 DB(운영 목록에 없음): HYPERTEXERP, FACTORY · 판정 불가(개발로 봄): sfw_conf.xml의 X`). 이름이 가려졌거나(`***`) 모양이 다르면 이름만 숨긴다.
- * 대상의 모양이 다르면(가린 SID가 아님) 판정 불가로 센다.
- */
 function summaryText(dbSummary: readonly DbTarget[]): string {
   const verified = dbSummary.filter(({ target }) => {
     const shown = maskTarget(target);

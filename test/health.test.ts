@@ -290,7 +290,6 @@ test("FrameworkFilter·SFWEngin 프레임이 없는 일반 IOException 등은 CO
     `java.io.IOException: Connection reset by peer\n\tat org.apache.catalina.connector.CoyoteInputStream.read(CoyoteInputStream.java:193)`,
     `org.xml.sax.SAXParseException: user upload xml broken\n\tat com.example.UploadParser.parse(UploadParser.java:22)`,
     `java.io.FileNotFoundException: C:\\temp\\export.xlsx (No such file)\n\tat com.example.ExportController.download(ExportController.java:19)`,
-    // 서로 다른 스택 트레이스에 예외와 프레임이 떨어져 있어도 같은 트레이스가 아니면 오탐하지 않는다.
     `java.io.IOException: ClientAbortException\n\tat org.apache.catalina.connector.OutputBuffer.flush(OutputBuffer.java:300)\n정보: unrelated\njava.lang.NullPointerException: npe\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
   ]) {
     assert.equal(analyze(text).fatal, null, text);

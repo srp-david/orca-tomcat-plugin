@@ -1138,7 +1138,6 @@ test("erp-dcode sync·staging은 web.xml과 sfw_conf.xml의 7개 경로를 인�
   assert.ok(fs.readFileSync(srcWebXml).equals(originalWebXml), "원본 web.xml은 바이트 단위로 그대로다");
   assert.ok(fs.readFileSync(srcSfwConf).equals(originalSfwConf), "원본 sfw_conf.xml은 바이트 단위로 그대로다");
 
-  // 화면을 고쳐 다시 sync해도 치환된 web.xml을 원본 하드코딩 경로로 덮어쓰지 않는다.
   write(path.join(workspace, "src/main/webapp/index.jsp"), "v2 changed");
   const second = await envelopeOf(otrHome, DCODE_SETTINGS, "sync", "--workspace", workspace);
   assert.ok(second.ok, JSON.stringify(second));
@@ -1147,7 +1146,6 @@ test("erp-dcode sync·staging은 web.xml과 sfw_conf.xml의 7개 경로를 인�
   assert.equal(fs.readFileSync(deployedWebXmlPath, "utf8"), renderedWebXml);
   assert.equal(fs.readFileSync(deployedSfwConfPath, "utf8"), renderedSfwConf);
 
-  // 설정이 깨지면 RENDER_FAILED로 막고 배포된 파일들을 하나도 덮어쓰지 않는다.
   write(path.join(workspace, "src/main/webapp/index.jsp"), "v3 broken");
   write(srcWebXml, dcodeWebXml(""));
   const blocked = await envelopeOf(otrHome, DCODE_SETTINGS, "sync", "--workspace", workspace);
@@ -1156,7 +1154,6 @@ test("erp-dcode sync·staging은 web.xml과 sfw_conf.xml의 7개 경로를 인�
   assert.equal(fs.readFileSync(deployedWebXmlPath, "utf8"), renderedWebXml);
   assert.equal(fs.readFileSync(deployedSfwConfPath, "utf8"), renderedSfwConf);
 
-  // start --no-build의 staging 단계도 erp-dcode 치환 파일 2개를 배포한다.
   const stagedWorkspace = fakeDcode("dcode-stage");
   fs.mkdirSync(path.join(stagedWorkspace, "build", "classes", "java", "main"), { recursive: true });
   const tomcat = path.join(tmp, "dcode-stage-tomcat");

@@ -276,7 +276,6 @@ export function ggfacInstance(patch: Partial<InstanceDetail> = {}): InstanceDeta
 
 const DCODE_WORKSPACE = "C:\\work\\fake\\erp-dcode";
 
-/** erp-dcode 작업트리. 인스턴스가 있으면 그 기록도 erp-dcode이다. */
 export function dcode(own: InstanceDetail | null): Extract<ActiveWorkspace, { kind: "erp" }> {
   return {
     kind: "erp",
@@ -307,7 +306,6 @@ export function dcodeInstance(patch: Partial<InstanceDetail> = {}): InstanceDeta
 
 const GGFAC_PROD_BLOCKED = "erp-ggfac 운영 접속 1건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 erp-ggfac을(를) 고르고 입력하세요.";
 
-/** erp-gg·erp-ggfac·erp-dcode 세 프로젝트의 작업트리가 함께 열려 있는 상태 */
 export function multiProject(dbPreflight: DbPreflight = DEV_READY): RunnerSnapshot {
   const ggRunning = instance();
   const chosen = selectedOf(ggfac(null), dbPreflight);
