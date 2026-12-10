@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { ErrorInfo } from "../plugin/src/contract.ts";
+import type { ErpType, ErrorInfo } from "../plugin/src/contract.ts";
 import type { JndiConnections } from "./db-guard.ts";
 import { OtrError } from "./errors.ts";
 import { redact } from "./redact.ts";
@@ -32,9 +32,9 @@ const LEVELS = {
 const JNDI_FAILURE = /JNDI lookup failed|NameNotFoundException|NamingException/;
 const SFW1_LOADING_ERROR = /ERROR:\s*FRAMEWORK LOADING PROCESS/;
 const SFW1_FILE_NOT_FOUND = /\bFileNotFoundException\b/;
-const SFW1_CONFIG_FILE = /(?:sfw_conf\.xml|log4j\.properties)/i;
+const SFW1_CONFIG_FILE = /(?:^|[\\/\s:'"(\[])(?:sfw_conf\.xml|log4j\.properties)(?![\p{L}\p{N}._-])/iu;
 const SFW1_LOG4J_ERROR = /log4j:ERROR Could not read configuration file/;
-const SFW1_TRACE_EXCEPTION = /\b(?:ParserConfigurationException|SAX\w*Exception|IOException|FileNotFoundException)\b/;
+const SFW1_TRACE_EXCEPTION = /\b(?:[A-Za-z_]\w*\.)*[A-Za-z_]\w*(?:Exception|Error)\b/;
 const SFW1_TRACE_FRAME = /^\s+at\s+(?:com\.sfw\.context\.FrameworkFilter\.init|com\.sfw\.core\.SFWEngin\.StartEngine)\b/;
 const STACK_CONTINUATION = /^\s+(?:at\s+|\.\.\.\s+\d+\s+more\b)|^\s*(?:Caused by|Suppressed):\s+/;
 const CHAINED_CAUSE = /^\s*(?:Caused by|Suppressed):\s+/;
@@ -72,7 +72,12 @@ function jndiNameCandidates(line: string): string[] {
 }
 
 /** Tomcat 7은 JVM 로캘에 따라 한글·영문 메시지를 섞어 쓴다. */
-export function analyzeLogs(text: string, connections: JndiConnections, dbHosts: readonly string[] = []): LogFindings {
+export function analyzeLogs(
+  text: string,
+  connections: JndiConnections,
+  dbHosts: readonly string[] = [],
+  erpType?: ErpType,
+): LogFindings {
   const lines = text.split(/\r?\n/);
   // 가린 뒤에 다듬는다. 먼저 다듬으면 끝 공백이 있는 비밀번호가 등록한 값과 달라져 가림을 피한다.
   const excerpt = (line: string) => redact(line, dbHosts).trim().slice(0, 300);
@@ -85,7 +90,7 @@ export function analyzeLogs(text: string, connections: JndiConnections, dbHosts:
 
   const bind = firstLine(/BindException/);
   const context = firstLine(/시작이 실패|startup failed/i);
-  const sfwInitLine = findSfw1InitFailure(lines);
+  const sfwInitLine = erpType === undefined || erpType === "erp-dcode" ? findSfw1InitFailure(lines) : null;
   const sfwInit = sfwInitLine === null ? null : excerpt(sfwInitLine);
   let fatal: ErrorInfo | null = null;
   if (bind !== null) fatal = { code: "PORT_CONFLICT", message: `포트를 열지 못했습니다: ${bind}` };
@@ -190,6 +195,7 @@ export interface ReadinessInput {
   child: Pick<ChildProcess, "exitCode" | "signalCode" | "once" | "off">;
   connections: JndiConnections;
   dbHosts: readonly string[];
+  erpType?: ErpType;
   readLogs: () => string;
   timeoutMs: number;
   signal: AbortSignal;
@@ -213,7 +219,7 @@ async function pollUntilReady(input: ReadinessInput, cancel: AbortSignal): Promi
   const deadline = Date.now() + input.timeoutMs;
   const requestTimeout = () => Math.max(1, Math.min(deadline - Date.now(), REQUEST_TIMEOUT_MS));
   const failIfFatal = () => {
-    const findings = analyzeLogs(input.readLogs(), input.connections, input.dbHosts);
+    const findings = analyzeLogs(input.readLogs(), input.connections, input.dbHosts, input.erpType);
     if (findings.fatal) throw new OtrError(findings.fatal.code, findings.fatal.message);
     return findings;
   };

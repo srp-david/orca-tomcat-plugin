@@ -382,6 +382,7 @@ async function startLocked(runtime: Runtime, prepared: PreparedStart, signal: Ab
       child,
       connections: guard.connections,
       dbHosts,
+      erpType: workspace.erpType,
       readLogs: () => readNewLogs(paths.logs, marks),
       timeoutMs: options.timeoutMs,
       signal,

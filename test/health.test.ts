@@ -264,7 +264,7 @@ test("새 프로브를 쓸 때 지난 프로브를 지운다", () => {
   assert.equal(fs.readFileSync(path.join(app, probe.name), "utf8"), probe.body);
 });
 
-test("S-Framework 1.0 FrameworkFilter.init가 삼킨 초기화 실패를 CONTEXT_FAILED로 감지하고 비밀을 가린다", () => {
+test("S-Framework 1.0 FrameworkFilter.init가 삼킨 초기화 실패와 IOException 하위 예외를 CONTEXT_FAILED로 감지하고 비밀을 가린다", () => {
   const host = "dev-db.fake.example";
   for (const text of [
     `ERROR: FRAMEWORK LOADING PROCESS ${host} password=fake-password`,
@@ -275,24 +275,63 @@ test("S-Framework 1.0 FrameworkFilter.init가 삼킨 초기화 실패를 CONTEXT
     `org.xml.sax.SAXParseException; lineNumber: 12; columnNumber: 3; broken xml\n\tat com.sun.org.apache.xerces.internal.parsers.DOMParser.parse(DOMParser.java:257)\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:142)`,
     `org.xml.sax.SAXException: parse error\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
     `java.io.IOException: cannot read config\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
+    `java.io.EOFException: unexpected EOF in sfw_conf.xml ${host}\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:88)\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:42)`,
+    `java.io.UnsupportedEncodingException: bad charset\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:42)`,
     `java.io.FileNotFoundException: C:\\inst\\other.xml\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:88)`,
     `java.lang.RuntimeException: wrapper\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)\nCaused by: java.io.IOException: inner ${host}\n\t... 4 more`,
   ]) {
-    const findings = analyzeLogs(text, connections, [host]);
-    assert.equal(findings.fatal?.code, "CONTEXT_FAILED", text);
-    assert.ok(!JSON.stringify(findings).toLowerCase().includes(host), text);
-    assert.ok(!JSON.stringify(findings).includes("fake-password"), text);
+    for (const erpType of [undefined, "erp-dcode"] as const) {
+      const findings = analyzeLogs(text, connections, [host], erpType);
+      assert.equal(findings.fatal?.code, "CONTEXT_FAILED", `${erpType ?? "default"}: ${text}`);
+      assert.ok(!JSON.stringify(findings).toLowerCase().includes(host), text);
+      assert.ok(!JSON.stringify(findings).includes("fake-password"), text);
+    }
   }
 });
 
-test("FrameworkFilter·SFWEngin 프레임이 없는 일반 IOException 등은 CONTEXT_FAILED로 오탐하지 않는다", () => {
+test("FrameworkFilter·SFWEngin 프레임이 없는 일반 IOException과 유사 파일명은 CONTEXT_FAILED로 오탐하지 않는다", () => {
   for (const text of [
     `java.io.IOException: Connection reset by peer\n\tat org.apache.catalina.connector.CoyoteInputStream.read(CoyoteInputStream.java:193)`,
     `org.xml.sax.SAXParseException: user upload xml broken\n\tat com.example.UploadParser.parse(UploadParser.java:22)`,
     `java.io.FileNotFoundException: C:\\temp\\export.xlsx (No such file)\n\tat com.example.ExportController.download(ExportController.java:19)`,
-    `java.io.IOException: ClientAbortException\n\tat org.apache.catalina.connector.OutputBuffer.flush(OutputBuffer.java:300)\n정보: unrelated\njava.lang.NullPointerException: npe\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
+    `java.io.FileNotFoundException: C:/backup/sfw_conf.xml.bak (missing)`,
+    `java.io.FileNotFoundException: C:/upload/mylog4j.properties.old (missing)`,
+    `java.io.FileNotFoundException: C:/upload/mylog4j.properties (missing)`,
+    `java.io.FileNotFoundException: C:/upload/sfw_conf.xml2 (missing)`,
+    `java.io.IOException: ClientAbortException\n\tat org.apache.catalina.connector.OutputBuffer.flush(OutputBuffer.java:300)\n정보: initialized com.sfw.context.FrameworkFilter.init`,
   ]) {
     assert.equal(analyze(text).fatal, null, text);
+  }
+});
+
+test("erp-gg·erp-ggfac에서는 S-Framework 1.0 전용 FrameworkFilter 규칙을 적용하지 않는다", async () => {
+  const sfw1Samples = [
+    `ERROR: FRAMEWORK LOADING PROCESS`,
+    `java.io.FileNotFoundException: C:\\inst\\WEB-INF\\config\\sfw_conf.xml (No such file)`,
+    `log4j:ERROR Could not read configuration file [log4j.properties].`,
+    `java.io.EOFException: unexpected EOF\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:88)\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:42)`,
+  ];
+  for (const erpType of ["erp-gg", "erp-ggfac"] as const) {
+    for (const sample of sfw1Samples) {
+      assert.equal(analyzeLogs(sample, connections, [], erpType).fatal, null, `${erpType}: ${sample}`);
+    }
+  }
+  const server = await webServer(() => ({ status: 200, body: "probe-body" }));
+  try {
+    const ready = await waitUntilReady({
+      httpPort: server.port,
+      probe: { name: `.otr-${uuid}.txt`, body: "probe-body" },
+      child: new FakeChild() as unknown as ReadinessInput["child"],
+      connections,
+      dbHosts: [],
+      erpType: "erp-gg",
+      readLogs: () => `${BANNER}\nlog4j:ERROR Could not read configuration file [log4j.properties].`,
+      timeoutMs: 2_000,
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(ready, { degraded: [] });
+  } finally {
+    await server.close();
   }
 });
 
