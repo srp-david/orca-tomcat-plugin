@@ -60,7 +60,7 @@ export function writeCatalinaBase(base: CatalinaBase): void {
   try {
     fs.rmSync(paths.conf, { recursive: true, force: true });
     const descriptors = forceRealDirectory(paths.dir, "conf", "Catalina", "localhost");
-    for (const directory of ["logs", "temp", "work", "webapps", "sessions"]) {
+    for (const directory of ["log", "logs", "temp", "work", "webapps", "sessions"]) {
       removeLinksIn(paths.dir, forceRealDirectory(paths.dir, directory));
     }
     for (const name of COPIED_CONF) fs.copyFileSync(path.join(tomcatHome, "conf", name), path.join(paths.conf, name));

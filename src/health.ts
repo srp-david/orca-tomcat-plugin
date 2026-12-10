@@ -30,6 +30,41 @@ const LEVELS = {
   severe: /^(?:심각|SEVERE)\s*:.*$/gm,
 };
 const JNDI_FAILURE = /JNDI lookup failed|NameNotFoundException|NamingException/;
+const SFW1_LOADING_ERROR = /ERROR:\s*FRAMEWORK LOADING PROCESS/;
+const SFW1_FILE_NOT_FOUND = /\bFileNotFoundException\b/;
+const SFW1_CONFIG_FILE = /(?:sfw_conf\.xml|log4j\.properties)/i;
+const SFW1_LOG4J_ERROR = /log4j:ERROR Could not read configuration file/;
+const SFW1_TRACE_EXCEPTION = /\b(?:ParserConfigurationException|SAX\w*Exception|IOException|FileNotFoundException)\b/;
+const SFW1_TRACE_FRAME = /^\s+at\s+(?:com\.sfw\.context\.FrameworkFilter\.init|com\.sfw\.core\.SFWEngin\.StartEngine)\b/;
+const STACK_CONTINUATION = /^\s+(?:at\s+|\.\.\.\s+\d+\s+more\b)|^\s*(?:Caused by|Suppressed):\s+/;
+const CHAINED_CAUSE = /^\s*(?:Caused by|Suppressed):\s+/;
+
+function findSfw1InitFailure(lines: readonly string[]): string | null {
+  for (const line of lines) {
+    if (
+      SFW1_LOADING_ERROR.test(line) ||
+      (SFW1_FILE_NOT_FOUND.test(line) && SFW1_CONFIG_FILE.test(line)) ||
+      SFW1_LOG4J_ERROR.test(line)
+    ) {
+      return line;
+    }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    if (STACK_CONTINUATION.test(lines[i]!)) continue;
+    let end = i + 1;
+    while (end < lines.length && STACK_CONTINUATION.test(lines[end]!)) end++;
+    if (end === i + 1) continue;
+    const block = lines.slice(i, end);
+    const exceptionLine = block.find(
+      (line, index) => (index === 0 || CHAINED_CAUSE.test(line)) && SFW1_TRACE_EXCEPTION.test(line),
+    );
+    if (exceptionLine !== undefined && block.some((line) => SFW1_TRACE_FRAME.test(line))) {
+      return exceptionLine;
+    }
+    i = end - 1;
+  }
+  return null;
+}
 
 function jndiNameCandidates(line: string): string[] {
   const bare = line.replace(/\bjava:(?:comp\/env\/)?/g, "");
@@ -50,11 +85,14 @@ export function analyzeLogs(text: string, connections: JndiConnections, dbHosts:
 
   const bind = firstLine(/BindException/);
   const context = firstLine(/시작이 실패|startup failed/i);
+  const sfwInitLine = findSfw1InitFailure(lines);
+  const sfwInit = sfwInitLine === null ? null : excerpt(sfwInitLine);
   let fatal: ErrorInfo | null = null;
   if (bind !== null) fatal = { code: "PORT_CONFLICT", message: `포트를 열지 못했습니다: ${bind}` };
   else if (mentions(connections.primary)) {
     fatal = { code: "JNDI_FAILED", message: `기본 JNDI ${connections.primary} 조회가 실패했습니다.` };
   } else if (context !== null) fatal = { code: "CONTEXT_FAILED", message: `컨텍스트를 시작하지 못했습니다: ${context}` };
+  else if (sfwInit !== null) fatal = { code: "CONTEXT_FAILED", message: `컨텍스트를 시작하지 못했습니다: ${sfwInit}` };
 
   const severe = text.match(LEVELS.severe) ?? [];
   const degraded = connections.secondary

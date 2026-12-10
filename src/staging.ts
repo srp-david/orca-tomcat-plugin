@@ -1,11 +1,25 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  DCODE_SFW_PATH_VARIABLES,
+  type DcodeSfwPathVariable,
+  type KnownErpType,
+  type RenderItem,
+} from "../plugin/src/contract.ts";
 import type { VerifiedSfwConf } from "./db-guard.ts";
 import { errorMessage, OtrError } from "./errors.ts";
 import { resolveUnlinkedPath, forceRealDirectory, removeLinksIn } from "./managed-path.ts";
 import { renameWithRetry } from "./state.ts";
-import { decodeXml, escapeXmlAttribute, tokenizeXml } from "./xml.ts";
+import {
+  decodeXml,
+  escapeXmlAttribute,
+  escapeXmlText,
+  tokenizeXml,
+  wrapXmlCdata,
+  type XmlAttribute,
+  type XmlToken,
+} from "./xml.ts";
 
 export interface SyncResult {
   copied: number;
@@ -30,8 +44,9 @@ function isWithin(rel: string, directory: string): boolean {
   return rel === directory || rel.startsWith(`${directory}/`);
 }
 
-function policyOf(relative: string): Policy {
+function policyOf(relative: string, erpType?: KnownErpType): Policy {
   const rel = relative.replaceAll("\\", "/").toLowerCase();
+  if (erpType === "erp-dcode" && rel === "web-inf/web.xml") return "ignore";
   if (/^\.otr-[^/]*\.txt$/.test(rel) || IGNORED.some((directory) => isWithin(rel, directory))) return "ignore";
   if (isWithin(rel, "doc/template")) return "source";
   return SEED_DIRECTORIES.some((directory) => isWithin(rel, directory)) ? "seed" : "source";
@@ -88,35 +103,47 @@ function childPath(rel: string, name: string): string {
   return rel === "" ? name : `${rel}/${name}`;
 }
 
-function removeOrphan(target: string, rel: string, entry: fs.Dirent, result: SyncResult): void {
-  if (policyOf(rel) === "ignore") return;
+function removeOrphan(
+  target: string,
+  rel: string,
+  entry: fs.Dirent,
+  result: SyncResult,
+  erpType?: KnownErpType,
+): void {
+  if (policyOf(rel, erpType) === "ignore") return;
   if (entry.isDirectory()) {
     for (const [name, child] of listDirectory(target)) {
-      removeOrphan(path.join(target, child.name), childPath(rel, name), child, result);
+      removeOrphan(path.join(target, child.name), childPath(rel, name), child, result, erpType);
     }
-    if (policyOf(rel) === "source" && fs.readdirSync(target).length === 0) fs.rmdirSync(target);
+    if (policyOf(rel, erpType) === "source" && fs.readdirSync(target).length === 0) fs.rmdirSync(target);
     return;
   }
-  if (policyOf(rel) === "seed" && !entry.isSymbolicLink()) return;
+  if (policyOf(rel, erpType) === "seed" && !entry.isSymbolicLink()) return;
   fs.rmSync(target);
   result.removed++;
 }
 
-function syncDirectory(source: string, target: string, rel: string, result: SyncResult): void {
+function syncDirectory(
+  source: string,
+  target: string,
+  rel: string,
+  result: SyncResult,
+  erpType?: KnownErpType,
+): void {
   fs.mkdirSync(target, { recursive: true });
   const sourceEntries = listDirectory(source);
   const targetEntries = listDirectory(target);
   for (const rejected of [...sourceEntries.keys()]) {
     const childRel = childPath(rel, rejected);
-    if (NEVER_DEPLOYED.has(childRel) || policyOf(childRel) === "ignore") sourceEntries.delete(rejected);
+    if (NEVER_DEPLOYED.has(childRel) || policyOf(childRel, erpType) === "ignore") sourceEntries.delete(rejected);
   }
 
   for (const [name, entry] of targetEntries) {
     const childRel = childPath(rel, name);
     const targetPath = path.join(target, entry.name);
     const sourceEntry = sourceEntries.get(name);
-    if (entry.isSymbolicLink() && policyOf(childRel) !== "ignore") fs.rmSync(targetPath);
-    else if (sourceEntry === undefined) removeOrphan(targetPath, childRel, entry, result);
+    if (entry.isSymbolicLink() && policyOf(childRel, erpType) !== "ignore") fs.rmSync(targetPath);
+    else if (sourceEntry === undefined) removeOrphan(targetPath, childRel, entry, result, erpType);
     else if (sourceEntry.isDirectory() !== entry.isDirectory()) fs.rmSync(targetPath, { recursive: true });
   }
 
@@ -126,13 +153,13 @@ function syncDirectory(source: string, target: string, rel: string, result: Sync
     const targetPath = path.join(target, entry.name);
     rejectLink(entry);
     if (entry.isDirectory()) {
-      syncDirectory(sourcePath, targetPath, childRel, result);
+      syncDirectory(sourcePath, targetPath, childRel, result, erpType);
       continue;
     }
     const sourceStat = fs.statSync(sourcePath);
     const targetStat = fs.statSync(targetPath, { throwIfNoEntry: false });
     const newerBy = targetStat === undefined ? Infinity : sourceStat.mtimeMs - targetStat.mtimeMs;
-    const isSeed = policyOf(childRel) === "seed";
+    const isSeed = policyOf(childRel, erpType) === "seed";
     const upToDate =
       targetStat !== undefined &&
       (isSeed
@@ -156,13 +183,22 @@ function stagingStep<T>(run: () => T): T {
   }
 }
 
+function writeManagedFile(directory: string, filename: string, bytes: Uint8Array): SyncResult {
+  const target = path.join(directory, filename);
+  const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (existing?.isFile() && fs.readFileSync(target).equals(bytes)) return { copied: 0, skipped: 1, removed: 0 };
+  if (existing !== undefined && !existing.isFile()) fs.rmSync(target, { recursive: true });
+  replaceFile(target, (partial) => fs.writeFileSync(partial, bytes));
+  return { copied: 1, skipped: 0, removed: 0 };
+}
+
 /** 화면·JSP·쿼리 등 webapp 파일만 맞춘다. 실행 중인 JVM이 잡고 있는 클래스와 jar는 바꾸지 않는다. */
-export function syncWebapp(workspacePath: string, appDir: string): SyncResult {
+export function syncWebapp(workspacePath: string, appDir: string, erpType?: KnownErpType): SyncResult {
   return stagingStep(() => {
     const result: SyncResult = { copied: 0, skipped: 0, removed: 0 };
     const source = resolveUnlinkedPath(workspacePath, "src", "main", "webapp");
     forceRealDirectory(path.dirname(appDir), path.basename(appDir));
-    syncDirectory(source, appDir, "", result);
+    syncDirectory(source, appDir, "", result, erpType);
     return result;
   });
 }
@@ -170,12 +206,211 @@ export function syncWebapp(workspacePath: string, appDir: string): SyncResult {
 export function deploySfwConf(appDir: string, { bytes }: VerifiedSfwConf): SyncResult {
   return stagingStep(() => {
     const directory = forceRealDirectory(path.dirname(appDir), path.basename(appDir), "WEB-INF", "config");
-    const target = path.join(directory, "sfw_conf.xml");
-    const existing = fs.lstatSync(target, { throwIfNoEntry: false });
-    if (existing?.isFile() && fs.readFileSync(target).equals(bytes)) return { copied: 0, skipped: 1, removed: 0 };
-    if (existing !== undefined && !existing.isFile()) fs.rmSync(target, { recursive: true });
-    replaceFile(target, (partial) => fs.writeFileSync(partial, bytes));
-    return { copied: 1, skipped: 0, removed: 0 };
+    return writeManagedFile(directory, "sfw_conf.xml", bytes);
+  });
+}
+
+interface XmlElement {
+  name: string;
+  attributes: XmlAttribute[];
+  selfClosing: boolean;
+  start: number;
+  openEnd: number;
+  closeStart: number;
+  end: number;
+  children: XmlElement[];
+  text: string;
+}
+
+function parseXmlTree(tokens: XmlToken[]): XmlElement {
+  const stack: XmlElement[] = [];
+  let root: XmlElement | null = null;
+  for (const token of tokens) {
+    if (token.kind === "start") {
+      const element: XmlElement = {
+        name: token.name,
+        attributes: token.attributes,
+        selfClosing: token.selfClosing,
+        start: token.start,
+        openEnd: token.end,
+        closeStart: token.end,
+        end: token.end,
+        children: [],
+        text: "",
+      };
+      if (stack.length > 0) stack[stack.length - 1]!.children.push(element);
+      else root = element;
+      if (!token.selfClosing) stack.push(element);
+    } else if (token.kind === "end") {
+      const closed = stack.pop()!;
+      closed.closeStart = token.start;
+      closed.end = token.end;
+    } else if (stack.length > 0) {
+      stack[stack.length - 1]!.text += token.text;
+    }
+  }
+  return root!;
+}
+
+function findElements(root: XmlElement, name: string): XmlElement[] {
+  const found: XmlElement[] = [];
+  const visit = (element: XmlElement) => {
+    if (element.name === name) found.push(element);
+    for (const child of element.children) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+interface TextReplacement {
+  start: number;
+  end: number;
+  value: string;
+}
+
+function replaceElementBody(text: string, element: XmlElement, body: string): TextReplacement {
+  if (!element.selfClosing) return { start: element.openEnd, end: element.closeStart, value: body };
+  const open = text.slice(element.start, element.end - 2).trimEnd();
+  return { start: element.start, end: element.end, value: `${open}>${body}</${element.name}>` };
+}
+
+function applyReplacements(text: string, replacements: TextReplacement[]): Buffer {
+  const ordered = [...replacements].sort((left, right) => left.start - right.start);
+  let cursor = 0;
+  let output = "";
+  for (const replacement of ordered) {
+    output += text.slice(cursor, replacement.start) + replacement.value;
+    cursor = replacement.end;
+  }
+  output += text.slice(cursor);
+  return Buffer.from(output, "utf8");
+}
+
+function toPosixAppDir(appDir: string): string {
+  return appDir.replaceAll("\\", "/").replace(/\/+$/, "");
+}
+
+export function renderDcodeWebXml(original: Uint8Array, appDir: string): Buffer {
+  const text = decodeXml(original);
+  const root = parseXmlTree(tokenizeXml(text));
+  const targets: XmlElement[] = [];
+  for (const filter of findElements(root, "filter")) {
+    const isFrameworkFilter = filter.children.some(
+      (child) =>
+        child.name === "filter-class" &&
+        child.children.length === 0 &&
+        child.text.trim() === "com.sfw.context.FrameworkFilter",
+    );
+    if (!isFrameworkFilter) continue;
+    for (const initParam of filter.children) {
+      if (initParam.name !== "init-param") continue;
+      const isConfig = initParam.children.some(
+        (child) => child.name === "param-name" && child.children.length === 0 && child.text.trim() === "config",
+      );
+      if (!isConfig) continue;
+      for (const child of initParam.children) {
+        if (child.name === "param-value") targets.push(child);
+      }
+    }
+  }
+  if (targets.length !== 1) {
+    const item: RenderItem = "FrameworkFilter.config";
+    const message =
+      targets.length === 0
+        ? "WEB-INF/web.xml에서 FrameworkFilter의 config 설정을 찾지 못했습니다."
+        : "WEB-INF/web.xml에 FrameworkFilter의 config 설정이 둘 이상 있습니다.";
+    throw new OtrError("RENDER_FAILED", message, {
+      file: "WEB-INF/web.xml",
+      items: [item],
+      ...(targets.length === 0 ? { missing: [item] } : { duplicated: [item] }),
+    });
+  }
+  const appPosix = toPosixAppDir(appDir);
+  return applyReplacements(text, [replaceElementBody(text, targets[0]!, escapeXmlText(`${appPosix}/WEB-INF/`))]);
+}
+
+export function renderDcodeSfwConf(original: Uint8Array, appDir: string): Buffer {
+  const text = decodeXml(original);
+  const root = parseXmlTree(tokenizeXml(text));
+  const matches = new Map<DcodeSfwPathVariable, XmlElement[]>(DCODE_SFW_PATH_VARIABLES.map((name) => [name, []]));
+  for (const variables of findElements(root, "variables")) {
+    for (const child of variables.children) {
+      if (child.name !== "variable") continue;
+      const id = child.attributes.find((attribute) => attribute.name === "id")?.value as DcodeSfwPathVariable | undefined;
+      if (id !== undefined && matches.has(id)) matches.get(id)!.push(child);
+    }
+  }
+  const missing: RenderItem[] = [];
+  const duplicated: RenderItem[] = [];
+  for (const name of DCODE_SFW_PATH_VARIABLES) {
+    const count = matches.get(name)!.length;
+    if (count === 0) missing.push(name);
+    else if (count >= 2) duplicated.push(name);
+  }
+  if (missing.length > 0 || duplicated.length > 0) {
+    const items: RenderItem[] = [...missing, ...duplicated];
+    const parts: string[] = [];
+    if (missing.length > 0) parts.push(`없음: ${missing.join(", ")}`);
+    if (duplicated.length > 0) parts.push(`중복: ${duplicated.join(", ")}`);
+    throw new OtrError("RENDER_FAILED", `WEB-INF/config/sfw_conf.xml의 경로 변수를 치환하지 못했습니다 (${parts.join("; ")}).`, {
+      file: "WEB-INF/config/sfw_conf.xml",
+      items,
+      ...(missing.length > 0 ? { missing } : {}),
+      ...(duplicated.length > 0 ? { duplicated } : {}),
+    });
+  }
+  const appPosix = toPosixAppDir(appDir);
+  const values: Record<DcodeSfwPathVariable, string> = {
+    WORK_DIR: `${appPosix}/WEB-INF/xfw/`,
+    SERVER_DIR: appPosix,
+    SERVER_DOC_DIR: appPosix,
+    ATTCH_DIR: appPosix,
+    REPORT_DIR: `${appPosix}/report/`,
+    UPLOAD_DIR: `${appPosix}/upload/`,
+  };
+  const replacements = DCODE_SFW_PATH_VARIABLES.map((name) =>
+    replaceElementBody(text, matches.get(name)![0]!, wrapXmlCdata(values[name])),
+  );
+  return applyReplacements(text, replacements);
+}
+
+function readDcodeWebXml(workspacePath: string): Buffer {
+  const file = resolveUnlinkedPath(workspacePath, "src", "main", "webapp", "WEB-INF", "web.xml");
+  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    const item: RenderItem = "FrameworkFilter.config";
+    throw new OtrError(
+      "RENDER_FAILED",
+      "WEB-INF/web.xml 파일이 없어 FrameworkFilter의 config 설정을 치환할 수 없습니다.",
+      { file: "WEB-INF/web.xml", items: [item], missing: [item] },
+    );
+  }
+  return fs.readFileSync(file);
+}
+
+export function prepareDcodeConfigs(
+  workspacePath: string,
+  sfwConf: VerifiedSfwConf,
+  appDir: string,
+): { webXml: Buffer; sfwConf: Buffer } {
+  return {
+    webXml: renderDcodeWebXml(readDcodeWebXml(workspacePath), appDir),
+    sfwConf: renderDcodeSfwConf(sfwConf.bytes, appDir),
+  };
+}
+
+export function deployDcodeWebXml(workspacePath: string, appDir: string, rendered?: Uint8Array): SyncResult {
+  return stagingStep(() => {
+    const bytes = rendered ?? renderDcodeWebXml(readDcodeWebXml(workspacePath), appDir);
+    const directory = forceRealDirectory(path.dirname(appDir), path.basename(appDir), "WEB-INF");
+    return writeManagedFile(directory, "web.xml", bytes);
+  });
+}
+
+export function deployDcodeSfwConf(appDir: string, verified: VerifiedSfwConf): SyncResult {
+  return stagingStep(() => {
+    const bytes = renderDcodeSfwConf(verified.bytes, appDir);
+    const directory = forceRealDirectory(path.dirname(appDir), path.basename(appDir), "WEB-INF", "config");
+    return writeManagedFile(directory, "sfw_conf.xml", bytes);
   });
 }
 

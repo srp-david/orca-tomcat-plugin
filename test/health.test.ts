@@ -263,3 +263,50 @@ test("새 프로브를 쓸 때 지난 프로브를 지운다", () => {
   assert.deepEqual(fs.readdirSync(app), [probe.name]);
   assert.equal(fs.readFileSync(path.join(app, probe.name), "utf8"), probe.body);
 });
+
+test("S-Framework 1.0 FrameworkFilter.init가 삼킨 초기화 실패를 CONTEXT_FAILED로 감지하고 비밀을 가린다", () => {
+  const host = "dev-db.fake.example";
+  for (const text of [
+    `ERROR: FRAMEWORK LOADING PROCESS ${host} password=fake-password`,
+    `java.io.FileNotFoundException: C:\\inst\\WEB-INF\\config\\sfw_conf.xml (No such file) ${host}`,
+    `java.io.FileNotFoundException: C:\\inst\\WEB-INF\\config\\log4j.properties (지정된 경로를 찾을 수 없습니다)`,
+    `log4j:ERROR Could not read configuration file [C:\\inst\\WEB-INF\\config\\log4j.properties]. ${host}`,
+    `javax.xml.parsers.ParserConfigurationException: bad parser ${host}\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:101)\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:42)`,
+    `org.xml.sax.SAXParseException; lineNumber: 12; columnNumber: 3; broken xml\n\tat com.sun.org.apache.xerces.internal.parsers.DOMParser.parse(DOMParser.java:257)\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:142)`,
+    `org.xml.sax.SAXException: parse error\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
+    `java.io.IOException: cannot read config\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
+    `java.io.FileNotFoundException: C:\\inst\\other.xml\n\tat com.sfw.core.SFWEngin.StartEngine(SFWEngin.java:88)`,
+    `java.lang.RuntimeException: wrapper\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)\nCaused by: java.io.IOException: inner ${host}\n\t... 4 more`,
+  ]) {
+    const findings = analyzeLogs(text, connections, [host]);
+    assert.equal(findings.fatal?.code, "CONTEXT_FAILED", text);
+    assert.ok(!JSON.stringify(findings).toLowerCase().includes(host), text);
+    assert.ok(!JSON.stringify(findings).includes("fake-password"), text);
+  }
+});
+
+test("FrameworkFilter·SFWEngin 프레임이 없는 일반 IOException 등은 CONTEXT_FAILED로 오탐하지 않는다", () => {
+  for (const text of [
+    `java.io.IOException: Connection reset by peer\n\tat org.apache.catalina.connector.CoyoteInputStream.read(CoyoteInputStream.java:193)`,
+    `org.xml.sax.SAXParseException: user upload xml broken\n\tat com.example.UploadParser.parse(UploadParser.java:22)`,
+    `java.io.FileNotFoundException: C:\\temp\\export.xlsx (No such file)\n\tat com.example.ExportController.download(ExportController.java:19)`,
+    // 서로 다른 스택 트레이스에 예외와 프레임이 떨어져 있어도 같은 트레이스가 아니면 오탐하지 않는다.
+    `java.io.IOException: ClientAbortException\n\tat org.apache.catalina.connector.OutputBuffer.flush(OutputBuffer.java:300)\n정보: unrelated\njava.lang.NullPointerException: npe\n\tat com.sfw.context.FrameworkFilter.init(FrameworkFilter.java:58)`,
+  ]) {
+    assert.equal(analyze(text).fatal, null, text);
+  }
+});
+
+test("S-FrameWork 대소문자 배너와 기존 치명 오류 우선순위를 유지한다", () => {
+  const banner = analyze("INFO - === S-FrameWork 1.0 ===");
+  assert.equal(banner.bannerSeen, true);
+  assert.equal(banner.fatal, null);
+  assert.equal(
+    analyze("java.net.BindException: in use\nERROR: FRAMEWORK LOADING PROCESS").fatal?.code,
+    "PORT_CONFLICT",
+  );
+  assert.equal(
+    analyze("JNDI lookup failed [HYPERTEXERP]\nERROR: FRAMEWORK LOADING PROCESS").fatal?.code,
+    "JNDI_FAILED",
+  );
+});

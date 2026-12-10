@@ -91,7 +91,7 @@ test("CATALINA_BASE를 만들며 tomcatHome은 바꾸지 않고 전역 Resource�
   assert.equal(fs.readFileSync(path.join(paths.conf, "web.xml"), "utf8"), "original web.xml");
   assert.deepEqual(fs.readdirSync(path.join(paths.conf, "Catalina", "localhost")), ["hypertexERP.xml"]);
   assert.equal(element(fs.readFileSync(path.join(paths.conf, "context.xml"), "utf8"), "Resource").length, 0);
-  for (const directory of ["logs", "temp", "work", "webapps", "sessions"]) {
+  for (const directory of ["log", "logs", "temp", "work", "webapps", "sessions"]) {
     assert.ok(fs.statSync(path.join(paths.dir, directory)).isDirectory(), directory);
   }
 });
@@ -102,7 +102,7 @@ test("conf·sessions 등이 정션이어도 인스턴스 밖에 쓰지 않는다
   fs.writeFileSync(path.join(outside, "keep.txt"), "outside");
   const paths = instancePaths(path.join(tmp, "linked-home"), ID);
   fs.mkdirSync(paths.dir, { recursive: true });
-  const managed = ["conf", "logs", "temp", "work", "webapps", "sessions"].map((name) => path.join(paths.dir, name));
+  const managed = ["conf", "log", "logs", "temp", "work", "webapps", "sessions"].map((name) => path.join(paths.dir, name));
   for (const directory of managed) fs.symlinkSync(outside, directory, "junction");
   writeCatalinaBase({
     paths,
@@ -120,7 +120,7 @@ test("JVM이 쓰는 폴더 안의 링크는 걷어 낸다", () => {
   const outside = path.join(tmp, "outside-nested");
   fs.mkdirSync(outside);
   const paths = instancePaths(path.join(tmp, "nested-home"), ID);
-  const links = ["logs/catalina.log", "temp/t", "temp/deep/er/t", "sessions/SESSIONS.ser", "webapps/w", "shutdown.secret"].map((rel) =>
+  const links = ["log/app.log", "logs/catalina.log", "temp/t", "temp/deep/er/t", "sessions/SESSIONS.ser", "webapps/w", "shutdown.secret"].map((rel) =>
     path.join(paths.dir, rel),
   );
   for (const link of links) {
