@@ -15,6 +15,7 @@ import { maskDeep, maskText, NO_MASK, outputMaskValues, setDisplayMask, type Mas
 import { PROJECTS, perProject, type Project } from "./projects.ts";
 import type { ActionReply, LegacyMigrationView, ProdSecretsView, RunnerSnapshot } from "./protocol.ts";
 import { createSettingsStore, type LoadedSettings, type RawSettings } from "./settings-store.ts";
+import { overlappingHttpPortProjects, portOverlapWarningText } from "./settings-format.ts";
 import { otrHome } from "./state-reader.ts";
 import { createStatusBar } from "./status-bar.ts";
 
@@ -65,6 +66,8 @@ export function resetWorkerDeps(): void {
 interface ProjectState {
   /** CLI가 검증한다. 틀린 값을 여기서 버리면 CLI가 config.json이나 탐지 결과로 조용히 넘어간다. */
   toolPaths: Record<ToolKey, string>;
+  /** 사용자 지정 HTTP 포트 대역. CLI가 검증하며 빈 문자열은 프로젝트 기본 대역이다. */
+  httpPortRange: string;
   /**
    * 설정의 운영 접속에 그 프로젝트 보관함의 비밀번호를 붙인 목록(settings-store.ts). 운영 기동을 확인한 start·restart에만
    * CLI에 넘기고, 다른 명령에는 모든 프로젝트 지문의 합집합만 넘긴다.
@@ -90,10 +93,11 @@ interface Settings {
 const NO_TOOL_PATHS = Object.fromEntries(TOOL_KEYS.map((key) => [key, ""])) as Record<ToolKey, string>;
 
 const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+const rawText = (value: unknown) => (typeof value === "string" ? value : "");
 
 const NO_SECRETS: ProdSecretsView = { protection: "unknown", saved: [], blocked: null };
 
-const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, prodDatabases: "", prodSecrets: NO_SECRETS };
+const EMPTY_PROJECT: ProjectState = { toolPaths: NO_TOOL_PATHS, httpPortRange: "", prodDatabases: "", prodSecrets: NO_SECRETS };
 
 function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacyProd, legacyDevText }: Omit<LoadedSettings, "values">): Settings {
   const seconds = typeof values.pollIntervalSeconds === "number" ? values.pollIntervalSeconds : 10;
@@ -105,6 +109,7 @@ function settingsOf(values: RawSettings, { projects, maskSecrets, legacy, legacy
       const loaded = projects[project];
       return {
         toolPaths: Object.fromEntries(TOOL_KEYS.map((key) => [key, text(loaded.values[key])])) as Record<ToolKey, string>,
+        httpPortRange: rawText(loaded.values.httpPortRange),
         prodDatabases: loaded.prodDatabases,
         prodSecrets: loaded.prodSecrets,
       };
@@ -129,7 +134,7 @@ function isFittedSnapshot(value: unknown): value is RunnerSnapshot {
  * 어느 프로젝트의 운영 접속이 바뀌어도 다시 진단한다.
  */
 const diagnosisKey = (settings: Settings, project: ErpType) =>
-  JSON.stringify([settings.projects[project].toolPaths, prodFingerprintSources(settings)]);
+  JSON.stringify([settings.projects[project].toolPaths, settings.projects[project].httpPortRange, prodFingerprintSources(settings)]);
 const allDiagnosisKeys = (settings: Settings) => JSON.stringify(PROJECTS.map((project) => diagnosisKey(settings, project)));
 
 async function readRemembered(orca: OrcaWorkerApi, log: (message: string) => void): Promise<string | null> {
@@ -299,6 +304,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     settingsKey: (project) => JSON.stringify([diagnosisKey(settings, project), unpublished !== null, currentMask]),
     preflightChanged: () => void monitor.refreshStates(),
     prodListEmpty: () => prodListEmpty(settings),
+    portOverlapWarnings: (project) => {
+      const rawByProject = perProject((entry) => settings.projects[entry].httpPortRange);
+      const warning = portOverlapWarningText(overlappingHttpPortProjects(project, rawByProject));
+      return warning === null ? [] : [warning];
+    },
   });
   const actions = createActions({
     client,

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   ALLOWLIST_FILE,
+  HTTP_PORT_RANGE_ENV,
   PANEL_LAUNCH_DIR,
   PANEL_LAUNCH_ENV,
   PROD_DATABASES_ENV,
@@ -13,8 +14,10 @@ import {
   SETTINGS_PROJECT_ENV,
   TOOL_KEYS,
   TOOL_PATH_ENV,
+  parseHttpPortRange,
   type DoctorEnvironment,
   type ErpType,
+  type HttpPortRange,
   type LegacyDevListSource,
   type ToolKey,
   type ToolPathCheck,
@@ -37,6 +40,8 @@ export interface ProdDatabase {
 export type ToolPaths = Record<ToolKey, string>;
 
 export interface Config extends ToolPaths {
+  /** 프로젝트별 사용자 지정 HTTP 포트 대역. 비어 있으면 null(프로젝트 기본 대역 사용). */
+  httpPortRange: HttpPortRange | null;
   /** 플러그인이 넘긴 운영 DB 항목. 파일에서는 읽지 않는다. 없으면 빈 배열이다. */
   prodDatabases: ProdDatabase[];
   /** 모든 프로젝트 운영 접속의 지문. 운영 허용 근거가 아니라, 작업트리 DB 설정이 운영을 가리키면 막는 데만 쓴다. */
@@ -204,10 +209,25 @@ function loadProdFingerprints(home: string, env: Env): ReadonlySet<string> {
   return new Set([...fromEnv, ...fingerprintsFromFile(home)]);
 }
 
+/** HTTP 포트 대역 설정(OTR_HTTP_PORT_RANGE). 비어 있으면 null(기본 대역), 형식이 틀리면 CONFIG_INVALID다. */
+function loadHttpPortRange(env: Env): HttpPortRange | null {
+  const raw = envValue(env, HTTP_PORT_RANGE_ENV) ?? "";
+  const parsed = parseHttpPortRange(raw);
+  if (!parsed.ok) {
+    throw new OtrError("CONFIG_INVALID", `HTTP 포트 대역(${HTTP_PORT_RANGE_ENV}): ${parsed.message}`, {
+      kind: "ports",
+      key: "httpPortRange",
+      reason: parsed.code,
+    });
+  }
+  return parsed.range;
+}
+
 /** 설정 파일을 한 번만 읽은 결과. 환경 점검 요약과 DB 가드 입력이 같은 읽기에서 나온다. */
 export interface Setup {
   configError: OtrError | null;
   paths: ToolPathCheck[];
+  httpPortRange: HttpPortRange | null | OtrError;
   ignoredDevLists: LegacyDevListSource[];
   /** 플러그인이 넘긴 운영 목록. 넘기지 않았으면 null이다. */
   prod: ProdDatabase[] | OtrError | null;
@@ -227,7 +247,7 @@ function caught<T>(run: () => T): T | OtrError {
 export const LEGACY_PROJECT: ErpType = "erp-gg";
 
 /** 프로젝트마다 따로 두는 설정 환경 변수. 운영 지문은 모든 프로젝트의 합집합이라 넣지 않는다. */
-const PROJECT_ENV = [...TOOL_KEYS.map((key) => TOOL_PATH_ENV[key]), PROD_DATABASES_ENV];
+const PROJECT_ENV = [...TOOL_KEYS.map((key) => TOOL_PATH_ENV[key]), HTTP_PORT_RANGE_ENV, PROD_DATABASES_ENV];
 
 /**
  * 이 작업트리의 프로젝트에 쓸 설정 환경 변수. 플러그인은 대상 작업트리의 프로젝트 값만 넘기고 SETTINGS_PROJECT_ENV에 그 프로젝트를 적는다.
@@ -260,6 +280,7 @@ export function readSetup(home: string, erpType: ErpType, source: Env = process.
   return {
     configError,
     paths: resolveToolPaths(env, raw, configError === null ? null : configError.message, workspacePath),
+    httpPortRange: caught(() => loadHttpPortRange(env)),
     ignoredDevLists: legacyDevLists(home, raw, erpType),
     prod: caught(() => loadProdAllowlist(env)),
     prodFingerprints: caught(() => loadProdFingerprints(home, env)),
@@ -288,6 +309,11 @@ export function requireToolPaths({ configError, paths }: Setup): ToolPaths {
   return Object.fromEntries(paths.map((check) => [check.key, check.path])) as ToolPaths;
 }
 
+export function requireHttpPortRange({ httpPortRange }: Setup): HttpPortRange | null {
+  if (httpPortRange instanceof OtrError) throw httpPortRange;
+  return httpPortRange;
+}
+
 export function requireProdAllowlist({ prod }: Setup): ProdDatabase[] {
   if (prod instanceof OtrError) throw prod;
   return prod ?? [];
@@ -310,6 +336,7 @@ export function loadConfig(home: string, erpType: ErpType, env: Env = process.en
   const setup = readSetup(home, erpType, env, workspacePath);
   return {
     ...requireToolPaths(setup),
+    httpPortRange: requireHttpPortRange(setup),
     prodDatabases: requireProdAllowlist(setup),
     prodFingerprints: requireProdFingerprints(setup),
   };

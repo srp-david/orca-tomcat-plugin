@@ -73,11 +73,108 @@ export function isErpType(value: unknown): value is ErpType {
 }
 
 /**
- * 플러그인이 경로 환경 변수(OTR_TOMCAT_HOME 등)·운영 접속(OTR_PROD_DATABASES)에 담은 값이 어느 프로젝트의 것인지.
+ * 플러그인이 경로 환경 변수(OTR_TOMCAT_HOME 등)·HTTP 포트 대역(OTR_HTTP_PORT_RANGE)·운영 접속(OTR_PROD_DATABASES)에 담은 값이 어느 프로젝트의 것인지.
  * CLI는 작업트리에서 알아본 프로젝트와 다르면 아무것도 하지 않는다. 이 값이 없으면 그 환경 변수들은 erp-gg의 값으로 본다
  * (이전 버전과 같게). config.json도 erp-gg에만 쓴다.
  */
 export const SETTINGS_PROJECT_ENV = "OTR_SETTINGS_PROJECT";
+
+/** 프로젝트별 사용자 지정 HTTP 포트 대역을 CLI에 넘기는 자식 환경 변수. 비어 있으면 프로젝트 기본 대역을 쓴다. */
+export const HTTP_PORT_RANGE_ENV = "OTR_HTTP_PORT_RANGE";
+
+export type HttpPortRange = readonly [number, number];
+
+export const HTTP_PORT_MIN = 1024;
+export const HTTP_PORT_MAX = 65535;
+export const HTTP_PORT_FALLBACK_RANGE: HttpPortRange = [18080, 18179];
+
+/** 같은 /hypertexERP/ 경로를 쓰는 프로젝트끼리 브라우저 캐시·sessionStorage가 섞이지 않도록 프로젝트별 기본 HTTP 대역을 나눈다. */
+export const HTTP_PORT_BANDS: Readonly<Record<ErpType, HttpPortRange>> = {
+  "erp-gg": [18080, 18109],
+  "erp-ggfac": [18110, 18139],
+  "erp-dcode": [18140, 18169],
+};
+
+/** 내부 예약 포트 대역. HTTP 사용자 지정 대역과 겹치면 충돌하므로 차단한다. */
+export const RESERVED_PORT_RANGES = {
+  shutdown: [18500, 18599] as HttpPortRange,
+  jdwp: [15005, 15104] as HttpPortRange,
+} as const;
+
+export const HTTP_PORT_RANGE_ERRORS = [
+  "format",
+  "bounds",
+  "order",
+  "overlap_shutdown",
+  "overlap_jdwp",
+  "overlap_both",
+] as const;
+export type HttpPortRangeErrorCode = (typeof HTTP_PORT_RANGE_ERRORS)[number];
+
+const HTTP_PORT_RANGE_ERROR_MESSAGES: Readonly<Record<HttpPortRangeErrorCode, string>> = {
+  format: "형식은 포트(예: 8082) 또는 시작-끝(예: 18080-18109) 정수여야 합니다(선행 0 불가).",
+  bounds: `포트는 ${HTTP_PORT_MIN}~${HTTP_PORT_MAX} 사이의 정수여야 합니다.`,
+  order: "시작 포트가 끝 포트보다 클 수 없습니다.",
+  overlap_shutdown: `내부 예약 대역(shutdown ${RESERVED_PORT_RANGES.shutdown[0]}~${RESERVED_PORT_RANGES.shutdown[1]})과 겹쳐 사용할 수 없습니다.`,
+  overlap_jdwp: `내부 예약 대역(JDWP ${RESERVED_PORT_RANGES.jdwp[0]}~${RESERVED_PORT_RANGES.jdwp[1]})과 겹쳐 사용할 수 없습니다.`,
+  overlap_both: `내부 예약 대역(JDWP ${RESERVED_PORT_RANGES.jdwp[0]}~${RESERVED_PORT_RANGES.jdwp[1]}, shutdown ${RESERVED_PORT_RANGES.shutdown[0]}~${RESERVED_PORT_RANGES.shutdown[1]})과 겹쳐 사용할 수 없습니다.`,
+};
+
+export function httpPortRangeErrorMessage(code: HttpPortRangeErrorCode): string {
+  return HTTP_PORT_RANGE_ERROR_MESSAGES[code];
+}
+
+export function rangesOverlap(a: HttpPortRange, b: HttpPortRange): boolean {
+  return a[0] <= b[1] && b[0] <= a[1];
+}
+
+export function formatHttpPortRange([first, last]: HttpPortRange, separator: "-" | "~" = "-"): string {
+  return first === last ? String(first) : `${first}${separator}${last}`;
+}
+
+export type ParsedHttpPortRange =
+  | { ok: true; range: HttpPortRange | null; normalized: string }
+  | { ok: false; code: HttpPortRangeErrorCode; message: string };
+
+const HTTP_PORT_RANGE_PATTERN = /^(0|[1-9]\d*)(?:[ \t]*-[ \t]*(0|[1-9]\d*))?$/;
+
+/**
+ * HTTP 포트 대역 입력을 검사한다. 패널·worker·CLI가 같은 단일 규칙을 쓴다.
+ * 빈 문자열은 기본 대역(null), 단일 포트(8082)는 [8082, 8082], 범위(8082-8090)는 [8082, 8090]이다.
+ */
+export function parseHttpPortRange(raw: string): ParsedHttpPortRange {
+  const fail = (code: HttpPortRangeErrorCode): ParsedHttpPortRange => ({
+    ok: false,
+    code,
+    message: httpPortRangeErrorMessage(code),
+  });
+  if (/[\u0000\r\n\u2028\u2029]/.test(raw)) return fail("format");
+  const trimmed = raw.trim();
+  if (trimmed === "") return { ok: true, range: null, normalized: "" };
+  const match = HTTP_PORT_RANGE_PATTERN.exec(trimmed);
+  if (match === null) return fail("format");
+  const start = Number(match[1]);
+  const end = match[2] === undefined ? start : Number(match[2]);
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < HTTP_PORT_MIN ||
+    start > HTTP_PORT_MAX ||
+    end < HTTP_PORT_MIN ||
+    end > HTTP_PORT_MAX
+  ) {
+    return fail("bounds");
+  }
+  if (start > end) return fail("order");
+  const range: HttpPortRange = [start, end];
+  const hitsShutdown = rangesOverlap(range, RESERVED_PORT_RANGES.shutdown);
+  const hitsJdwp = rangesOverlap(range, RESERVED_PORT_RANGES.jdwp);
+  if (hitsShutdown && hitsJdwp) return fail("overlap_both");
+  if (hitsShutdown) return fail("overlap_shutdown");
+  if (hitsJdwp) return fail("overlap_jdwp");
+  const normalized = match[2] === undefined ? String(start) : `${start}-${end}`;
+  return { ok: true, range, normalized };
+}
 
 export interface ErrorInfo {
   code: ErrorCode;
@@ -313,10 +410,10 @@ export type RenderItem = (typeof RENDER_ITEMS)[number];
 
 /**
  * CONFIG_MISSING·CONFIG_INVALID 오류의 details.kind. 어느 설정이 원인인지 패널이 나눠 보이는 데 쓴다.
- * paths: 경로 4개(details.key), prod: 운영 DB 접속(형식 오류, --allow-prod인데 비어 있음, 모든 프로젝트 운영 접속이 비어 CLI 직접 실행을 막음),
+ * paths: 경로 4개(details.key), ports: HTTP 포트 대역(OTR_HTTP_PORT_RANGE), prod: 운영 DB 접속(형식 오류, --allow-prod인데 비어 있음, 모든 프로젝트 운영 접속이 비어 CLI 직접 실행을 막음),
  * config: config.json, fingerprints: 운영 지문, project: 플러그인이 넘긴 설정의 프로젝트가 작업트리와 다름.
  */
-export const CONFIG_PROBLEM_KINDS = ["paths", "prod", "config", "fingerprints", "project"] as const;
+export const CONFIG_PROBLEM_KINDS = ["paths", "ports", "prod", "config", "fingerprints", "project"] as const;
 export type ConfigProblemKind = (typeof CONFIG_PROBLEM_KINDS)[number];
 
 export interface StatusData {

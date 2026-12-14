@@ -18,8 +18,10 @@ import {
   EDITABLE_KEYS,
   FIELD_LABELS,
   composeProd,
+  httpPortRangeError,
   inlinePasswordLine,
   isToolKey,
+  normalizeHttpPortRange,
   parseProdSetting,
   passwordProblem,
   prodNames,
@@ -602,6 +604,10 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
       const error = value === undefined ? null : toolPathError(value.trim());
       if (error !== null) fields[key] = `${project} ${TOOL_LABELS[key]}: ${error}`;
     }
+    if (changes.httpPortRange !== undefined) {
+      const error = httpPortRangeError(changes.httpPortRange);
+      if (error !== null) fields.httpPortRange = `${project} HTTP 포트 대역: ${error}`;
+    }
     if (changes.prodDatabases !== undefined) {
       const inline = inlinePasswordLine(changes.prodDatabases);
       const prod = parseProdSetting(changes.prodDatabases);
@@ -734,12 +740,41 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
         prodDatabases: changedElsewhere(project, "prodDatabases"),
       });
     }
+    // Orca SettingsApi(get·set)에는 원자적 조건부 쓰기가 없다. 각 칸 쓰기 직전에 최신 값을 다시 읽어
+    // 다중 칸 저장 중 외부 변경이 끼는 구간을 최소화하며, 마지막 get→set 사이의 짧은 경쟁 구간은 남은 위험으로 문서화한다.
+    let wroteAny = false;
+    let prodWritten = false;
     for (const key of changedKeys) {
-      const next = isToolKey(key) ? changes[key]!.trim() : changes[key]!;
+      const next = isToolKey(key)
+        ? changes[key]!.trim()
+        : key === "httpPortRange"
+          ? normalizeHttpPortRange(changes[key]!)
+          : changes[key]!;
       const settingName = settingKey(project, key);
-      if (next === textOf(current[settingName])) continue;
+      let latestRaw: string;
+      try {
+        latestRaw = textOf(await orca.settings.get(settingName));
+      } catch (error) {
+        log(`저장 전 설정을 다시 읽지 못했습니다(${settingName}, ${codeOf(error)}).`);
+        if (!prodWritten) await restore();
+        return refuse("SETTINGS_WRITE_FAILED", `${project} 설정을 저장하지 못했습니다. 일부 칸은 저장됐을 수 있으니 다시 확인하세요.`);
+      }
+      const latestShown = key === "prodDatabases" ? stripProdPasswords(latestRaw) : latestRaw;
+      if (latestShown !== base[key]) {
+        if (!prodWritten) await restore();
+        return refuse(
+          "SETTINGS_CONFLICT",
+          wroteAny
+            ? `저장하는 동안 다른 화면에서 ${project} ${FIELD_LABELS[key]}이(가) 바뀌어 그 칸은 덮어쓰지 않았습니다. 일부 칸은 저장됐을 수 있으니 되돌리기로 새 값을 확인하세요.`
+            : `다른 화면에서 바뀐 ${project} 칸이 있어 아무것도 저장하지 않았습니다.`,
+          { [key]: changedElsewhere(project, key) },
+        );
+      }
+      if (next === latestRaw) continue;
       try {
         await orca.settings.set(settingName, next);
+        wroteAny = true;
+        if (key === "prodDatabases") prodWritten = true;
       } catch (error) {
         log(`설정을 저장하지 못했습니다(${settingName}, ${codeOf(error)}).`);
         await restore();

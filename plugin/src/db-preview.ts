@@ -6,6 +6,8 @@ import { isMaskedName, maskTarget } from "./output-mask.ts";
 import {
   ALLOWLIST_FILE,
   DB_SOURCES,
+  HTTP_PORT_RANGE_ERRORS,
+  httpPortRangeErrorMessage,
   isDoctorEnvironment,
   RENDER_FILES,
   RENDER_ITEMS,
@@ -15,6 +17,7 @@ import {
   type DoctorEnvironment,
   type ErpType,
   type ErrorCode,
+  type HttpPortRangeErrorCode,
   type RenderFile,
   type RenderItem,
 } from "./contract.ts";
@@ -31,6 +34,8 @@ export interface DbPreviewInput {
   preflightChanged(): void;
   /** 모든 프로젝트 운영 접속이 비었는지. 비었으면 사전 진단에 "운영 DB 차단을 할 수 없음" 경고를 붙인다. */
   prodListEmpty?(): boolean;
+  /** 타 프로젝트 유효 HTTP 포트 대역과 겹칠 때 사전 진단에 붙일 경고 목록 */
+  portOverlapWarnings?(project: ErpType): string[];
 }
 
 export interface DbPreview {
@@ -54,7 +59,7 @@ const LABELS: Record<DbPreflightStatus, string> = {
   unknown: "사전 진단 불가",
 };
 
-type Judged = { status: DbPreflightStatus; title: string; detail: string; fix: PreflightFix; globalProd?: true };
+type Judged = { status: DbPreflightStatus; title: string; detail: string; fix: PreflightFix; globalProd?: true; portIssue?: true };
 
 /**
  * CLI가 보낸 오류 문구는 싣지 않는다(다른 버전의 CLI가 호스트명이나 토큰을 문구에 남길 수 있다). 대신 오류 코드와
@@ -67,7 +72,7 @@ const HEX_RUN = /[0-9a-f]{32,}/i;
 
 const CHECKING = preflight({ status: "checking", title: "", detail: "", fix: null }, null);
 
-function preflight({ status, title, detail, fix, globalProd }: Judged, code: string | null, warnings: string[] = []): DbPreflight {
+function preflight({ status, title, detail, fix, globalProd, portIssue }: Judged, code: string | null, warnings: string[] = []): DbPreflight {
   // 모든 글은 고정 문구나 검증한 부품으로 조립한 것이다.
   return {
     status,
@@ -77,6 +82,7 @@ function preflight({ status, title, detail, fix, globalProd }: Judged, code: str
     code,
     fix,
     ...(globalProd ? { globalProd } : {}),
+    ...(portIssue ? { portIssue } : {}),
     warnings: warnings.map((warning) => clampComposed(warning, MAX_FACT_BYTES)),
   };
 }
@@ -145,6 +151,18 @@ function configInvalid(project: ErpType, details: Record<string, unknown> | unde
   const key = typeof details?.key === "string" && SAFE_KEY.test(details.key) ? details.key : null;
   const at = line === null ? "" : ` ${line}번째 줄`;
   switch (kind) {
+    case "ports": {
+      const reason = (HTTP_PORT_RANGE_ERRORS as readonly unknown[]).includes(details?.reason)
+        ? httpPortRangeErrorMessage(details!.reason as HttpPortRangeErrorCode)
+        : "1024~65535 단일 포트 또는 시작-끝 정수여야 하며 shutdown(18500~18599)·JDWP(15005~15104) 대역과 겹칠 수 없습니다.";
+      return {
+        status: "config_issue",
+        title: `${project} HTTP 포트 대역 형식이 올바르지 않습니다`,
+        detail: `[${project}] HTTP 포트 대역 설정이 올바르지 않습니다(${reason}). 설정 탭에서 ${project}을(를) 골라 고치고 저장하세요.`,
+        fix: "settings",
+        portIssue: true,
+      };
+    }
     case "prod":
       return {
         status: "config_issue",
@@ -423,7 +441,14 @@ function judge({ code, stdout, spawnError, timedOut }: RunnerExit, project: ErpT
   };
 }
 
-export function createDbPreview({ client, otrRoot, settingsKey, preflightChanged, prodListEmpty = () => false }: DbPreviewInput): DbPreview {
+export function createDbPreview({
+  client,
+  otrRoot,
+  settingsKey,
+  preflightChanged,
+  prodListEmpty = () => false,
+  portOverlapWarnings = () => [],
+}: DbPreviewInput): DbPreview {
   /** settings는 진단을 시작할 때의 그 프로젝트 설정·가림 목록 키. 지금 키와 다르면 그 표시 문자열은 쓰지 않는다. */
   const results = new Map<string, { fingerprint: string; settings: string; project: ErpType } & Diagnosis>();
   const running = new Map<string, { fingerprint: string; againGeneration: number | null; generation: number }>();
@@ -488,10 +513,13 @@ export function createDbPreview({ client, otrRoot, settingsKey, preflightChanged
   return {
     preflightOf(workspaceKey) {
       if (running.has(workspaceKey)) return CHECKING;
-      const found = fresh(workspaceKey)?.preflight;
-      if (found === undefined) return CHECKING;
-      // 운영 목록 상태는 진단 결과와 따로 지금 설정으로 붙인다(저장 뒤 진단이 끝나기 전에도 맞게).
-      return prodListEmpty() ? { ...found, warnings: [PROD_LIST_EMPTY_WARNING, ...found.warnings] } : found;
+      const entry = fresh(workspaceKey);
+      if (entry === undefined) return CHECKING;
+      const found = entry.preflight;
+      // 운영 목록 상태·타 프로젝트 포트 겹침 경고는 진단 결과와 따로 지금 설정으로 붙인다(저장 뒤 진단이 끝나기 전에도 맞게).
+      const portWarnings = portOverlapWarnings(entry.project).map((warning) => clampComposed(warning, MAX_FACT_BYTES));
+      const withProd = prodListEmpty() ? { ...found, warnings: [PROD_LIST_EMPTY_WARNING, ...found.warnings] } : found;
+      return portWarnings.length === 0 ? withProd : { ...withProd, portWarnings };
     },
     resourcesOf(workspaceKey) {
       if (running.has(workspaceKey)) return null;

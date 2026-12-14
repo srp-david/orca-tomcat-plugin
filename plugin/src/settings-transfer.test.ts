@@ -133,6 +133,7 @@ describe("설정 가져오기 내용 검사", () => {
   test("알 수 없는 필드는 어느 깊이에서든 위치와 함께 거절한다", () => {
     assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry()] } }, { comment: "x" })), /^파일 맨 위: 알 수 없는 필드\(comment\)가 있습니다/);
     assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry()], tomcatHome: "C:\\fake" } })), /^erp-gg: 알 수 없는 필드\(tomcatHome\)가 있습니다/);
+    assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry()], httpPortRange: "8082-8090" } })), /^erp-gg: 알 수 없는 필드\(httpPortRange\)가 있습니다/);
     assert.match(errorOf(fileOf({ "erp-gg": { prodDatabases: [entry(), entry({ name: "B", note: "x" })] } })), /^erp-gg 운영 DB 접속 2번째 항목: 알 수 없는 필드\(note\)가 있습니다/);
   });
 

@@ -1,25 +1,29 @@
 import net from "node:net";
 import path from "node:path";
-import type { ErpType, InstancePorts, InstanceState } from "../plugin/src/contract.ts";
+import {
+  HTTP_PORT_BANDS,
+  HTTP_PORT_FALLBACK_RANGE,
+  RESERVED_PORT_RANGES,
+  type ErpType,
+  type HttpPortRange,
+  type InstancePorts,
+  type InstanceState,
+} from "../plugin/src/contract.ts";
 import { OtrError } from "./errors.ts";
 import { assertManagedRoots } from "./managed-path.ts";
 import { instancePaths, isLockHeld, isProcessAlive, listStates, withLock } from "./state.ts";
 
+export { HTTP_PORT_BANDS };
+
 const RANGES = {
-  http: [18080, 18179],
-  shutdown: [18500, 18599],
-  jdwp: [15005, 15104],
+  http: HTTP_PORT_FALLBACK_RANGE,
+  shutdown: RESERVED_PORT_RANGES.shutdown,
+  jdwp: RESERVED_PORT_RANGES.jdwp,
 } as const;
 type Purpose = keyof typeof RANGES;
 
-/** 같은 /hypertexERP/ 경로를 쓰는 프로젝트끼리 브라우저 캐시·sessionStorage가 섞이지 않도록 프로젝트별 HTTP 대역을 나눈다. */
-export const HTTP_PORT_BANDS: Readonly<Record<ErpType, readonly [number, number]>> = {
-  "erp-gg": [18080, 18109],
-  "erp-ggfac": [18110, 18139],
-  "erp-dcode": [18140, 18169],
-};
-
-export function httpPortRange(erpType?: ErpType): readonly [number, number] {
+export function httpPortRange(erpType?: ErpType, customRange: HttpPortRange | null = null): HttpPortRange {
+  if (customRange !== null) return customRange;
   return erpType === undefined ? RANGES.http : HTTP_PORT_BANDS[erpType];
 }
 
@@ -60,6 +64,8 @@ export interface PortRequest {
   home: string;
   id: string;
   erpType?: ErpType;
+  /** 사용자 지정 HTTP 포트 대역. null·미지정이면 프로젝트 기본 대역을 쓴다. */
+  httpPortRange?: HttpPortRange | null;
   previous: InstancePorts | null;
   http: number | "auto";
   jdwp: number | "auto" | "off";
@@ -93,14 +99,18 @@ export async function allocatePorts<T>(request: PortRequest, reserve: (ports: In
             port: requested,
           });
         }
-        const [first, last] = purpose === "http" ? httpPortRange(request.erpType) : RANGES[purpose];
-        // 구버전 state.json에 다른 대역 HTTP 포트가 남아 있으면 자기 프로젝트 대역으로 자동 이관한다.
+        const [first, last] = purpose === "http" ? httpPortRange(request.erpType, request.httpPortRange ?? null) : RANGES[purpose];
+        // 직전 포트가 최종 적용된 HTTP 대역 밖이면(구버전·사용자 대역 변경) 새 대역의 첫 빈 포트로 자동 이관한다.
         const canReuse = purpose !== "http" || (previous !== null && first <= previous && previous <= last);
         if (previous !== null && canReuse && (await available(previous))) return previous;
         for (let port = first; port <= last; port++) {
           if (await available(port)) return port;
         }
-        throw new OtrError("PORT_CONFLICT", `${first}~${last} 대역에 빈 포트가 없습니다.`, { purpose });
+        throw new OtrError(
+          "PORT_CONFLICT",
+          first === last ? `포트 ${first}에 빈 포트가 없습니다.` : `${first}~${last} 대역에 빈 포트가 없습니다.`,
+          { purpose },
+        );
       }
 
       const { previous } = request;

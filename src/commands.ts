@@ -5,9 +5,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import {
+  ERP_TYPES,
+  HTTP_PORT_BANDS,
   UNVERIFIED_TARGET,
+  formatHttpPortRange,
+  rangesOverlap,
   type DoctorCheck,
   type DoctorData,
+  type HttpPortRange,
   type PathSource,
   type ToolPathCheck,
   type ErrorInfo,
@@ -28,6 +33,7 @@ import {
   loadToolPaths,
   PROD_GUARD_EMPTY_WARNING,
   readSetup,
+  requireHttpPortRange,
   requireProdAllowlist,
   requireProdFingerprints,
   requireProdGuard,
@@ -292,7 +298,15 @@ async function startLocked(runtime: Runtime, prepared: PreparedStart, signal: Ab
   const instanceUuid = randomUUID();
   const sessionCookieName = `JSESSIONID_${workspace.id}`;
   let state = await allocatePorts(
-    { home, id: workspace.id, erpType: workspace.erpType, previous: previous?.ports ?? null, http: options.port, jdwp: options.debug },
+    {
+      home,
+      id: workspace.id,
+      erpType: workspace.erpType,
+      httpPortRange: config.httpPortRange,
+      previous: previous?.ports ?? null,
+      http: options.port,
+      jdwp: options.debug,
+    },
     (ports) =>
       writeState(home, {
         schemaVersion: 1,
@@ -717,6 +731,7 @@ export async function sync(runtime: Runtime, options: { workspace: string }): Pr
   assertNotProdWithout(recorded, false, "동기화");
   const setup = readSetup(runtime.home, workspace.erpType, process.env, workspace.path);
   if (setup.configError !== null) throw setup.configError;
+  requireHttpPortRange(setup);
   const prodFingerprints = requireProdFingerprints(setup);
   const warnings = requireProdGuard(runtime.home, prodFingerprints);
   return withInstanceLock(runtime.home, workspace.id, async () => {
@@ -962,8 +977,10 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
   let contextXml: string;
   let guard: GuardReport;
   let contextResources: string[] = [];
+  let customPortRange: HttpPortRange | null;
   try {
     if (setup.configError !== null) throw setup.configError;
+    customPortRange = requireHttpPortRange(setup);
     contextXml = resolveContextXml(workspace.path, null);
     const lists: DbLists = { prod: requireProdAllowlist(setup), allowProd: false, prodFingerprints: requireProdFingerprints(setup) };
     const bytes = fs.readFileSync(contextXml);
@@ -985,6 +1002,21 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
     environment.ignoredDevLists.length === 0
       ? []
       : [`${environment.ignoredDevLists.join("·")}의 개발 DB 허용 목록은 더 이상 쓰지 않습니다(운영 DB 접속과 같은 DB만 막습니다).`];
+  const portOverlapWarning =
+    customPortRange === null
+      ? []
+      : (() => {
+          const overlaps = ERP_TYPES.filter(
+            (other) => other !== workspace.erpType && rangesOverlap(customPortRange, HTTP_PORT_BANDS[other]),
+          );
+          if (overlaps.length === 0) return [];
+          const targets = overlaps
+            .map((other) => `${other} 기본 대역(${formatHttpPortRange(HTTP_PORT_BANDS[other], "~")})`)
+            .join(", ");
+          return [
+            `사용자 지정 HTTP 포트 대역(${formatHttpPortRange(customPortRange, "~")})이 ${targets}과 겹칩니다. 해당 프로젝트의 대역을 따로 바꾸지 않았다면 같은 /hypertexERP/ 경로의 브라우저 캐시·sessionStorage가 섞일 수 있습니다.`,
+          ];
+        })();
   return {
     data: {
       id: workspace.id,
@@ -993,6 +1025,14 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
       checks: [
         { name: "workspace", ok: true, detail: workspace.erpType },
         ...environment.paths.map(pathCheck),
+        {
+          name: "http-port-range",
+          ok: true,
+          detail:
+            customPortRange === null
+              ? `${formatHttpPortRange(HTTP_PORT_BANDS[workspace.erpType], "~")} (기본 대역)`
+              : `${formatHttpPortRange(customPortRange, "~")} (사용자 지정)`,
+        },
         {
           name: "prod-guard",
           ok: guarded,
@@ -1014,6 +1054,6 @@ export function doctor(runtime: Runtime, options: { workspace: string }): Result
       dbNotices: guard.notices,
       contextResources,
     },
-    warnings: [...ignoredWarning, ...pathWarning, ...(guarded ? [] : [PROD_GUARD_EMPTY_WARNING]), ...guard.cautions, ...guard.warnings, UNGUARDED_WARNING],
+    warnings: [...ignoredWarning, ...pathWarning, ...portOverlapWarning, ...(guarded ? [] : [PROD_GUARD_EMPTY_WARNING]), ...guard.cautions, ...guard.warnings, UNGUARDED_WARNING],
   };
 }

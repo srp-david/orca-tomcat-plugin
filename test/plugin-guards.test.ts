@@ -122,7 +122,7 @@ test("권한은 최소 4개만 선언한다(운영 비밀번호 보관함 secret
 test("설정 스키마는 Orca가 받는 키만 쓴다", () => {
   const settings = manifest.contributes.settings as Record<string, unknown>[];
   assert.doesNotMatch(JSON.stringify(settings), /"(?:oneOf|anyOf|exclusiveMinimum)"/);
-  const fields = ["prodDatabases", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome"];
+  const fields = ["prodDatabases", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "httpPortRange"];
   const text = (key: string) => ({ key, type: "string", initial: "", minimum: undefined, maximum: undefined });
   assert.deepEqual(
     settings.map(({ key, type, default: initial, minimum, maximum }) => ({ key, type, initial, minimum, maximum })),
@@ -150,20 +150,28 @@ test("프로젝트별 경로 설정은 CLI 계약의 경로 키와 같고, 비�
   assert.deepEqual(legacy, [], "예전 전역 칸은 선언하지 않는다(플러그인이 선언 없이 읽어 erp-gg 칸으로 옮긴다)");
 });
 
-test("Orca 설정 화면의 칸은 프로젝트마다 운영 접속 → 경로 4개, 그다음 공통이고, 제목 앞머리로 묶이며 패널 설정 탭 안내는 한 번만 있다", () => {
+test("Orca 설정 화면의 칸은 프로젝트마다 운영 접속 → 경로 4개 → HTTP 포트 대역, 그다음 공통이고, 제목 앞머리로 묶이며 패널 설정 탭 안내는 한 번만 있다", () => {
   const settings = manifest.contributes.settings as { key: string; title: string; description: string }[];
-  assert.equal(settings.length, 18);
+  assert.equal(settings.length, 21);
   for (const { key, title } of settings) {
     const group = key.includes(".") ? key.slice(0, key.indexOf(".")) : "공통";
     assert.ok(title.startsWith(`${group} · `), key);
   }
   assert.equal(settings.filter(({ description }) => /패널 설정 탭/.test(description)).length, 1);
   assert.match(settings[0]!.description, /Tomcat 패널 설정 탭에서 고치는 것이 편합니다/);
-  for (const project of ["erp-gg", "erp-ggfac", "erp-dcode"]) {
+  for (const [project, band] of [
+    ["erp-gg", "18080-18109"],
+    ["erp-ggfac", "18110-18139"],
+    ["erp-dcode", "18140-18169"],
+  ] as const) {
     const prod = settings.find(({ key }) => key === `${project}.prodDatabases`)!;
     assert.match(prod.description, /한 줄에 하나씩 JNDI이름=host:port:SID\|계정/);
     assert.match(prod.description, /비밀번호는 여기에 적지 말고/);
     assert.match(prod.description, /모든 프로젝트의 개발 기동에서 막는 기준/);
+    const portRange = settings.find(({ key }) => key === `${project}.httpPortRange`)!;
+    assert.equal(portRange.title, `${project} · HTTP 포트 대역`);
+    assert.match(portRange.description, new RegExp(`비우면 기본 대역\\(${band}\\)`));
+    assert.match(portRange.description, /shutdown\(18500~18599\)·JDWP\(15005~15104\)/);
   }
   for (const key of ["cliPath", "nodePath"]) assert.match(settings.find((setting) => setting.key === key)!.description, /비우면 .*자동으로 찾습니다/);
 });

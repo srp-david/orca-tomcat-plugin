@@ -16,6 +16,7 @@ import type { DoctorEnvironment, InstanceState, ToolKey, ToolPathCheck } from ".
 import {
   CLI_MISMATCH,
   PROD_LIST_EMPTY_WARNING,
+  openableUrlOf,
   type ActionReply,
   type ActiveWorkspace,
   type ProdArmed,
@@ -24,6 +25,7 @@ import {
   type SettingsArmed,
   type SettingsReply,
 } from "./protocol.ts";
+import { maskDeep } from "./output-mask.ts";
 import { createSettingsStore } from "./settings-store.ts";
 import { LEGACY_PASSWORDS_KEY, passwordsKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
@@ -200,7 +202,7 @@ describe("cli-locator", () => {
 });
 
 const NO_PATHS = { tomcatHome: "", jdk8Home: "", gradleJdkHome: "", websquareHome: "" };
-const EMPTY_RUNNER_PROJECT = { toolPaths: NO_PATHS, prodDatabases: "" };
+const EMPTY_RUNNER_PROJECT = { toolPaths: NO_PATHS, httpPortRange: "", prodDatabases: "" };
 
 describe("runner-client doctor", () => {
   function client(paths: Record<ToolKey, string> = NO_PATHS, env: Record<string, string> = {}) {
@@ -251,7 +253,7 @@ describe("runner-client doctor", () => {
     const tomcat = WORKTREE.replace("erp-gg", "Tomcat 7.0");
     const { children, runner, otrRoot } = client(
       { ...NO_PATHS, tomcatHome: tomcat },
-      { otr_jdk8_home: "C:\\leaked\\jdk8", OTR_WEBSQUARE_HOME: "C:\\leaked\\ws", PATH: "" },
+      { otr_jdk8_home: "C:\\leaked\\jdk8", OTR_WEBSQUARE_HOME: "C:\\leaked\\ws", OTR_HTTP_PORT_RANGE: "9000-9010", PATH: "" },
     );
     for (const command of [
       { kind: "doctor", workspacePath: WORKTREE },
@@ -279,6 +281,7 @@ describe("runner-client doctor", () => {
           OTR_JDK8_HOME: "",
           OTR_GRADLE_JDK_HOME: "",
           OTR_WEBSQUARE_HOME: "",
+          OTR_HTTP_PORT_RANGE: "",
           OTR_PANEL_LAUNCH: "",
           OTR_PROD_DATABASES: "",
           OTR_PROD_FINGERPRINTS: "",
@@ -5749,6 +5752,7 @@ describe("예전 개발 DB 허용 목록 비우기와 다른 이전 실패가 �
     h.secrets[LEGACY_PASSWORDS_KEY] = JSON.stringify({ HYPERTEXERP: { target: prodTargets(prod).get("HYPERTEXERP"), password: "fake-old-pass" } });
     h.failingSecretSets = 100;
     await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
     const snapshot = await settle(h);
     assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), "", "개발 목록 값은 비운다");
     assert.match(snapshot.legacy.error ?? "", /옮기지 못해/, "예전 보관함 이전 실패를 알린다");
@@ -5873,6 +5877,7 @@ describe("예전 개발 DB 허용 목록 설정 비우기", () => {
   test("값이 남은 예전 개발 DB 허용 목록 설정은 설정을 읽을 때 화면 안내 없이 비우고, 비운 뒤에도 그 호스트는 출력에서 가린다", async () => {
     const { h } = leftoverHarness();
     await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
     const snapshot = await settle(h);
     for (const key of DEV_KEYS) assert.equal(await h.orca.settings.get(key), "", key);
     assert.equal("ignoredDevSettings" in snapshot.dbGuard, false, "설정 탭에 알리지 않는다");
@@ -5886,6 +5891,7 @@ describe("예전 개발 DB 허용 목록 설정 비우기", () => {
     const { h, dir } = leftoverHarness();
     h.failSettingKey = "erp-gg.devDatabases";
     await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
     const snapshot = await settle(h);
     assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), LEFTOVER, "비우지 못한 값은 남는다");
     assert.equal(await h.orca.settings.get("devDatabases"), "", "다른 키는 비운다");
@@ -5899,5 +5905,308 @@ describe("예전 개발 DB 허용 목록 설정 비우기", () => {
     await h.orca.settings.set("pollIntervalSeconds", 15);
     await settle(h);
     assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), "", "다음에 설정을 읽을 때 다시 비운다");
+  });
+});
+
+describe("프로젝트별 HTTP 포트 대역 설정(OTR_HTTP_PORT_RANGE)", () => {
+  const envOf = (run: SpawnCall) => run.options.env as Record<string, string>;
+
+  async function saveViaPanel(
+    h: Harness,
+    project: "erp-gg" | "erp-ggfac" | "erp-dcode",
+    changes: Record<string, string>,
+    base: Record<string, string>,
+  ) {
+    const armed = await h.worker.request("runner.armSettings", { requestId: `req-${project}` }, { panel: { id: "panel-1" } });
+    assert.equal(armed.ok, true);
+    const token = h.worker.posts.filter(({ event }) => event === "runner.settingsArmed").at(-1)?.payload as { token: string };
+    return h.worker.request(
+      "runner.saveSettings",
+      { token: token.token, project, changes, base, passwords: {}, prodView: "" },
+      { panel: { id: "panel-1" } },
+    );
+  }
+
+  function finishDoctorOk(h: Harness, dir: string): void {
+    const { child } = h.doctorRuns.at(-1)!;
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          ok: true,
+          command: "doctor",
+          data: {
+            id: "0123456789ab",
+            workspacePath: dir,
+            erpType: "erp-gg",
+            checks: [{ name: "workspace", ok: true, detail: "erp-gg" }],
+            dbSummary: [{ name: "HYPERTEXERP", source: "context.xml", target: "DEV ***:1521/dev" }],
+            dbConnectivity: "unverified",
+            environment: {
+              paths: [
+                { key: "tomcatHome", path: "C:\\fake\\tomcat", source: "detected", ok: true, detail: "", candidates: [] },
+                { key: "jdk8Home", path: "C:\\fake\\jdk8", source: "detected", ok: true, detail: "", candidates: [] },
+                { key: "gradleJdkHome", path: "C:\\fake\\jdk17", source: "detected", ok: true, detail: "", candidates: [] },
+                { key: "websquareHome", path: "C:\\fake\\ws", source: "detected", ok: true, detail: "", candidates: [] },
+              ],
+              ignoredDevLists: [],
+              prodCount: null,
+              prodFingerprints: 1,
+            },
+          },
+        }),
+      ),
+    );
+    child.emit("close", 0);
+  }
+
+  test("저장한 프로젝트별 httpPortRange가 정규화돼 OTR_HTTP_PORT_RANGE로 전달되고 doctor 재진단이 돌며, 틀린 값은 저장을 차단한다", async () => {
+    const h = harness();
+    const ggDir = h.erpWorktree("erp-gg");
+    const ggfacDir = h.erpWorktree("erp-ggfac");
+    h.focused = h.addWorkspace(ggDir);
+    h.addWorkspace(ggfacDir);
+    h.settings["erp-gg.prodDatabases"] = "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u";
+    h.env = { ...h.env, OTR_HTTP_PORT_RANGE: "9999-10000" };
+    await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
+    await settle(h);
+    assert.equal(envOf(h.doctorRuns.at(-1)!).OTR_HTTP_PORT_RANGE, "", "빈 설정은 부모 셸의 OTR_HTTP_PORT_RANGE를 빈 값으로 가린다");
+    finishDoctorOk(h, ggDir);
+    await settle(h);
+
+    for (const [bad, pattern] of [
+      ["0-100", /1024~65535/],
+      ["1023-2000", /1024~65535/],
+      ["70000", /1024~65535/],
+      ["18100-18080", /시작 포트가 끝 포트보다 클 수 없습니다/],
+      ["abc", /형식은 포트/],
+      ["08082", /형식은 포트/],
+      ["8082\n", /형식은 포트/],
+      ["18500-18510", /shutdown 18500~18599/],
+      ["15005-15010", /JDWP 15005~15104/],
+    ] as const) {
+      const refused = await saveViaPanel(h, "erp-gg", { httpPortRange: bad }, { httpPortRange: "" });
+      assert.equal(refused.ok, false, bad);
+      if (!refused.ok) {
+        assert.equal(refused.code, "SETTINGS_INVALID", bad);
+        assert.match(refused.fields?.httpPortRange ?? "", pattern, bad);
+      }
+      assert.equal(await h.orca.settings.get("erp-gg.httpPortRange"), undefined, `거절 뒤 설정 불변: ${bad}`);
+    }
+
+    const beforeDoctors = h.doctorRuns.length;
+    const savedRange = await saveViaPanel(h, "erp-gg", { httpPortRange: " 8082 - 8090 " }, { httpPortRange: "" });
+    assert.deepEqual(savedRange, { ok: true });
+    await settle(h);
+    assert.equal(await h.orca.settings.get("erp-gg.httpPortRange"), "8082-8090", "하이픈 앞뒤 공백을 정규화해 저장한다");
+    assert.ok(h.doctorRuns.length > beforeDoctors, "httpPortRange 저장 뒤 doctor를 다시 실행한다");
+    assert.equal(envOf(h.doctorRuns.at(-1)!).OTR_HTTP_PORT_RANGE, "8082-8090");
+    finishDoctorOk(h, ggDir);
+    await settle(h);
+
+    assert.equal((await h.worker.request("runner.start", startOf(ggDir))).ok, true);
+    assert.equal(envOf(h.commandRuns.at(-1)!).OTR_HTTP_PORT_RANGE, "8082-8090");
+    assert.equal(envOf(h.commandRuns.at(-1)!).OTR_SETTINGS_PROJECT, "erp-gg");
+
+    // 단일 포트 저장 및 다른 프로젝트와 겹치는 대역은 저장·기동을 허용하되 사전 진단에 portWarnings를 붙인다.
+    const savedSingle = await saveViaPanel(h, "erp-gg", { httpPortRange: " 18115 " }, { httpPortRange: "8082-8090" });
+    assert.deepEqual(savedSingle, { ok: true });
+    finishDoctorOk(h, ggDir);
+    const snapshot = await settle(h);
+    assert.equal(await h.orca.settings.get("erp-gg.httpPortRange"), "18115");
+    assert.match(snapshot.selected?.dbPreflight.portWarnings?.[0] ?? "", /erp-ggfac\(18110~18139\) 대역과 겹칩니다/);
+  });
+
+  test("Orca 설정에 개행이 붙은 httpPortRange가 들어오면 worker가 잘라내지 않고 CLI에 그대로 넘긴다", async () => {
+    const h = harness();
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    h.settings["erp-gg.httpPortRange"] = "8082\n";
+    await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
+    await settle(h);
+    assert.equal(envOf(h.doctorRuns.at(-1)!).OTR_HTTP_PORT_RANGE, "8082\n");
+  });
+
+  test("Orca 설정에 NUL이 포함된 httpPortRange가 있어도 stop은 막히지 않고 실제 CLI doctor는 CONFIG_INVALID(ports)로 판정한다", async () => {
+    const h = harness();
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    h.settings["erp-gg.httpPortRange"] = "8082\u0000";
+    h.writeState(h.state(dir, { status: "running", pid: process.pid }));
+    await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
+    await settle(h);
+    assert.equal(envOf(h.doctorRuns.at(-1)!).OTR_HTTP_PORT_RANGE, "8082\uFFFD", "doctor에는 NUL을 비유효 치환문자로 바꿔 넘긴다");
+
+    // 실제 Node 24 spawn으로 CLI doctor를 호출해도 ERR_INVALID_ARG_VALUE 없이 CONFIG_INVALID(kind=ports)가 반환된다.
+    const realClient = createRunnerClient({
+      locate: () => ({ ok: true, node: process.execPath, cli: path.resolve(import.meta.dirname, "../../bin/orca-tomcat-runner.mjs") }),
+      spawn,
+      env: process.env,
+      home: h.root,
+      otrRoot: h.otrHome,
+      settings: () => ({
+        projects: {
+          "erp-gg": { ...EMPTY_RUNNER_PROJECT, httpPortRange: "8082\u0000" },
+          "erp-ggfac": EMPTY_RUNNER_PROJECT,
+          "erp-dcode": EMPTY_RUNNER_PROJECT,
+        },
+      }),
+      clock: { setTimeout: (run, ms) => setTimeout(run, ms).unref(), clearTimeout: (t) => clearTimeout(t as NodeJS.Timeout) },
+    });
+    const docRun = realClient.launch({ kind: "doctor", workspacePath: dir }, "erp-gg");
+    assert.equal(docRun.ok, true);
+    if (docRun.ok) {
+      const exit = await docRun.exit;
+      assert.equal(exit.spawnError, null, "NUL 때문에 자식 실행이 실패하지 않는다");
+      const envelope = JSON.parse(exit.stdout ?? "{}") as { ok: boolean; error?: { code?: string; details?: Record<string, unknown> } };
+      assert.equal(envelope.ok, false);
+      assert.equal(envelope.error?.code, "CONFIG_INVALID");
+      assert.equal(envelope.error?.details?.kind, "ports");
+      assert.equal(envelope.error?.details?.reason, "format");
+    }
+
+    // stop에는 빈 OTR_HTTP_PORT_RANGE를 넘겨 NUL 설정과 무관하게 중지가 차단되지 않는다.
+    const stopReply = await h.worker.request("runner.stop", {
+      workspaceKey: workspaceKeyOf(dir),
+      instanceId: ID,
+      instanceUuid: UUID,
+      from: "card",
+    });
+    assert.equal(stopReply.ok, true);
+    assert.equal(envOf(h.commandRuns.at(-1)!).OTR_HTTP_PORT_RANGE, "", "stop에는 빈 값을 넘겨 중지가 막히지 않는다");
+  });
+
+  test("doctor가 CONFIG_INVALID(kind=ports)로 실패하면 패널에 portIssue와 설정 열기 안내를 준다", async () => {
+    const h = harness();
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    h.settings["erp-gg.httpPortRange"] = "18500-18510";
+    await h.start();
+    await h.worker.request("runner.visibility", { visible: true }, { panel: { id: "panel-1" } });
+    await settle(h);
+    const { child } = h.doctorRuns.at(-1)!;
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          ok: false,
+          command: "doctor",
+          error: {
+            code: "CONFIG_INVALID",
+            message: "raw message",
+            details: { kind: "ports", key: "httpPortRange", reason: "overlap_shutdown" },
+          },
+        }),
+      ),
+    );
+    child.emit("close", 1);
+    const snapshot = await settle(h);
+    const preflight = snapshot.selected?.dbPreflight;
+    assert.equal(preflight?.status, "config_issue");
+    assert.equal(preflight?.code, "CONFIG_INVALID");
+    assert.equal(preflight?.fix, "settings");
+    assert.equal(preflight?.portIssue, true);
+    assert.match(preflight?.title ?? "", /erp-gg HTTP 포트 대역 형식이 올바르지 않습니다/);
+    assert.match(preflight?.detail ?? "", /shutdown 18500~18599/);
+  });
+
+  test("경로와 포트 대역을 함께 저장하는 사이 외부가 포트 대역을 바꾸면 덮어쓰지 않고 SETTINGS_CONFLICT를 돌려준다", async () => {
+    const values: Record<string, JsonValue> = {
+      "erp-gg.tomcatHome": "",
+      "erp-gg.httpPortRange": "",
+    };
+    const armed: SettingsArmed[] = [];
+    const store = createSettingsStore({
+      orca: {
+        settings: {
+          get: async (key?: string) => (key === undefined ? { ...values } : values[key]),
+          set: async (key: string, value: JsonValue) => {
+            values[key] = value;
+            if (key === "erp-gg.tomcatHome") values["erp-gg.httpPortRange"] = "8095";
+          },
+          onDidChange: () => ({ dispose() {} }),
+        } as unknown as OrcaWorkerApi["settings"],
+        secrets: {
+          get: async () => null,
+          set: async () => undefined,
+          delete: async () => undefined,
+        } as unknown as OrcaWorkerApi["secrets"],
+        storage: {
+          get: async () => undefined,
+          set: async () => undefined,
+          delete: async () => undefined,
+        } as unknown as OrcaWorkerApi["storage"],
+        host: {
+          call: async () => ({ status: "os-keyring" }),
+        } as unknown as OrcaWorkerApi["host"],
+      },
+      now: () => 1_000,
+      log: () => undefined,
+      announce: (ticket) => armed.push(ticket),
+      saved: async () => undefined,
+    });
+    await store.load();
+    store.arm({ requestId: "req-race" }, "panel-1");
+    const reply = await store.save(
+      {
+        token: armed[0]!.token,
+        project: "erp-gg",
+        changes: { tomcatHome: "C:\\fake\\tomcat", httpPortRange: "8090" },
+        base: { tomcatHome: "", httpPortRange: "" },
+        passwords: {},
+        prodView: "",
+      },
+      "panel-1",
+    );
+    assert.equal(reply.ok, false);
+    if (!reply.ok) {
+      assert.equal(reply.code, "SETTINGS_CONFLICT");
+      assert.match(reply.fields?.httpPortRange ?? "", /HTTP 포트 대역/);
+    }
+    assert.equal(values["erp-gg.httpPortRange"], "8095", "외부가 바꾼 8095를 8090으로 덮어쓰지 않는다");
+  });
+
+  test("사용자 지정 포트(8082·19000·1024·65535)의 loopback URL은 openableUrlOf와 maskDeep(isRunnerUrl)이 정상 허용한다", () => {
+    const mask = { hosts: ["8082", "19000", "erp"], secrets: ["8082", "19000"] };
+    for (const port of [1024, 8082, 19000, 65535]) {
+      const url = `http://127.0.0.1:${port}/hypertexERP/`;
+      assert.equal(openableUrlOf(url, port), url, String(port));
+      assert.equal(openableUrlOf(url, port + 1), null, `포트 불일치 거부: ${port}`);
+      const masked = maskDeep({ httpPort: port, url, openableUrl: url, note: `port ${port}` }, mask);
+      assert.equal(masked.url, url, `isRunnerUrl 유지: ${port}`);
+      assert.equal(masked.openableUrl, url, `openableUrl 유지: ${port}`);
+      assert.equal(masked.note.includes("8082"), false);
+      assert.equal(masked.note.includes("19000"), false);
+    }
+  });
+
+  test("공유 탭 가져오기(runner.importSettings)는 프로젝트별 httpPortRange를 건드리지 않는다", async () => {
+    const h = harness();
+    const dir = h.erpWorktree("erp-gg");
+    h.focused = h.addWorkspace(dir);
+    h.settings["erp-gg.httpPortRange"] = "8082-8090";
+    await h.start();
+    await settle(h);
+
+    const armed = await h.worker.request("runner.armSettings", { requestId: "req-share" }, { panel: { id: "panel-1" } });
+    assert.equal(armed.ok, true);
+    const token = h.worker.posts.filter(({ event }) => event === "runner.settingsArmed").at(-1)?.payload as { token: string };
+    const text = JSON.stringify({
+      format: "orca-tomcat-runner.settings",
+      version: 1,
+      projects: {
+        "erp-gg": {
+          prodDatabases: [{ name: "HYPERTEXERP", host: "prod-db.fake.example", port: 1521, sid: "PROD1", username: "fake-u" }],
+        },
+      },
+    });
+    const reply = await h.worker.request("runner.importSettings", { token: token.token, text, base: { "erp-gg": "" } }, { panel: { id: "panel-1" } });
+    assert.deepEqual(reply, { ok: true });
+    assert.equal(await h.orca.settings.get("erp-gg.httpPortRange"), "8082-8090", "가져오기 뒤에도 httpPortRange는 보존된다");
   });
 });

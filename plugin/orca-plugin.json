@@ -58,6 +58,13 @@
         "default": ""
       },
       {
+        "key": "erp-gg.httpPortRange",
+        "title": "erp-gg · HTTP 포트 대역",
+        "description": "Tomcat HTTP 포트 대역(예: 18080-18109 또는 단일 포트 8082). 비우면 기본 대역(18080-18109)을 씁니다. 1024~65535 정수만 허용하며 shutdown(18500~18599)·JDWP(15005~15104) 대역과 겹칠 수 없습니다.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "erp-ggfac.prodDatabases",
         "title": "erp-ggfac · 운영 DB 접속",
         "description": "한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널에서 입력합니다(암호화 보관함). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요.",
@@ -94,6 +101,13 @@
         "default": ""
       },
       {
+        "key": "erp-ggfac.httpPortRange",
+        "title": "erp-ggfac · HTTP 포트 대역",
+        "description": "Tomcat HTTP 포트 대역(예: 18110-18139 또는 단일 포트 8082). 비우면 기본 대역(18110-18139)을 씁니다. 1024~65535 정수만 허용하며 shutdown(18500~18599)·JDWP(15005~15104) 대역과 겹칠 수 없습니다.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "erp-dcode.prodDatabases",
         "title": "erp-dcode · 운영 DB 접속",
         "description": "한 줄에 하나씩 JNDI이름=host:port:SID|계정으로 적습니다(이름은 작업트리 context.xml의 Resource 이름). 비밀번호는 여기에 적지 말고 Tomcat 패널에서 입력합니다(암호화 보관함). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이고, 하나도 없으면 에이전트·CLI 직접 실행은 막힙니다. 운영 기동은 패널의 두 단계 확인으로만 하고, 이름이 없는 Resource는 개발 DB 그대로 둡니다. 운영 데이터가 실제로 바뀔 수 있으니 조회를 확인한 뒤 바로 중지하세요.",
@@ -126,6 +140,13 @@
         "key": "erp-dcode.websquareHome",
         "title": "erp-dcode · WebSquare 홈",
         "description": "config\\websquare.xml이 있는 폴더. 비우면 자동 탐지(작업트리 .run\\WEB.run.xml의 -DWEBSQUARE_HOME → WEBSQUARE_HOME 환경 변수).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "erp-dcode.httpPortRange",
+        "title": "erp-dcode · HTTP 포트 대역",
+        "description": "Tomcat HTTP 포트 대역(예: 18140-18169 또는 단일 포트 8082). 비우면 기본 대역(18140-18169)을 씁니다. 1024~65535 정수만 허용하며 shutdown(18500~18599)·JDWP(15005~15104) 대역과 겹칠 수 없습니다.",
         "type": "string",
         "default": ""
       },

@@ -9,27 +9,35 @@ const SETTINGS = {
   "erp-gg.jdk8Home": "C:\\fake\\jdk1.8",
   "erp-gg.gradleJdkHome": "",
   "erp-gg.websquareHome": "",
+  "erp-gg.httpPortRange": "",
   "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u\nFACTORY=prod2-db.fake.example:1521:PROD2|fake-v",
   "erp-ggfac.tomcatHome": "",
   "erp-ggfac.jdk8Home": "",
   "erp-ggfac.gradleJdkHome": "",
   "erp-ggfac.websquareHome": "",
+  "erp-ggfac.httpPortRange": "",
   "erp-ggfac.prodDatabases": "HYPERTEXERP=prod3-db.fake.example:1521:PROD3|fake-w\nCONTROL=prod-db.fake.example:1521:PROD1|fake-u",
   "erp-dcode.tomcatHome": "",
   "erp-dcode.jdk8Home": "",
   "erp-dcode.gradleJdkHome": "",
   "erp-dcode.websquareHome": "",
+  "erp-dcode.httpPortRange": "",
   "erp-dcode.prodDatabases": "HYPERTEXERP=prod4-db.fake.example:1521:PROD4|fake-d",
 };
 
-const scene = (snapshot: RunnerSnapshot, tab: "run" | "instances" | "settings" | "share" = "run", remembered: Record<string, JsonValue> = {}) => ({
+const scene = (
+  snapshot: RunnerSnapshot,
+  tab: "run" | "instances" | "settings" | "share" = "run",
+  remembered: Record<string, JsonValue> = {},
+  settingsOverride: Record<string, JsonValue> = {},
+) => ({
   requests: {
     "runner.snapshot": snapshot,
     "runner.refresh": snapshot,
     "runner.selectWorkspace": snapshot,
     "runner.visibility": null,
   },
-  settings: SETTINGS,
+  settings: { ...SETTINGS, ...settingsOverride },
   ...(tab === "run" ? {} : { persisted: { plugin: { runnerTab: tab, ...remembered } } }),
 });
 
@@ -76,6 +84,8 @@ export default defineCheck({
   "db-unverified": scene(scenarios["db-unverified"]),
   "erp-dcode-unverified": scene(scenarios["erp-dcode-unverified"]),
   "settings-tab-erp-dcode": scene(scenarios["erp-dcode-unverified"], "settings"),
+  "settings-tab-custom-port-range": scene(scenarios["prod-running"], "settings", {}, { "erp-gg.httpPortRange": "8082-8090" }),
+  "settings-tab-port-range-error": scene(scenarios["prod-running"], "settings", {}, { "erp-gg.httpPortRange": "18500-18510" }),
   "share-tab-export": scene(scenarios["prod-running"], "share"),
   "share-tab-import-preview": scene(scenarios["prod-running"], "share", IMPORT_PREVIEW),
   "share-tab-import-error": scene(scenarios["prod-running"], "share", IMPORT_ERROR),

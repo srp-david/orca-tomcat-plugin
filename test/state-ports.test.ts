@@ -6,7 +6,13 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { isInstanceState, type ErpType, type InstanceState } from "../plugin/src/contract.ts";
+import {
+  formatHttpPortRange,
+  isInstanceState,
+  parseHttpPortRange,
+  type ErpType,
+  type InstanceState,
+} from "../plugin/src/contract.ts";
 import { OtrError } from "../src/errors.ts";
 import { allocatePorts as allocate, HTTP_PORT_BANDS, httpPortRange, isPortFree, type PortRequest } from "../src/ports.ts";
 import { acquireLock, instancePaths, isLockHeld, listStates, readState, withInstanceLock, withLock, writeState } from "../src/state.ts";
@@ -532,4 +538,135 @@ test("프로젝트 대역이 포화되면 다른 대역을 침범하지 않고 P
     jdwp: "off",
   });
   assert.ok(ggfacPorts.http >= 18110 && ggfacPorts.http <= 18139);
+});
+
+test("parseHttpPortRange는 빈 값·단일 포트·범위와 모든 형식·경계·내부 예약 대역 겹침을 검증한다", () => {
+  assert.deepEqual(parseHttpPortRange(""), { ok: true, range: null, normalized: "" });
+  assert.deepEqual(parseHttpPortRange("   \t "), { ok: true, range: null, normalized: "" });
+  assert.deepEqual(parseHttpPortRange("8082"), { ok: true, range: [8082, 8082], normalized: "8082" });
+  assert.deepEqual(parseHttpPortRange(" 8082 "), { ok: true, range: [8082, 8082], normalized: "8082" });
+  assert.deepEqual(parseHttpPortRange("8082-8090"), { ok: true, range: [8082, 8090], normalized: "8082-8090" });
+  assert.deepEqual(parseHttpPortRange(" 8082 - 8090 "), { ok: true, range: [8082, 8090], normalized: "8082-8090" });
+  assert.deepEqual(parseHttpPortRange("8082-8082"), { ok: true, range: [8082, 8082], normalized: "8082-8082" });
+  assert.deepEqual(parseHttpPortRange("1024"), { ok: true, range: [1024, 1024], normalized: "1024" });
+  assert.deepEqual(parseHttpPortRange("65535"), { ok: true, range: [65535, 65535], normalized: "65535" });
+  assert.deepEqual(parseHttpPortRange("15004"), { ok: true, range: [15004, 15004], normalized: "15004" });
+  assert.deepEqual(parseHttpPortRange("15105"), { ok: true, range: [15105, 15105], normalized: "15105" });
+  assert.deepEqual(parseHttpPortRange("18499"), { ok: true, range: [18499, 18499], normalized: "18499" });
+  assert.deepEqual(parseHttpPortRange("18600"), { ok: true, range: [18600, 18600], normalized: "18600" });
+
+  assert.equal(formatHttpPortRange([8082, 8082], "~"), "8082");
+  assert.equal(formatHttpPortRange([8082, 8090], "~"), "8082~8090");
+  assert.equal(formatHttpPortRange([8082, 8090], "-"), "8082-8090");
+
+  for (const bad of ["abc", "08082", "01024-2000", "1024-02000", "00", "-1", "-8080", "8080.5", "8080~8090", "8080-", "-8090", "8080-8090-8100", "+8080", "8080\n8090", "8080\n-\n8090", "8082\n", "\n8082", "8082\r\n", "\n", "8082\u2028"]) {
+    const parsed = parseHttpPortRange(bad);
+    assert.equal(parsed.ok, false, bad);
+    if (!parsed.ok) assert.equal(parsed.code, "format", bad);
+  }
+  for (const bad of ["0", "0-100", "1023", "1023-2000", "65536", "70000", "18080-70000"]) {
+    const parsed = parseHttpPortRange(bad);
+    assert.equal(parsed.ok, false, bad);
+    if (!parsed.ok) assert.equal(parsed.code, "bounds", bad);
+  }
+  for (const bad of ["18100-18080", "9000-8999"]) {
+    const parsed = parseHttpPortRange(bad);
+    assert.equal(parsed.ok, false, bad);
+    if (!parsed.ok) assert.equal(parsed.code, "order", bad);
+  }
+  for (const bad of ["18500", "18599", "18500-18510", "18499-18500", "18599-18610"]) {
+    const parsed = parseHttpPortRange(bad);
+    assert.equal(parsed.ok, false, bad);
+    if (!parsed.ok) {
+      assert.equal(parsed.code, "overlap_shutdown", bad);
+      assert.match(parsed.message, /shutdown 18500~18599/, bad);
+    }
+  }
+  for (const bad of ["15005", "15104", "15005-15010", "15000-15005", "15104-15200"]) {
+    const parsed = parseHttpPortRange(bad);
+    assert.equal(parsed.ok, false, bad);
+    if (!parsed.ok) {
+      assert.equal(parsed.code, "overlap_jdwp", bad);
+      assert.match(parsed.message, /JDWP 15005~15104/, bad);
+    }
+  }
+  const both = parseHttpPortRange("15000-19000");
+  assert.equal(both.ok, false);
+  if (!both.ok) {
+    assert.equal(both.code, "overlap_both");
+    assert.match(both.message, /JDWP 15005~15104/);
+    assert.match(both.message, /shutdown 18500~18599/);
+  }
+});
+
+test("사용자 지정 HTTP 포트 대역(범위·단일 포트)에서 할당하고 대역 변경 시 기존 포트를 자동 이관한다", async () => {
+  const shutdown = await firstFreePort(18500, 18599);
+  const customFirst = await firstFreePort(19200, 19230);
+  const customRange: readonly [number, number] = [customFirst, customFirst + 5];
+  assert.deepEqual(httpPortRange("erp-gg", customRange), customRange);
+
+  const allocated = await allocatePorts({
+    home: newHome(),
+    id: "bbbbbbbbbbbb",
+    erpType: "erp-gg",
+    httpPortRange: customRange,
+    previous: { http: 18080, shutdown, jdwp: null },
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.equal(allocated.http, customFirst, "기본 대역 포트(18080)가 사용자 지정 대역 밖이면 새 대역 첫 빈 포트로 이관한다");
+  assert.equal(allocated.shutdown, shutdown);
+
+  const reused = await allocatePorts({
+    home: newHome(),
+    id: "bbbbbbbbbbbb",
+    erpType: "erp-gg",
+    httpPortRange: customRange,
+    previous: { http: customFirst, shutdown, jdwp: null },
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.equal(reused.http, customFirst, "사용자 지정 대역 안의 직전 포트는 재사용한다");
+
+  const singlePort = await firstFreePort(19240, 19280);
+  const singleAllocated = await allocatePorts({
+    home: newHome(),
+    id: "cccccccccccc",
+    erpType: "erp-dcode",
+    httpPortRange: [singlePort, singlePort],
+    previous: { http: 18140, shutdown, jdwp: null },
+    http: "auto",
+    jdwp: "off",
+  });
+  assert.equal(singleAllocated.http, singlePort, "단일 포트 대역은 해당 포트를 할당한다");
+
+  const occupied = await listen("127.0.0.1");
+  try {
+    await assert.rejects(
+      allocatePorts({
+        home: newHome(),
+        id: "dddddddddddd",
+        erpType: "erp-gg",
+        httpPortRange: [occupied.port, occupied.port],
+        previous: null,
+        http: "auto",
+        jdwp: "off",
+      }),
+      (error: unknown) => error instanceof OtrError && error.code === "PORT_CONFLICT" && error.message.includes(String(occupied.port)),
+    );
+  } finally {
+    await occupied.close();
+  }
+
+  const explicitPort = await firstFreePort(19285, 19310);
+  const explicit = await allocatePorts({
+    home: newHome(),
+    id: "eeeeeeeeeeee",
+    erpType: "erp-gg",
+    httpPortRange: customRange,
+    previous: null,
+    http: explicitPort,
+    jdwp: "off",
+  });
+  assert.equal(explicit.http, explicitPort, "명시적 --port는 사용자 지정 대역 밖이어도 허용한다");
 });

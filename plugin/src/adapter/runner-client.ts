@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  HTTP_PORT_RANGE_ENV,
   isEnvelope,
   PANEL_LAUNCH_DIR,
   PANEL_LAUNCH_ENV,
@@ -65,6 +66,7 @@ export interface RunnerClientInput {
 
 export interface ProjectRunnerSettings {
   toolPaths: Readonly<Record<ToolKey, string>>;
+  httpPortRange: string;
   prodDatabases: string;
 }
 
@@ -93,15 +95,27 @@ export function prodFingerprintSources(settings: RunnerSettings): { label: strin
  * 지문은 모든 프로젝트의 합집합을 모든 호출에 담아, 작업트리 DB 설정이 어느 프로젝트의 운영 DB든 가리키면 일반 실행에서 막게 한다.
  * panelLaunch는 이번 실행의 일회용 표다(없으면 빈 값). 운영 목록이 비었을 때 CLI가 패널 실행인지 가른다.
  */
+/**
+ * Node spawn은 환경 변수 값에 NUL(\u0000)이 있으면 자식 실행 전에 ERR_INVALID_ARG_VALUE를 던진다.
+ * stop·remove에는 빈 값을 넘겨 중지·정리가 막히지 않게 하고, 그 밖의 명령은 NUL만 비유효 치환문자(\uFFFD)로 바꿔
+ * CLI가 CONFIG_INVALID(kind=ports, reason=format)와 경로 점검을 정상 반환하게 한다.
+ */
+function safePortRangeEnv(raw: string, needsPortRange: boolean): string {
+  if (!needsPortRange) return "";
+  return raw.includes("\u0000") ? raw.replaceAll("\u0000", "\uFFFD") : raw;
+}
+
 function settingsEnv(
   project: ErpType,
   settings: ProjectRunnerSettings,
   fingerprints: string,
   prodDatabases: string,
   panelLaunch: string,
+  needsPortRange: boolean,
 ): Record<string, string> {
   return {
     ...Object.fromEntries(TOOL_KEYS.map((key) => [TOOL_PATH_ENV[key], settings.toolPaths[key]])),
+    [HTTP_PORT_RANGE_ENV]: safePortRangeEnv(settings.httpPortRange, needsPortRange),
     [PROD_DATABASES_ENV]: prodDatabases,
     [PROD_FINGERPRINTS_ENV]: fingerprints,
     [PANEL_LAUNCH_ENV]: panelLaunch,
@@ -226,11 +240,12 @@ export function createRunnerClient({
         const done = (code: number | null, spawnError: string | null) =>
           settle({ code, stdout: piped ? Buffer.concat(chunks).toString("utf8") : null, spawnError, timedOut: false });
         try {
+          const needsPortRange = command.kind !== "stop" && command.kind !== "remove";
           const child = spawn(location.node, [location.cli, ...checked.args], {
             cwd: home,
             env: childEnv(env, home, {
               OTR_HOME: otrRoot,
-              ...settingsEnv(project, current, fingerprints ?? "", prod ? prodDatabases! : "", ticket?.value ?? ""),
+              ...settingsEnv(project, current, fingerprints ?? "", prod ? prodDatabases! : "", ticket?.value ?? "", needsPortRange),
             }),
             detached: true,
             shell: false,

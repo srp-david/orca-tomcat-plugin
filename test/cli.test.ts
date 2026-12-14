@@ -370,7 +370,7 @@ test("DB 호스트가 계약 상수와 겹쳐도 고정 필드는 그대로고 �
     ...["doctor", "start", "stop", "restart", "status", "sync"],
     ...["starting", "running", "degraded", "failed", "stopped", "stale", "unknown", "idle", "building", "ready"],
     ...["erp-gg", "unverified", "context.xml", "sfw_conf.xml", "workspace", "config", "db-guard"],
-    ...["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "prod-guard", "setting", "config.json", "detected", "none"],
+    ...["tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "http-port-range", "prod-guard", "setting", "config.json", "detected", "none"],
     ...["allowed-dev-databases.json"],
     ...["BUILD_FAILED", "UNSUPPORTED_WORKSPACE", "INVALID_ARGUMENT", "INSTANCE_NOT_FOUND"],
   ];
@@ -387,7 +387,7 @@ test("DB 호스트가 계약 상수와 겹쳐도 고정 필드는 그대로고 �
   assert.ok(doctor.ok && "checks" in doctor.data);
   assert.deepEqual(
     doctor.data.checks.map((check) => check.name),
-    ["workspace", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "prod-guard", "context.xml", "db-guard"],
+    ["workspace", "tomcatHome", "jdk8Home", "gradleJdkHome", "websquareHome", "http-port-range", "prod-guard", "context.xml", "db-guard"],
   );
   assert.deepEqual(
     doctor.data.environment.paths.map(({ key, source }) => [key, source]),
@@ -1415,5 +1415,113 @@ test("자기 대역 안의 빈 HTTP 포트가 기록된 erp-gg·erp-ggfac·erp-d
     assert.ok(kept !== null && isInstanceState(kept), erpType);
     assert.equal(kept.ports.http, chosenPort, erpType);
     assert.equal(kept.url, `http://127.0.0.1:${chosenPort}/hypertexERP/`, erpType);
+  }
+});
+
+test("OTR_HTTP_PORT_RANGE가 유효하면 doctor·start·restart에 적용되고 대역 변경 시 자동 이관하며, 틀리면 CONFIG_INVALID로 막는다", async () => {
+  const { otrHome } = teamMachine("custom-port-range", null);
+  const workspace = fakeProjectWorkspace("erp-ggfac", "custom-port-ggfac");
+  const id = workspaceId(workspace);
+  const baseFirst = await findFreePortOrNull(19320, 19360);
+  assert.ok(baseFirst !== null);
+  const customRange = `${baseFirst}-${baseFirst + 4}`;
+  const env = { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: "erp-ggfac", OTR_HTTP_PORT_RANGE: customRange };
+
+  const checked = await envelopeOf(otrHome, env, "doctor", "--workspace", workspace);
+  assert.equal(checked.ok, true, JSON.stringify(checked));
+  assert.ok(checked.ok && "checks" in checked.data);
+  assert.deepEqual(
+    checked.data.checks.find((check) => check.name === "http-port-range"),
+    { name: "http-port-range", ok: true, detail: `${baseFirst}~${baseFirst + 4} (사용자 지정)` },
+  );
+
+  const started = await envelopeOf(otrHome, env, "start", "--workspace", workspace);
+  assert.equal(!started.ok && started.error.code, "BUILD_FAILED", JSON.stringify(started));
+  const afterStart = readState(otrHome, id);
+  assert.ok(afterStart !== null && isInstanceState(afterStart));
+  assert.ok(afterStart.ports.http >= baseFirst && afterStart.ports.http <= baseFirst + 4);
+  assert.equal(afterStart.url, `http://127.0.0.1:${afterStart.ports.http}/hypertexERP/`);
+
+  // 단일 포트 대역으로 변경 후 restart 시 새 단일 포트로 자동 이관한다.
+  const singlePort = await findFreePortOrNull(19370, 19410);
+  assert.ok(singlePort !== null);
+  const singleEnv = { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: "erp-ggfac", OTR_HTTP_PORT_RANGE: String(singlePort) };
+  const restarted = await envelopeOf(otrHome, singleEnv, "restart", "--workspace", workspace);
+  assert.equal(!restarted.ok && restarted.error.code, "BUILD_FAILED", JSON.stringify(restarted));
+  const afterRestart = readState(otrHome, id);
+  assert.ok(afterRestart !== null && isInstanceState(afterRestart));
+  assert.equal(afterRestart.ports.http, singlePort);
+  assert.equal(afterRestart.url, `http://127.0.0.1:${singlePort}/hypertexERP/`);
+
+  // OTR_SETTINGS_PROJECT 없이 erp-ggfac에 OTR_HTTP_PORT_RANGE만 주면 erp-gg 몫으로 보고 무시한다.
+  const unscoped = await envelopeOf(
+    otrHome,
+    { ...TOOL_SETTINGS, OTR_HTTP_PORT_RANGE: "invalid-for-gg-only" },
+    "doctor",
+    "--workspace",
+    workspace,
+  );
+  assert.equal(unscoped.ok, true, "OTR_SETTINGS_PROJECT가 없으면 다른 프로젝트의 OTR_HTTP_PORT_RANGE는 무시한다");
+
+  // 타 프로젝트 기본 대역과 겹치는 값을 주면 CLI doctor는 성공하되 warnings에 경고를 싣는다.
+  const ggWorkspace = fakeProjectWorkspace("erp-gg", "custom-port-overlap-gg");
+  const overlapDoc = await envelopeOf(
+    otrHome,
+    { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: "erp-gg", OTR_HTTP_PORT_RANGE: "18115" },
+    "doctor",
+    "--workspace",
+    ggWorkspace,
+  );
+  assert.equal(overlapDoc.ok, true, JSON.stringify(overlapDoc));
+  if (overlapDoc.ok) {
+    assert.ok(
+      (overlapDoc.warnings ?? []).some((warning) => /erp-ggfac 기본 대역\(18110~18139\)과 겹칩니다/.test(warning)),
+      JSON.stringify(overlapDoc.warnings),
+    );
+  }
+
+  // 잘못된 OTR_HTTP_PORT_RANGE는 doctor와 start 모두 CONFIG_INVALID(kind=ports)로 차단한다.
+  const badCases: readonly [string, string][] = [
+    ["0-100", "bounds"],
+    ["1023-2000", "bounds"],
+    ["70000", "bounds"],
+    ["18100-18080", "order"],
+    ["abc", "format"],
+    ["8082\n", "format"],
+    ["18500-18510", "overlap_shutdown"],
+    ["15005-15010", "overlap_jdwp"],
+  ];
+  for (const [bad, reason] of badCases) {
+    const badEnv = { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: "erp-ggfac", OTR_HTTP_PORT_RANGE: bad };
+    const doc = await envelopeOf(otrHome, badEnv, "doctor", "--workspace", workspace);
+    assert.equal(doc.ok, false, `doctor ${bad}`);
+    if (!doc.ok) {
+      assert.equal(doc.error.code, "CONFIG_INVALID", bad);
+      assert.equal(doc.error.details?.kind, "ports", bad);
+      assert.equal(doc.error.details?.reason, reason, bad);
+      assert.ok(doc.error.details?.environment, "doctor 실패에도 environment가 실린다");
+    }
+    const run = await envelopeOf(otrHome, badEnv, "start", "--workspace", workspace);
+    assert.equal(run.ok, false, `start ${bad}`);
+    if (!run.ok) {
+      assert.equal(run.error.code, "CONFIG_INVALID", bad);
+      assert.equal(run.error.details?.kind, "ports", bad);
+      assert.equal(run.error.details?.reason, reason, bad);
+    }
+  }
+
+  // sync도 잘못된 OTR_HTTP_PORT_RANGE가 있으면 파일 복사 전에 CONFIG_INVALID(kind=ports)로 차단한다.
+  const syncBad = await envelopeOf(
+    otrHome,
+    { ...TOOL_SETTINGS, OTR_SETTINGS_PROJECT: "erp-ggfac", OTR_HTTP_PORT_RANGE: "8082\uFFFD" },
+    "sync",
+    "--workspace",
+    workspace,
+  );
+  assert.equal(syncBad.ok, false, JSON.stringify(syncBad));
+  if (!syncBad.ok) {
+    assert.equal(syncBad.error.code, "CONFIG_INVALID");
+    assert.equal(syncBad.error.details?.kind, "ports");
+    assert.equal(syncBad.error.details?.reason, "format");
   }
 });

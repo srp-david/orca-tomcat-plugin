@@ -190,7 +190,7 @@ const FIXED_LABEL_PARENTS = new Set(["dbPreflight", "paths"]);
  */
 function isComposed(key: string, parent: string | null): boolean {
   return (
-    (key === "detail" && parent === "dbPreflight") ||
+    ((key === "detail" || key === "portWarnings") && parent === "dbPreflight") ||
     (key === "value" && parent === "paths") ||
     key === "db" ||
     key === "targets" ||

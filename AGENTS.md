@@ -7,10 +7,11 @@
 - **단일 원천 계약과 플러그인 경계:** `plugin/src/contract.ts`가 `state.json` 및 CLI `--json` v1 스키마의 단일 원천이다. `plugin/` 내부에서 `..`로 루트 밖 파일이나 외부 모듈을 참조하지 않는다(Orca 2,000-entry/50MiB·경계 제한 준수). 패널(`plugin/src/panel.tsx`)과 worker가 함께 쓰는 모듈(`contract.ts`, `projects.ts`, `settings-format.ts`, `settings-transfer.ts`, `protocol.ts`)에는 `node:*` import를 두지 않는다.
 - **지원 ERP 프로젝트:** `erp-gg` · `erp-ggfac`(S-Framework 3.1.0, `-Dsfw.profile=local -Dgg.role=web`)과 `erp-dcode`(S-Framework 1.0, `-Ddcode.role=web`, 인스턴스 복사본의 `WEB-INF/web.xml`·`WEB-INF/config/sfw_conf.xml` 7곳 경로 치환 및 `<instance>/log/` 폴더 생성) 3개 프로젝트를 지원한다. 프로젝트 목록과 키 규칙은 `plugin/src/projects.ts`에서 관리한다.
 - **설정·DB 가드·내보내기 정책:**
-  - `plugin/orca-plugin.json`은 최소 권한 4개(`workspace:read`·`settings:own`·`storage:own`·`secrets:own`)와 설정 18칸(프로젝트별 5칸 × 3 + 공통 3칸)만 선언한다.
+  - `plugin/orca-plugin.json`은 최소 권한 4개(`workspace:read`·`settings:own`·`storage:own`·`secrets:own`)와 설정 21칸(프로젝트별 6칸 × 3 + 공통 3칸, `<프로젝트>.httpPortRange` 포함)만 선언한다.
+  - HTTP 포트 대역(`<프로젝트>.httpPortRange` / `OTR_HTTP_PORT_RANGE`)의 파싱·검증 단일 원천은 `plugin/src/contract.ts`(`parseHttpPortRange`)다. 빈 값은 프로젝트 기본 대역(`erp-gg` `18080-18109`, `erp-ggfac` `18110-18139`, `erp-dcode` `18140-18169`), 단일 포트(`8082`)·범위(`8082-8090`, `1024~65535` 정수, 선행 0 불가)를 지원하며 내부 예약 대역(`shutdown 18500~18599` · `JDWP 15005~15104`)과 겹치면 저장·CLI(`CONFIG_INVALID`) 모두 차단한다. 타 프로젝트 유효 대역과 겹칠 때는 `설정`·`실행` 탭에 경고를 표시하되 저장·기동은 허용한다(`공유` 탭 내보내기·가져오기 미포함).
   - 개발 DB 허용 목록(`devDatabases`·`allowed-dev-databases.json`)은 폐기되어 기동 판정에 쓰지 않으며(남은 설정 값은 자동 비움, 호스트 가림에만 참고), 모든 프로젝트 운영 DB 접속의 합집합 지문(`prod-fingerprints.json` / `OTR_PROD_FINGERPRINTS`)으로 운영 DB만 차단한다.
   - 운영 비밀번호는 `secrets:own`(`prodPasswords.<프로젝트>`)에만 보관하며 파일·설정 내보내기(`plugin/src/settings-transfer.ts`)·출력에 포함하지 않는다. 운영 DB 기동은 패널 두 단계 확인(`--allow-prod` + `OTR_PROD_DATABASES`)으로만 허용한다.
-  - 패널(`plugin/src/panel.tsx`)은 4개 탭(`실행`·`인스턴스`·`설정`·`공유`)으로 구성하며, 설정 내보내기·가져오기는 `공유` 탭에 분리한다. `설정` 탭의 `운영 DB 접속`과 `실행 경로 (고급)` 구역은 문제가 없으면 기본 접힘이며 오류·검증 실패·차단 문제 시 자동 펼침된다.
+  - 패널(`plugin/src/panel.tsx`)은 4개 탭(`실행`·`인스턴스`·`설정`·`공유`)으로 구성하며, 설정 내보내기·가져오기는 `공유` 탭에 분리한다. `설정` 탭의 `운영 DB 접속`·`실행 경로 (고급)`·`HTTP 포트 대역 (고급)` 구역은 문제가 없으면 기본 접힘이며 오류·검증 실패·차단 문제 시 자동 펼침된다.
 - **민감정보·공개 저장소 위생:** 실제 DB 호스트·사설 IPv4·이메일·사용자 홈 경로·SID·계정·비밀번호·토큰은 코드·문서·테스트 픽스처에 절대 넣지 않는다. 모든 DB 테스트는 가짜 호스트/계정 픽스처를 사용한다. 커밋 메시지에 `Co-Authored-By` 줄을 넣지 않고, `.local`/`.scratch`/`.vstack`/`plugin/.orca` 등 미추적·생성 파일은 커밋하지 않는다.
 - **원본 ERP 저장소 보호:** 대상 ERP 저장소의 Git 추적 파일·체크아웃·메인 checkout을 수정하지 않는다. 하드링크·정션 배포와 `allowLinking`을 쓰지 않는다.
 - **Windows 실행 안전:** `child_process` 호출에서 `shell: true`·`exec`/`spawnSync`/`taskkill`을 쓰지 않는다. Gradle은 JDK 17 `java.exe -jar gradle/wrapper/gradle-wrapper.jar`로, Tomcat은 JDK 8 `java.exe` + `org.apache.catalina.startup.Bootstrap`으로 직접 기동한다.

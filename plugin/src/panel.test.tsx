@@ -348,16 +348,19 @@ describe("실행 경로·DB 가드 안내 (설정 탭)", () => {
     assertClean(view);
   });
 
-  test("설정 탭은 프로젝트 → 운영 DB 접속(접힘) → 실행 경로(고급, 접힘) 순서이고 내보내기·가져오기는 없다", async () => {
+  test("설정 탭은 프로젝트 → 운영 DB 접속(접힘) → 실행 경로(고급, 접힘) → HTTP 포트 대역(고급, 접힘) 순서이고 내보내기·가져오기는 없다", async () => {
     const { view } = await showSettings(scenarios["prod-running"]);
     const picker = view.find({ type: "Select", label: "프로젝트" })!;
     const prod = view.find({ type: "Collapsible", label: "운영 DB 접속" })!;
     const paths = view.find({ type: "Collapsible", label: "실행 경로 (고급)" })!;
-    assert.ok(picker.path < prod.path && prod.path < paths.path);
+    const ports = view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })!;
+    assert.ok(picker.path < prod.path && prod.path < paths.path && paths.path < ports.path);
     assert.equal(prod.props.open, false, "운영 DB 접속은 문제가 없으면 기본 접힘");
     assert.equal(prod.props.description, "운영 접속 1건 · 비밀번호 1/1");
     assert.equal(view.find({ type: "Textarea", label: "erp-gg 운영 DB 접속" }), null, "접힌 상태에서는 입력 칸을 그리지 않는다");
     assert.equal(paths.props.open, false, "실행 경로는 기본 접힘");
+    assert.equal(ports.props.open, false, "HTTP 포트 대역은 문제가 없으면 기본 접힘");
+    assert.equal(ports.props.description, "기본 18080~18109");
     assert.equal(view.find({ type: "Select", label: "내보낼 프로젝트" }), null, "내보내기·가져오기는 공유 탭으로 분리됐다");
     assert.equal(view.find({ type: "Collapsible", label: "가져오기" }), null);
     assertClean(view);
@@ -2797,6 +2800,168 @@ describe("설정·공유 탭 정보성 안내 닫기", () => {
     await view.post("runner.settingsArmed", { requestId, token: "tok-dcode" });
     assert.equal(view.valueOf({ type: "Select", label: "프로젝트" }), "erp-dcode");
     assert.deepEqual(seenIds(), ["prodPurpose", "sameValues", "transfer"], "erp-dcode로 전환돼 보인 운영 DB 설명의 시각을 바로 기록한다");
+    assertClean(view);
+  });
+});
+
+describe("HTTP 포트 대역 (고급) 설정 탭 UI", () => {
+  const PORT_SETTINGS = {
+    "erp-gg.tomcatHome": "",
+    "erp-gg.jdk8Home": "",
+    "erp-gg.gradleJdkHome": "",
+    "erp-gg.websquareHome": "",
+    "erp-gg.httpPortRange": "",
+    "erp-gg.prodDatabases": "HYPERTEXERP=prod-db.fake.example:1521:PROD1|fake-u",
+    "erp-ggfac.httpPortRange": "",
+    "erp-dcode.httpPortRange": "",
+  };
+  const SAVE_OK = {
+    "runner.armSettings": { ok: true, expiresInSeconds: 60 },
+    "runner.saveSettings": { ok: true },
+  };
+  const field = (label: string, project = "erp-gg") => ({ label: `${project} ${label}` });
+  const announceSave = async (shown: TestPanel, host: MockHost, token = "tok-port") => {
+    const { requestId } = requestsOf(host, "runner.armSettings").at(-1) as { requestId: string };
+    await shown.post("runner.settingsArmed", { requestId, token });
+  };
+
+  test("프로젝트별 기본 대역 요약·placeholder를 보이고, 편집·저장·되돌리기가 고친 칸만 전송한다", async () => {
+    const { view, host } = await show(scenarios["prod-running"], SAVE_OK, { tab: "settings", settings: PORT_SETTINGS });
+    const section = () => view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" });
+    assert.equal(section()?.props.open, false);
+    assert.equal(section()?.props.description, "기본 18080~18109");
+
+    await view.select({ type: "Select", label: "프로젝트" }, "erp-ggfac");
+    assert.equal(section()?.props.description, "기본 18110~18139");
+    await view.select({ type: "Select", label: "프로젝트" }, "erp-dcode");
+    assert.equal(section()?.props.description, "기본 18140~18169");
+    await view.select({ type: "Select", label: "프로젝트" }, "erp-gg");
+
+    await view.toggle({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" });
+    assert.equal(section()?.props.open, true);
+    const input = view.find({ type: "Input", ...field("HTTP 포트 대역") });
+    assert.match(String(input?.props.placeholder), /비우면 기본값: 18080-18109/);
+
+    await view.type(field("HTTP 포트 대역"), "8082-8090");
+    assert.equal(section()?.props.description, "기본 18080~18109 · 고침 1", "저장 전 헤더는 현재 적용 대역과 고침 건수를 보인다");
+    assert.ok(shows(view, /erp-gg 고친 칸 1개/));
+
+    await view.press({ role: "button", text: "되돌리기" });
+    assert.equal(section()?.props.description, "기본 18080~18109");
+    assert.ok(shows(view, /erp-gg 고친 칸 없음/));
+
+    await view.type(field("HTTP 포트 대역"), "8082");
+    assert.equal(section()?.props.description, "기본 18080~18109 · 고침 1");
+    await view.press({ role: "button", text: "저장" });
+    await announceSave(view, host);
+    assert.deepEqual(requestsOf(host, "runner.saveSettings"), [
+      {
+        token: "tok-port",
+        project: "erp-gg",
+        changes: { httpPortRange: "8082" },
+        base: { httpPortRange: "" },
+        passwords: {},
+        prodView: PORT_SETTINGS["erp-gg.prodDatabases"],
+      },
+    ]);
+    await settings.set("erp-gg.httpPortRange", "8082");
+    await view.settled();
+    assert.equal(section()?.props.description, "사용자 지정 8082", "저장 후에는 적용된 사용자 지정 대역을 보인다");
+    await settings.set("erp-gg.httpPortRange", "8082-8090");
+    await view.settled();
+    assert.equal(section()?.props.description, "사용자 지정 8082~8090");
+    assertClean(view);
+  });
+
+  test("잘못된 입력(shutdown/JDWP 겹침·검증 실패·저장된 형식 오류)은 오류를 보이고 자동으로 펼쳐진다", async () => {
+    const savedBad = await show(
+      scenarios["prod-running"],
+      SAVE_OK,
+      { tab: "settings", settings: { ...PORT_SETTINGS, "erp-gg.httpPortRange": "18500-18510" } },
+    );
+    assert.equal(savedBad.view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.open, true, "저장된 형식 오류가 있으면 자동 펼침");
+    assert.equal(savedBad.view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.description, "형식 오류");
+    assert.ok(savedBad.view.find({ type: "Callout", label: "erp-gg HTTP 포트 대역 형식이 틀렸습니다", text: /shutdown 18500~18599/ }));
+    const options = savedBad.view.find({ type: "Select", label: "프로젝트" })?.props.options as { label: string }[];
+    assert.match(options[0]!.label, /포트 대역 오류/);
+    assertClean(savedBad.view);
+    await savedBad.view.unmount();
+
+    const refused = {
+      ok: false,
+      code: "SETTINGS_INVALID",
+      message: "erp-gg에 형식이 틀린 칸이 있어 아무것도 저장하지 않았습니다.",
+      fields: { httpPortRange: "erp-gg HTTP 포트 대역: 내부 예약 대역(JDWP 15005~15104)과 겹쳐 사용할 수 없습니다." },
+    };
+    const { view, host } = await show(
+      scenarios["prod-running"],
+      { ...SAVE_OK, "runner.saveSettings": refused },
+      { tab: "settings", settings: PORT_SETTINGS },
+    );
+    await view.toggle({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" });
+    await view.type(field("HTTP 포트 대역"), "15005-15010");
+    assert.match(String(view.find({ type: "Field", label: "HTTP 포트 대역" })?.props.error), /JDWP 15005~15104/);
+    await view.toggle({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" });
+    assert.equal(view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.open, false);
+
+    await view.press({ role: "button", text: "저장" });
+    await announceSave(view, host);
+    assert.equal(view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.open, true, "저장 검증 실패 시 접혀 있어도 자동 펼침");
+    assert.match(String(view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.description), /오류 확인 필요/);
+    assert.match(String(view.find({ type: "Field", label: "HTTP 포트 대역" })?.props.error), /JDWP 15005~15104/);
+    assertClean(view);
+  });
+
+  test("타 프로젝트 대역과 겹치면 설정 탭과 실행 탭에 경고를 보이고 저장·기동은 막지 않으며, 실행 탭 설정 열기가 포트 구역을 연다", async () => {
+    const overlapPreflight = preflightOf({
+      portWarnings: ["erp-ggfac(18110~18139) 대역과 겹칩니다. 같은 /hypertexERP/ 경로의 브라우저 캐시·sessionStorage가 섞일 수 있습니다(저장과 기동은 허용됩니다)."],
+    });
+    const runOverlap = await show(
+      snapshot({ active: erp(null), selected: selectedOf(erp(null), overlapPreflight) }),
+      SAVE_OK,
+      { settings: { ...PORT_SETTINGS, "erp-gg.httpPortRange": "18110-18120" } },
+    );
+    assert.ok(runOverlap.view.find({ type: "Callout", label: "HTTP 포트 대역 경고", text: /erp-ggfac\(18110~18139\) 대역과 겹칩니다/ }));
+    assert.equal(runOverlap.view.find({ role: "button", text: "기동" })?.disabled, false, "타 프로젝트 겹침은 기동을 막지 않는다");
+    await runOverlap.view.press({ role: "button", text: "erp-gg 설정 열기" });
+    assert.equal(runOverlap.view.valueOf({ type: "Tabs" }), "settings");
+    assert.equal(runOverlap.view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.open, true);
+    assert.match(String(runOverlap.view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.description), /erp-ggfac 대역과 겹침/);
+    assert.ok(runOverlap.view.find({ type: "Callout", label: "다른 프로젝트 HTTP 포트 대역과 겹칩니다", text: /erp-ggfac\(18110~18139\)/ }));
+    assertClean(runOverlap.view);
+    await runOverlap.view.unmount();
+
+    const portErrPreflight = preflightOf({
+      status: "config_issue",
+      label: "설정 확인 필요",
+      title: "erp-gg HTTP 포트 대역 형식이 올바르지 않습니다",
+      detail: "[erp-gg] HTTP 포트 대역 설정이 올바르지 않습니다(내부 예약 대역(shutdown 18500~18599)과 겹쳐 사용할 수 없습니다.). 설정 탭에서 erp-gg을(를) 골라 고치고 저장하세요.",
+      code: "CONFIG_INVALID",
+      fix: "settings",
+      portIssue: true,
+    });
+    const runErr = await show(
+      snapshot({ active: erp(null), selected: selectedOf(erp(null), portErrPreflight) }),
+      SAVE_OK,
+      { settings: PORT_SETTINGS },
+    );
+    await runErr.view.press({ role: "button", text: "erp-gg 설정 열기" });
+    assert.equal(runErr.view.valueOf({ type: "Tabs" }), "settings");
+    assert.equal(runErr.view.find({ type: "Collapsible", label: "HTTP 포트 대역 (고급)" })?.props.open, true, "portIssue 설정 열기는 HTTP 포트 대역 구역을 펼친다");
+    assertClean(runErr.view);
+  });
+
+  test("공유 탭 내보내기 내용 보기 JSON에는 httpPortRange가 포함되지 않는다", async () => {
+    const { view } = await show(
+      scenarios["prod-running"],
+      SAVE_OK,
+      { tab: "share", settings: { ...PORT_SETTINGS, "erp-gg.httpPortRange": "8082-8090" } },
+    );
+    await view.press({ role: "button", text: "내용 보기" });
+    const exported = view.find({ type: "Textarea", label: "내보낼 내용" })?.props.value as string;
+    assert.ok(exported && exported.includes("prodDatabases"));
+    assert.equal(exported.includes("httpPortRange"), false);
+    assert.equal(exported.includes("8082-8090"), false);
     assertClean(view);
   });
 });

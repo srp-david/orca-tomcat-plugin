@@ -104,6 +104,8 @@ const FIXED_ENVIRONMENT_PATHS = ["paths.key", "paths.source", "ignoredDevLists"]
 const FIXED_PATHS = new Set([
   "command",
   "error.code",
+  "error.details.kind",
+  "error.details.reason",
   "error.details.file",
   "error.details.items",
   "error.details.missing",

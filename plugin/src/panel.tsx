@@ -65,7 +65,9 @@ import {
   FIELD_LABELS,
   PROD_FORMAT,
   TOOL_LABELS,
+  overlappingHttpPortProjects,
   parseProdSetting,
+  portOverlapWarningText,
   prodNames,
   prodTargets,
   stripProdPasswords,
@@ -75,7 +77,14 @@ import {
   type SettingsValues,
 } from "./settings-format.ts";
 import { buildExport, diffImport, importBase, parseImport, type ImportChange, type ImportedProject } from "./settings-transfer.ts";
-import { TOOL_KEYS, type ErrorCode, type Phase } from "./contract.ts";
+import {
+  HTTP_PORT_BANDS,
+  TOOL_KEYS,
+  formatHttpPortRange,
+  parseHttpPortRange,
+  type ErrorCode,
+  type Phase,
+} from "./contract.ts";
 import { LEGACY_PROJECT, PROJECTS, isProject, settingKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
 type Origin = "card" | "list";
@@ -147,9 +156,10 @@ const saveNotice = atom<string | null>(null);
 const saving = atom(false);
 /** 설정 탭 구역을 사람이 펼치거나 접은 기록(`프로젝트:구역`). 없으면 문제가 있을 때만 펼친다. */
 const sectionOpen = atom<Record<string, boolean>>({});
-/** 프로젝트별로 직전 스냅샷에서 본 운영 DB·실행 경로 문제 표식. 새 문제가 생기거나 원인이 바뀌면 접어 둔 구역을 다시 펼친다. */
+/** 프로젝트별로 직전 스냅샷에서 본 운영 DB·실행 경로·포트 대역 문제 표식. 새 문제가 생기거나 원인이 바뀌면 접어 둔 구역을 다시 펼친다. */
 let lastProdProblem: Partial<Record<Project, string | null>> = {};
 let lastPathProblem: Partial<Record<Project, string | null>> = {};
+let lastPortProblem: Partial<Record<Project, string | null>> = {};
 let settingsLoadSeq = 0;
 let awaitingToken: { requestId: string; submit: (token: string) => Promise<void>; fail: (message: string) => void } | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -311,6 +321,7 @@ export function setup(ctx: PanelContext): () => void {
   visibility = createVisibilityReporter();
   lastProdProblem = {};
   lastPathProblem = {};
+  lastPortProblem = {};
   settingsLoadSeq = 0;
   ctx.subscriptions.push(
     plugin.on("runner.changed", (next) => {
@@ -414,6 +425,7 @@ function keptPasswords(project: Project, current: ProjectForm, draft: SettingsVa
 function setFieldErrors(project: Project, fields: Partial<Record<SettingsField, string>>): void {
   set(fieldErrors, { ...read(fieldErrors), [project]: fields });
   if (fields.prodDatabases !== undefined || fields.passwords !== undefined) toggle(project, "prod", true);
+  if (fields.httpPortRange !== undefined) toggle(project, "ports", true);
 }
 
 function updateForm(project: Project, change: (form: ProjectForm) => ProjectForm): void {
@@ -425,6 +437,7 @@ function updateForm(project: Project, change: (form: ProjectForm) => ProjectForm
 
 function editSetting(project: Project, key: EditableKey, value: string): void {
   if (key === "prodDatabases") toggle(project, "prod", true);
+  if (key === "httpPortRange") toggle(project, "ports", true);
   updateForm(project, (form) => {
     const bases = { ...form.bases };
     if (!(key in bases)) bases[key] = form.baseline[key];
@@ -559,6 +572,18 @@ function pathProblemSignature(state: RunnerSnapshot, project: Project): string |
   return failed.length === 0 ? null : tipKey("paths", failed.join("\n"));
 }
 
+function portProblemSignature(state: RunnerSnapshot, project: Project): string | null {
+  const baseline = read(forms)?.[project].baseline.httpPortRange;
+  if (baseline !== undefined) {
+    const parsed = parseHttpPortRange(baseline);
+    if (!parsed.ok) return tipKey("ports", `invalid:${parsed.code}:${baseline}`);
+  }
+  if (state.selected?.erpType === project && state.selected.dbPreflight.portIssue === true) {
+    return tipKey("ports", `preflight:${state.selected.dbPreflight.detail}`);
+  }
+  return null;
+}
+
 /**
  * 새 문제나 원인 변경이 감지되면 수동으로 접어 둔 기록(`false`)을 지워 기본 펼침으로 되돌린다.
  * 문제가 해소되면 자동 펼침이었던 구역은 다시 기본 접힘으로 돌아간다(직접 펼치거나 편집한 `true`는 유지).
@@ -582,6 +607,10 @@ function syncAutoOpen(state: RunnerSnapshot): void {
       if (pathSignature !== null && pathSignature !== previousPath) resetCollapsed(`${project}:paths`);
       lastPathProblem[project] = pathSignature;
     }
+    const portSignature = portProblemSignature(state, project);
+    const previousPort = lastPortProblem[project];
+    if (portSignature !== null && portSignature !== previousPort) resetCollapsed(`${project}:ports`);
+    lastPortProblem[project] = portSignature;
   }
   if (nextOpen !== null) set(sectionOpen, nextOpen);
 }
@@ -830,7 +859,7 @@ async function openUrl(url: string): Promise<void> {
 }
 
 /** 실행 탭에서 설정 탭으로 간다. 그 작업트리의 프로젝트 설정을 열고, 고칠 구역이 있으면 펼친다. */
-function openSettings(project: Project, focus?: "prod" | "paths"): void {
+function openSettings(project: Project, focus?: "prod" | "paths" | "ports"): void {
   set(chosenProject, project);
   if (focus !== undefined) toggle(project, focus, true);
   showTab("settings");
@@ -1138,7 +1167,7 @@ function CodeTag({ code }: { code: string | null }) {
   );
 }
 
-function SettingsButton({ project, focus }: { project: Project; focus?: "prod" | "paths" }) {
+function SettingsButton({ project, focus }: { project: Project; focus?: "prod" | "paths" | "ports" }) {
   return (
     <Row>
       <Button size="xs" variant="outline" icon="settings" onPress={() => openSettings(project, focus)}>
@@ -1171,13 +1200,15 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
         ? [LEGACY_PROJECT]
         : []
     : [];
-  const settingsTarget = found.paths > 0 || ownProdInvalid ? project : (globalTargets[0] ?? project);
+  const settingsTarget = preflight.portIssue === true || found.paths > 0 || ownProdInvalid ? project : (globalTargets[0] ?? project);
   const preflightFocus =
-    found.paths > 0
-      ? "paths"
-      : ownProdInvalid || globalTargets.length > 0 || (isGlobalProdPreflight && found.prod) || state.dbGuard.prodListEmpty
-        ? "prod"
-        : undefined;
+    preflight.portIssue === true
+      ? "ports"
+      : found.paths > 0
+        ? "paths"
+        : ownProdInvalid || globalTargets.length > 0 || (isGlobalProdPreflight && found.prod) || state.dbGuard.prodListEmpty
+          ? "prod"
+          : undefined;
   const quiet = preflight.status === "dev_ready" || preflight.status === "checking";
   return (
     <>
@@ -1217,6 +1248,18 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
                 {warning}
               </Text>
             ))}
+          </Stack>
+        </Callout>
+      )}
+      {(preflight.portWarnings?.length ?? 0) === 0 ? null : (
+        <Callout tone="warning" title="HTTP 포트 대역 경고">
+          <Stack gap="xs">
+            {preflight.portWarnings!.map((warning) => (
+              <Text key={warning} size="sm">
+                {warning}
+              </Text>
+            ))}
+            <SettingsButton project={project} focus="ports" />
           </Stack>
         </Callout>
       )}
@@ -1717,10 +1760,15 @@ function prodStatus(list: ProdAllowlistView | null, secrets: ProdSecretsView): s
   return `운영 접속 ${list.count}건 · 비밀번호 ${secrets.saved.filter(Boolean).length}/${list.count}`;
 }
 
-/** 프로젝트 고르기에 붙이는 상태 요약(`erp-gg · 운영 접속 2건 · 비밀번호 2/2`, `· 경로 문제 1곳`) */
+/** 프로젝트 고르기에 붙이는 상태 요약(`erp-gg · 운영 접속 2건 · 비밀번호 2/2`, `· 경로 문제 1곳`, `· 포트 대역 오류`) */
 function projectLabel(state: RunnerSnapshot, project: Project, form: ProjectForm | undefined): string {
   const found = problemsOf(state, project);
-  const parts = [prodStatus(state.prodAllowlist[project], state.prodSecrets[project]), ...(found.paths > 0 ? [`경로 문제 ${found.paths}곳`] : [])];
+  const portInvalid = form !== undefined && !parseHttpPortRange(form.baseline.httpPortRange).ok;
+  const parts = [
+    prodStatus(state.prodAllowlist[project], state.prodSecrets[project]),
+    ...(found.paths > 0 ? [`경로 문제 ${found.paths}곳`] : []),
+    ...(portInvalid ? ["포트 대역 오류"] : []),
+  ];
   const edited = form === undefined ? 0 : editedCount(form);
   return `${project} · ${parts.join(" · ")}${edited === 0 ? "" : ` · 고침 ${edited}`}`;
 }
@@ -1804,6 +1852,32 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
     ...(prodEdited > 0 ? [`고침 ${prodEdited}`] : []),
   ].join(" · ");
   const prodOpen = isProdSectionOpen(state, project);
+  const defaultBand = HTTP_PORT_BANDS[project];
+  const defaultPortText = formatHttpPortRange(defaultBand, "-");
+  const parsedDraftPort = parseHttpPortRange(draft.httpPortRange);
+  const parsedSavedPort = parseHttpPortRange(baseline.httpPortRange);
+  const portEdited = "httpPortRange" in form.bases && draft.httpPortRange !== form.bases.httpPortRange;
+  const rawPortsSaved = Object.fromEntries(
+    PROJECTS.map((entry) => [entry, all[entry].baseline.httpPortRange]),
+  ) as Record<Project, string>;
+  const rawPortsDraft = { ...rawPortsSaved, [project]: draft.httpPortRange } as Record<Project, string>;
+  const savedPortOverlaps = overlappingHttpPortProjects(project, rawPortsSaved);
+  const portOverlaps = overlappingHttpPortProjects(project, rawPortsDraft);
+  const portOverlapNotice = portOverlapWarningText(portOverlaps);
+  const portFieldError = errors.httpPortRange ?? (portEdited && !parsedDraftPort.ok ? parsedDraftPort.message : undefined);
+  const portSummary = !parsedSavedPort.ok
+    ? "형식 오류"
+    : parsedSavedPort.range === null
+      ? `기본 ${formatHttpPortRange(defaultBand, "~")}`
+      : `사용자 지정 ${formatHttpPortRange(parsedSavedPort.range, "~")}`;
+  const portDescription = [
+    portSummary,
+    ...(savedPortOverlaps.length > 0 ? [`${savedPortOverlaps.map((entry) => entry.project).join("·")} 대역과 겹침`] : []),
+    ...(portFieldError !== undefined ? ["오류 확인 필요"] : []),
+    ...(portEdited ? ["고침 1"] : []),
+  ].join(" · ");
+  const hasPortProblem = !parsedSavedPort.ok || (state.selected?.erpType === project && state.selected.dbPreflight.portIssue === true);
+  const portOpen = isOpen(project, "ports", hasPortProblem);
   const problem = read(saveError);
   const notice = read(saveNotice);
   return (
@@ -1899,6 +1973,35 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
               />
             </Field>
           ))}
+        </Stack>
+      </Collapsible>
+      <Collapsible title="HTTP 포트 대역 (고급)" description={portDescription} open={portOpen} onChange={(open) => toggle(project, "ports", open)}>
+        <Stack gap="sm">
+          {parsedSavedPort.ok ? null : (
+            <Callout tone="warning" title={`${project} HTTP 포트 대역 형식이 틀렸습니다`}>
+              <Text size="sm">{parsedSavedPort.message}</Text>
+            </Callout>
+          )}
+          {portOverlapNotice === null ? null : (
+            <Callout tone="warning" title="다른 프로젝트 HTTP 포트 대역과 겹칩니다">
+              <Text size="sm">{portOverlapNotice}</Text>
+            </Callout>
+          )}
+          <Field
+            label="HTTP 포트 대역"
+            description={`비우면 기본 대역(${defaultPortText})을 씁니다. 1024~65535 단일 포트(예: 8082) 또는 시작-끝(예: ${defaultPortText}), shutdown(18500~18599)·JDWP(15005~15104) 제외.`}
+            error={portFieldError}
+          >
+            <Input
+              label={`${project} HTTP 포트 대역`}
+              labelHidden
+              value={draft.httpPortRange}
+              placeholder={`비우면 기본값: ${defaultPortText} (예: 8082 또는 ${defaultPortText})`}
+              invalid={portFieldError !== undefined}
+              disabled={busy}
+              onChange={(value) => editSetting(project, "httpPortRange", value)}
+            />
+          </Field>
         </Stack>
       </Collapsible>
       {problem === null ? null : (

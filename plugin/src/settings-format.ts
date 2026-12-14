@@ -1,4 +1,14 @@
-import { TOOL_KEYS, type ToolKey } from "./contract.ts";
+import {
+  ERP_TYPES,
+  HTTP_PORT_BANDS,
+  TOOL_KEYS,
+  formatHttpPortRange,
+  parseHttpPortRange,
+  rangesOverlap,
+  type ErpType,
+  type HttpPortRange,
+  type ToolKey,
+} from "./contract.ts";
 
 /**
  * 설정 탭과 worker가 함께 쓰는 설정 글 형식. node 모듈을 쓰지 않아 패널에서도 불러 쓴다.
@@ -196,8 +206,57 @@ export function toolPathError(value: string): string | null {
   return /^([A-Za-z]:)?[\\/]/.test(value) ? null : "절대 경로가 필요합니다(예: C:\\Program Files\\…).";
 }
 
+/** HTTP 포트 대역 형식 오류. 비어 있거나 올바르면 null이다. */
+export function httpPortRangeError(value: string): string | null {
+  const parsed = parseHttpPortRange(value);
+  return parsed.ok ? null : parsed.message;
+}
+
+/** 올바른 HTTP 포트 대역을 정규화(공백 제거)해 돌려준다. 틀린 값이면 앞뒤 공백만 정리한다. */
+export function normalizeHttpPortRange(value: string): string {
+  const parsed = parseHttpPortRange(value);
+  return parsed.ok ? parsed.normalized : value.trim();
+}
+
+export type OverlappingPortProject = {
+  project: ErpType;
+  range: HttpPortRange;
+  custom: boolean;
+};
+
+/**
+ * 한 프로젝트의 유효 HTTP 포트 대역이 다른 프로젝트의 유효 대역(설정값 또는 기본 대역)과 겹치는 목록을 찾는다.
+ * 본인 값이 형식 오류면 빈 목록을 돌려준다(형식 오류가 먼저다).
+ */
+export function overlappingHttpPortProjects(
+  project: ErpType,
+  rawByProject: Readonly<Record<ErpType, string>>,
+): OverlappingPortProject[] {
+  const mine = parseHttpPortRange(rawByProject[project]);
+  if (!mine.ok) return [];
+  const myRange = mine.range ?? HTTP_PORT_BANDS[project];
+  const overlaps: OverlappingPortProject[] = [];
+  for (const other of ERP_TYPES) {
+    if (other === project) continue;
+    const theirs = parseHttpPortRange(rawByProject[other]);
+    if (!theirs.ok) continue;
+    const theirRange = theirs.range ?? HTTP_PORT_BANDS[other];
+    if (rangesOverlap(myRange, theirRange)) {
+      overlaps.push({ project: other, range: theirRange, custom: theirs.range !== null });
+    }
+  }
+  return overlaps;
+}
+
+/** 타 프로젝트 HTTP 포트 대역과 겹칠 때 패널·진단에 보이는 경고 문구 */
+export function portOverlapWarningText(overlaps: readonly OverlappingPortProject[]): string | null {
+  if (overlaps.length === 0) return null;
+  const targets = overlaps.map(({ project, range }) => `${project}(${formatHttpPortRange(range, "~")})`).join(", ");
+  return `${targets} 대역과 겹칩니다. 같은 /hypertexERP/ 경로의 브라우저 캐시·sessionStorage가 섞일 수 있습니다(저장과 기동은 허용됩니다).`;
+}
+
 /** 설정 탭에서 고치는 설정 키. 운영 비밀번호는 따로 보관함에 둔다. */
-export const EDITABLE_KEYS = [...TOOL_KEYS, "prodDatabases"] as const;
+export const EDITABLE_KEYS = [...TOOL_KEYS, "httpPortRange", "prodDatabases"] as const;
 export type EditableKey = (typeof EDITABLE_KEYS)[number];
 export type SettingsValues = Record<EditableKey, string>;
 export type SettingsField = EditableKey | "passwords";
@@ -212,6 +271,7 @@ export const TOOL_LABELS: Record<ToolKey, string> = {
 /** 오류 문구에 쓰는 칸 이름 */
 export const FIELD_LABELS: Record<EditableKey, string> = {
   ...TOOL_LABELS,
+  httpPortRange: "HTTP 포트 대역",
   prodDatabases: "운영 DB 접속",
 };
 

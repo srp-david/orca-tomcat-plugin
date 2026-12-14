@@ -1,5 +1,5 @@
-import { ERP_TYPES, isErpType, type ErpType } from "./contract.ts";
-import { EDITABLE_KEYS, type EditableKey } from "./settings-format.ts";
+import { ERP_TYPES, TOOL_KEYS, isErpType, type ErpType } from "./contract.ts";
+import type { EditableKey } from "./settings-format.ts";
 
 /**
  * 프로젝트마다 따로 두는 설정과 보관함 키. node 모듈을 쓰지 않아 패널과 worker가 함께 쓴다.
@@ -20,8 +20,8 @@ export function settingKey(project: Project, field: EditableKey): string {
   return `${project}.${field}`;
 }
 
-/** 예전 전역 설정 키. 칸 이름과 같다. */
-export const LEGACY_KEYS: readonly EditableKey[] = EDITABLE_KEYS;
+/** 예전 전역 설정 키. 다중 프로젝트 지원 이전에 있던 칸만 옮긴다(httpPortRange는 제외). */
+export const LEGACY_KEYS: readonly EditableKey[] = [...TOOL_KEYS, "prodDatabases"];
 
 /**
  * 더 이상 쓰지 않는 개발 DB 허용 목록 설정 키(예전 전역 칸과 프로젝트별 칸). 값이 남아 있으면 worker가 설정을 읽을 때 조용히 비운다.

@@ -36,7 +36,7 @@
       <h3>Orca 4탭 패널 UI</h3>
       <p>
         Orca 사이드바 패널의 <strong>실행 · 인스턴스 · 설정 · 공유</strong> 4개 탭에서 기동, 빠른 동기화, 삭제된 작업트리 인스턴스 정리, 팀원 설정 공유까지 한 화면에 처리합니다.
-        <code>실행</code> 탭은 작업트리별 DB 사전 진단과 한국어 오류 가이드를 버튼 위에 바로 보여 주며, <code>설정</code> 탭의 운영 DB·고급 경로 구역은 문제가 없으면 깔끔하게 접혀 있습니다.
+        <code>실행</code> 탭은 작업트리별 DB 사전 진단과 한국어 오류 가이드를 버튼 위에 바로 보여 주며, <code>설정</code> 탭의 운영 DB·고급 경로·HTTP 포트 대역 구역은 문제가 없으면 깔끔하게 접혀 있습니다.
       </p>
       <p><a href="docs/cli-and-plugin.md#orca-플러그인-plugin">패널·동작 상세 보기 →</a></p>
     </td>
@@ -56,7 +56,7 @@
     <td width="54%" valign="top">
       <ul>
         <li><strong>원본 무오염:</strong> 링크/정션 없이 복사 배포, 원본 <code>META-INF/context.xml</code> 불변</li>
-        <li><strong>포트 자동 격리:</strong> HTTP <code>18080~18179</code>(<code>erp-gg</code> <code>18080~18109</code> · <code>erp-ggfac</code> <code>18110~18139</code> · <code>erp-dcode</code> <code>18140~18169</code> — 같은 <code>/hypertexERP/</code> 경로의 브라우저 캐시·<code>sessionStorage</code> 격리) · Shutdown <code>18500~18599</code> · JDWP <code>15005~15104</code> (모두 <code>127.0.0.1</code> 바인드)</li>
+        <li><strong>포트 자동 격리 &amp; 직접 설정:</strong> HTTP 기본 <code>18080~18179</code>(<code>erp-gg</code> <code>18080~18109</code> · <code>erp-ggfac</code> <code>18110~18139</code> · <code>erp-dcode</code> <code>18140~18169</code> — 같은 <code>/hypertexERP/</code> 경로의 브라우저 캐시·<code>sessionStorage</code> 격리, <code>설정</code> 탭 <strong>HTTP 포트 대역 (고급)</strong> 또는 <code>OTR_HTTP_PORT_RANGE</code>로 범위·단일 포트 직접 지정 가능) · Shutdown <code>18500~18599</code> · JDWP <code>15005~15104</code> (모두 <code>127.0.0.1</code> 바인드)</li>
         <li><strong><code>erp-dcode</code> 자동 치환:</strong> 인스턴스 복사본의 <code>web.xml</code>·<code>sfw_conf.xml</code> 7곳 경로만 치환하고 <code>log/</code> 폴더 생성</li>
         <li><strong>QA 봇 지원:</strong> 3개 프로젝트 모두 로컬 QA에서 별도 승인 없이 자동 기동·종료</li>
       </ul>
@@ -117,7 +117,7 @@ orca plugin dev load .\orca-tomcat-plugin\plugin
 ### 3단계 · 작업트리 선택 후 기동
 
 1. Tomcat 패널 **실행** 탭에서 작업트리를 고르고 **기동**을 누릅니다.
-2. Tomcat 7 · JDK 8 · JDK 17 · WebSquare 홈(`.run/WEB.run.xml`)은 자동 탐지되며, 잡히지 않는 경로만 **설정** 탭의 **실행 경로 (고급)**에 절대 경로로 지정하면 됩니다.
+2. Tomcat 7 · JDK 8 · JDK 17 · WebSquare 홈(`.run/WEB.run.xml`)은 자동 탐지되며, 잡히지 않는 경로만 **설정** 탭의 **실행 경로 (고급)**에 절대 경로로 지정하면 됩니다. PC에서 기본 HTTP 포트가 다른 프로그램과 겹치거나 고정 포트가 필요하면 **설정** 탭의 **HTTP 포트 대역 (고급)**에서 프로젝트별로 범위(`8082-8090`)나 단일 포트(`8082`)를 지정할 수 있습니다.
 
 > [!NOTE]
 > **MSSQL 등 비-Oracle DB 주의:** 비-Oracle 접속(`MSSQL_TEST`, `DUZON_ACTION` 등)은 Oracle `host:port:SID` 운영 지문으로 차단되지 않으므로, 작업트리 `context.xml`·`sfw_conf.xml`은 반드시 개발용 접속만 유지하세요.
@@ -132,7 +132,7 @@ Orca 없이 터미널에서도 동일한 CLI를 직접 실행할 수 있습니�
 
 | 명령 | 역할 |
 |---|---|
-| `doctor` | 작업트리 종류·경로 4개·운영 지문·`context.xml`·DB 가드 사전 점검 (Tomcat 미기동) |
+| `doctor` | 작업트리 종류·경로 4개·HTTP 포트 대역·운영 지문·`context.xml`·DB 가드 사전 점검 (Tomcat 미기동) |
 | `start` | DB 가드 확인 → Gradle 빌드 → 인스턴스 복사 → Tomcat 7 기동 및 준비 확인 |
 | `sync` | 실행 중인 JVM 유지한 채 `src/main/webapp` 화면·JSP·쿼리 파일만 빠르게 동기화 |
 | `restart` | 프로젝트 대역 내 비어 있는 직전 포트(사용 중·대역 밖이면 대역 첫 빈 포트로 할당)·디버그·`--context-xml` 설정으로 중지 후 재빌드·재기동 |
