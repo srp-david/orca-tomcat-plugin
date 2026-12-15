@@ -5,7 +5,7 @@
 ## 핵심 규칙
 - **외부 런타임 의존성 0개:** Node.js 24 내장 API만 사용한다(`plugin/`도 `package.json`·빌드 단계 없음).
 - **단일 원천 계약과 플러그인 경계:** `plugin/src/contract.ts`가 `state.json` 및 CLI `--json` v1 스키마의 단일 원천이다. `plugin/` 내부에서 `..`로 루트 밖 파일이나 외부 모듈을 참조하지 않는다(Orca 2,000-entry/50MiB·경계 제한 준수). 패널(`plugin/src/panel.tsx`)과 worker가 함께 쓰는 모듈(`contract.ts`, `projects.ts`, `settings-format.ts`, `settings-transfer.ts`, `protocol.ts`)에는 `node:*` import를 두지 않는다.
-- **지원 ERP 프로젝트:** `erp-gg` · `erp-ggfac`(S-Framework 3.1.0, `-Dsfw.profile=local -Dgg.role=web`)과 `erp-dcode`(S-Framework 1.0, `-Ddcode.role=web`, 인스턴스 복사본의 `WEB-INF/web.xml`·`WEB-INF/config/sfw_conf.xml` 7곳 경로 치환 및 `<instance>/log/` 폴더 생성) 3개 프로젝트를 지원한다. 프로젝트 목록과 키 규칙은 `plugin/src/projects.ts`에서 관리한다.
+- **지원 ERP 프로젝트:** `erp-gg`(S-Framework 3.1.0) · `erp-ggfac`(S-Framework 3.2.1, 공통 `-Dsfw.profile=local -Dgg.role=web`)과 `erp-dcode`(S-Framework 1.0, `-Ddcode.role=web`, 인스턴스 복사본의 `WEB-INF/web.xml`·`WEB-INF/config/sfw_conf.xml` 7곳 경로 치환 및 `<instance>/log/` 폴더 생성) 3개 프로젝트를 지원한다. 프로젝트 목록과 키 규칙은 `plugin/src/projects.ts`에서 관리한다.
 - **설정·DB 가드·내보내기 정책:**
   - `plugin/orca-plugin.json`은 최소 권한 4개(`workspace:read`·`settings:own`·`storage:own`·`secrets:own`)와 설정 21칸(프로젝트별 6칸 × 3 + 공통 3칸, `<프로젝트>.httpPortRange` 포함)만 선언한다.
   - HTTP 포트 대역(`<프로젝트>.httpPortRange` / `OTR_HTTP_PORT_RANGE`)의 파싱·검증 단일 원천은 `plugin/src/contract.ts`(`parseHttpPortRange`)다. 빈 값은 프로젝트 기본 대역(`erp-gg` `18080-18109`, `erp-ggfac` `18110-18139`, `erp-dcode` `18140-18169`), 단일 포트(`8082`)·범위(`8082-8090`, `1024~65535` 정수, 선행 0 불가)를 지원하며 내부 예약 대역(`shutdown 18500~18599` · `JDWP 15005~15104`)과 겹치면 저장·CLI(`CONFIG_INVALID`) 모두 차단한다. 타 프로젝트 유효 대역과 겹칠 때는 `설정`·`실행` 탭에 경고를 표시하되 저장·기동은 허용한다(`공유` 탭 내보내기·가져오기 미포함).

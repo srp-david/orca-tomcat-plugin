@@ -48,7 +48,7 @@
     <td width="46%" valign="top">
       <h3>3개 ERP 통합 &amp; 작업트리별 격리</h3>
       <p>
-        <code>erp-gg</code> · <code>erp-ggfac</code>(S-Framework 3.1.0)와 <code>erp-dcode</code>(S-Framework 1.0)를 하나의 런처에서 지원합니다.
+        <code>erp-gg</code>(S-Framework 3.1.0) · <code>erp-ggfac</code>(S-Framework 3.2.1)과 <code>erp-dcode</code>(S-Framework 1.0)를 하나의 런처에서 지원합니다.
         작업트리마다 <code>~/.orca-tomcat-runner/instances/&lt;해시 12자&gt;/</code>와 포트를 분리해 원본 Git 파일·<code>context.xml</code>을 건드리지 않고 여러 브랜치를 동시에 실행합니다.
       </p>
       <p><a href="docs/cli-and-plugin.md#지원-범위">프로젝트별 지원 범위 보기 →</a></p>

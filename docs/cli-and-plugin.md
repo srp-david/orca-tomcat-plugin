@@ -75,7 +75,7 @@ remove   --id <hash> [--instance <uuid>] [--json]
 | Java 클래스, jar | `restart` | JVM이 잡고 있는 클래스와 jar는 `sync`가 바꾸지 않습니다. |
 
 - `sync`는 한 번이라도 `start`한 작업트리에서만 됩니다. `src/main/webapp`을 맞추고, `WEB-INF/config/sfw_conf.xml`은 DB 가드로 다시 검사한 뒤 검사본을 배포합니다. `erp-dcode`는 `start`·`sync` 모두 경로를 치환한 `WEB-INF/web.xml`과 `WEB-INF/config/sfw_conf.xml`을 인스턴스 복사본에만 배포하며, 원본의 고정 경로가 치환본을 덮어쓰지 않도록 webapp 동기화(`syncWebapp`)에서 `WEB-INF/web.xml`도 건너뜁니다.
-- `restart`는 직전 디버그·`--context-xml` 설정을 그대로 쓰고, HTTP 포트는 프로젝트 기본 대역 안에서 비어 있으면 직전 포트를 유지하며, 사용 중이거나 구버전 `state.json` 등으로 대역 밖(`18080` 등)이면 자기 프로젝트 대역의 첫 빈 포트를 고릅니다. 새 설정이 DB 가드에 막히면 실행 중인 서버를 끄기 전에 멈춥니다. `--no-build`를 주지 않으면 빌드도 다시 합니다.
+- `restart`는 직전 디버그·`--context-xml` 설정을 그대로 쓰고, HTTP 포트는 최종 적용된 프로젝트 HTTP 대역(기본 대역 또는 설정 탭 **HTTP 포트 대역 (고급)**·`OTR_HTTP_PORT_RANGE`로 지정한 대역) 안에서 비어 있으면 직전 포트를 유지하며, 사용 중이거나 구버전 `state.json`·대역 변경 등으로 대역 밖이면 적용된 대역의 첫 빈 포트를 고릅니다. 새 설정이 DB 가드에 막히면 실행 중인 서버를 끄기 전에 멈춥니다. `--no-build`를 주지 않으면 빌드도 다시 합니다.
 
 `sync`(그리고 `start`의 webapp 복사)는 경로마다 정책을 다르게 적용합니다(`src/staging.ts`). 경로는 `src/main/webapp` 기준이며 대소문자를 가리지 않습니다.
 
@@ -193,7 +193,7 @@ Orca 상태바와 오른쪽 사이드바 패널에서 로컬 `erp-gg` · `erp-gg
 ## 지원 범위
 
 - **ERP:** `erp-gg` · `erp-ggfac` · `erp-dcode` 세 프로젝트를 기동합니다. 그 밖의 폴더는 `UNSUPPORTED_WORKSPACE`입니다. 작업트리는 `settings.gradle`의 `rootProject.name`과 `src/main/webapp/WEB-INF/web.xml`·`gradle/wrapper/gradle-wrapper.jar`로 판정합니다.
-  - **`erp-gg` · `erp-ggfac` (S-Framework 3.1.0):** 구조가 같아 같은 JVM 속성(`-Dsfw.profile=local`, `-Dgg.role=web`)으로 띄웁니다.
+  - **`erp-gg` (S-Framework 3.1.0) · `erp-ggfac` (S-Framework 3.2.1):** 구조가 같아 같은 JVM 속성(`-Dsfw.profile=local`, `-Dgg.role=web`)으로 띄웁니다.
   - **`erp-dcode` (S-Framework 1.0):**
     - **JVM 속성:** `-Ddcode.role=web`만 넘깁니다(`-Dsfw.profile`은 쓰지 않습니다).
     - **인스턴스 복사본 경로 치환(7곳, 원본 작업트리 불변):** `start`·`sync`가 원본 작업트리를 건드리지 않고 인스턴스 복사본(`<app>`)의 7곳만 치환해 배포합니다. `WEB-INF/web.xml`의 `FrameworkFilter` `config` `init-param`은 `<app>/WEB-INF/`로, `WEB-INF/config/sfw_conf.xml`의 `WORK_DIR`(`<app>/WEB-INF/xfw/`), `SERVER_DIR`·`SERVER_DOC_DIR`·`ATTCH_DIR`(`<app>`), `REPORT_DIR`(`<app>/report/`), `UPLOAD_DIR`(`<app>/upload/`)은 일반 경로에서 CDATA를 유지한 채 인스턴스 경로로 바꿉니다. 경로에 `]]>`가 포함된 경우에는 S-Framework 1.0 DOM 로더가 전체 값을 읽도록 분할 CDATA 대신 단일 일반 텍스트 노드로 씁니다. 7곳 중 빠졌거나 중복된 항목이 있으면 `RENDER_FAILED`로 막으며, `doctor`도 파일 쓰기 없이 메모리에서 사전 점검하고 패널은 파일·항목별 안내를 보입니다.
