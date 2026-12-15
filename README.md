@@ -108,6 +108,14 @@ git clone https://github.com/srp-david/orca-tomcat-plugin.git
 orca plugin dev load .\orca-tomcat-plugin\plugin
 ```
 
+`trusted-worker` 플러그인이므로 첫 실행 시 허용할 권한과 `fingerprint`를 출력하며 승인을 요구합니다. 출력된 `fingerprint`를 넣어 한 번 더 실행해 승인하면 활성화됩니다.
+
+```powershell
+orca plugin dev load .\orca-tomcat-plugin\plugin --approve <출력된 fingerprint>
+```
+
+> **업데이트:** 저장소에서 `git pull`하면 Orca가 자동으로 재로드합니다. 버전이나 권한이 바뀌어 재승인이 필요할 때는 `orca plugin dev reload .\orca-tomcat-plugin\plugin --approve <fingerprint>`를 실행하세요.
+
 ### 2단계 · 개발용 `context.xml` 배치 & 운영 DB 목록 가져오기
 
 1. 각 프로젝트(`erp-gg` · `erp-ggfac` · `erp-dcode`) **메인 checkout**의 `src/main/webapp/META-INF/context.xml`에 팀의 개발용 `context.xml`을 넣습니다(Orca 새 작업트리 생성 시 `.worktreeinclude`로 자동 복사).

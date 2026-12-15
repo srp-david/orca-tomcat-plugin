@@ -22,7 +22,13 @@ Windows 로컬 환경 기준입니다.
 
 Orca 플러그인으로 쓰는 팀원 기준입니다. JSON을 손으로 만들 필요는 없습니다.
 
-1. **플러그인 설치:** 이 저장소를 받아 Orca에서 `plugin/`을 로컬 dev 플러그인으로 불러옵니다.
+1. **플러그인 설치:** 저장소를 받고 `plugin/`을 로컬 dev 플러그인으로 불러옵니다. `trusted-worker` 플러그인이라 첫 실행 시 허용 권한과 `fingerprint`를 출력하므로, 출력된 값으로 한 번 더 실행해 승인해야 활성화됩니다.
+   ```powershell
+   git clone https://github.com/srp-david/orca-tomcat-plugin.git
+   orca plugin dev load .\orca-tomcat-plugin\plugin
+   orca plugin dev load .\orca-tomcat-plugin\plugin --approve <출력된 fingerprint>
+   ```
+   이후 업데이트는 저장소에서 `git pull`하면 Orca가 자동 재로드하며, 버전·권한이 바뀌어 재승인이 필요하면 `orca plugin dev reload .\orca-tomcat-plugin\plugin --approve <fingerprint>`를 실행합니다.
 2. **팀에서 받은 설정 넣기:**
    - 팀에서 받은 `context.xml`을 각 프로젝트(`erp-gg`, `erp-ggfac`, `erp-dcode`) **메인 checkout**의 `src/main/webapp/META-INF/context.xml`에 넣습니다. 개발 DB를 가리키는 파일이어야 합니다.
    - 운영 DB 접속을 프로젝트마다 적습니다. Tomcat 패널 **설정** 탭 위쪽에서 프로젝트를 고르고 "운영 DB 접속"을 펼쳐 `JNDI이름=host:port:SID|계정`을 한 줄에 하나씩 적은 뒤 비밀번호 칸에 비밀번호를 넣고 저장합니다([운영 DB 조회 모드](security-and-prod-mode.md#운영-db-조회-모드)). 팀에서 내보낸 설정 파일을 받았으면 **공유** 탭의 **가져오기**에 붙여넣어 운영 접속을 한 번에 넣고, 설정 탭에서 비밀번호만 입력하면 됩니다([설정 내보내기·가져오기](#설정-내보내기가져오기-공유-탭)). 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막는 기준이 됩니다(예전 개발 DB 허용 목록은 더 이상 쓰지 않습니다).
