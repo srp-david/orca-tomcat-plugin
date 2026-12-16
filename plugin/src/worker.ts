@@ -9,6 +9,7 @@ import { createActions, type Actions } from "./actions.ts";
 import { markProdFingerprintsUnpublished, prodAllowlistView, prodFingerprints, writeProdFingerprints } from "./db-lines.ts";
 import { createDbPreview, type DbPreview } from "./db-preview.ts";
 import { createMonitor, type Clock, type Monitor } from "./monitor.ts";
+import { createNoticeMemory } from "./notice-memory.ts";
 import { createPanelOpener, type OrcaResult } from "./open-panel.ts";
 import { PROD_FINGERPRINTS_FILE, TOOL_KEYS, type ErpType, type ToolKey } from "./contract.ts";
 import { maskDeep, maskText, NO_MASK, outputMaskValues, setDisplayMask, type MaskValues } from "./output-mask.ts";
@@ -246,6 +247,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
+  const notices = createNoticeMemory(orca.storage, log);
   const store = createSettingsStore({
     orca,
     now: () => clock.now(),
@@ -324,7 +326,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     now: () => clock.now(),
     timers: clock,
     prodDatabases: (project) => settings.projects[project].prodDatabases,
-    prodBlocked: (project) => settings.projects[project].prodSecrets.blocked,
+    prodBlocked: (project) => settings.projects[project].prodSecrets.blocked?.message ?? null,
     contextResources: (workspaceKey) => preview.resourcesOf(workspaceKey),
     recheck: (workspace) => preview.recheck(workspace),
     knownHosts: () => currentMask.hosts,
@@ -408,6 +410,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       handle("runner.armSettings", (input, { panel }) => store.arm(input, panel.id)),
       handle("runner.saveSettings", (input, { panel }) => store.save(input, panel.id)),
       handle("runner.importSettings", (input, { panel }) => store.importSettings(input, panel.id)),
+      handle("runner.hideNotices", (input) => notices.hide(input)),
       handle("runner.visibility", ({ visible }, { panel }) => {
         monitor.setVisible(panel.id, visible === true);
         return null;

@@ -25,6 +25,7 @@ import {
   Text,
   Textarea,
   atom,
+  derived,
   host,
   plugin,
   read,
@@ -39,7 +40,10 @@ import {
 import {
   controlOf,
   formatBytes,
+  HIDE_REQUEST_LIMIT,
   isActive,
+  noticeKey,
+  textHash,
   openableUrlOf,
   type ActionNotice,
   type ActionReply,
@@ -51,6 +55,7 @@ import {
   type EnvironmentView,
   type InstanceCore,
   type InstanceSummary,
+  type NoticeId,
   type PendingAction,
   type ProdAllowlistView,
   type ProdSecretsView,
@@ -115,25 +120,37 @@ type TabKey = (typeof TABS)[number];
 const tab = atom<string>("runnerTab", "run", { persist: "plugin" });
 
 /**
- * 설정·공유 탭의 정보성 안내(조작 결과·문제 상태와 상관없이 늘 보이는 설명). 닫거나 처음 보인 뒤 7일이 지나면 숨긴다.
- * 기억 값(플러그인 저장소)의 열쇠는 안내 이름과 글의 해시라, 글이 바뀌면 다시 보인다. 설정 값은 넣지 않는다.
- * 지금 탭과 펼친 구역에서 실제로 그리는 안내만 7일을 센다.
+ * 상태가 이어지는 동안 계속 그려지는 비차단 안내만 둔다.
+ * 기동·저장을 막는 오류, 운영 DB 실행 중 표시, 두 단계 확인 상자, 실패 결과는 넣지 않는다.
  */
+const NOTICES: Record<NoticeId, string> = {
+  sameValues: "설정 값 설명 닫기",
+  prodPurpose: "운영 DB 접속 설명 닫기",
+  transfer: "내보내기·가져오기 설명 닫기",
+  dbWarnings: "DB 설정 경고 닫기",
+  portWarnings: "HTTP 포트 대역 경고 닫기",
+  prodBlocked: "운영 DB 기동 불가 안내 닫기",
+  workspacesError: "작업공간 목록 오류 닫기",
+  workspacesTruncated: "작업공간 목록 잘림 경고 닫기",
+  cleanup: "정리 대상 안내 닫기",
+  readError: "상태 확인 실패 경고 닫기",
+  prodListEmpty: "운영 DB 차단 불가 경고 닫기",
+  portOverlap: "HTTP 포트 대역 겹침 경고 닫기",
+  restoredImport: "가져오기 미리보기 안내 닫기",
+};
+type StateNotice = { id: NoticeId; key: string; text: string };
+
 const TIPS = {
-  sameValues: { close: "설정 값 설명 닫기", text: "Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다." },
-  prodPurpose: {
-    close: "운영 DB 접속 설명 닫기",
-    text: "운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.",
-  },
-  transfer: {
-    close: "내보내기·가져오기 설명 닫기",
-    text: "팀원에게 프로젝트별 운영 DB 접속(JNDI 이름·호스트·포트·SID·계정)을 나눠 줍니다. 운영 비밀번호와 실행 경로는 넣지 않습니다.",
-  },
+  sameValues: "Orca 설정의 Tomcat Runner 플러그인 설정과 같은 값입니다. 저장은 고른 프로젝트 몫만 합니다.",
+  prodPurpose:
+    "운영 데이터 조회 확인용입니다. 여기 적은 운영 DB는 모든 프로젝트의 개발 기동에서 막고, 운영 기동은 실행 탭의 두 단계 확인으로만 합니다. 작업트리 context.xml은 고치지 않습니다.",
+  transfer: "팀원에게 프로젝트별 운영 DB 접속(JNDI 이름·호스트·포트·SID·계정)을 나눠 줍니다. 운영 비밀번호와 실행 경로는 넣지 않습니다.",
 } as const;
 type TipId = keyof typeof TIPS;
-const TIP_DAYS_MS = 7 * 24 * 60 * 60 * 1_000;
-type TipMemory = Record<string, { firstSeen: number; dismissed?: true }>;
-const tipMemory = atom<TipMemory>("settingsTips", {}, { persist: "storage" });
+
+const NOTICE_MS = 10_000;
+const hiddenNotices: ReadonlyAtom<Record<string, JsonValue>> = atom<Record<string, JsonValue>>("settingsTips", {}, { persist: "storage" });
+const hiddenUntilClosed = atom<Record<string, true>>({});
 
 /**
  * 설정 탭의 프로젝트별 편집 상태. baseline은 마지막으로 읽은 설정(운영 설정 글은 비밀번호를 지운 것), draft는 고치는 중인 값,
@@ -153,6 +170,7 @@ const fieldErrors = atom<Partial<Record<Project, Partial<Record<SettingsField, s
 const loadError = atom<string | null>(null);
 const saveError = atom<string | null>(null);
 const saveNotice = atom<string | null>(null);
+let saveNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 const saving = atom(false);
 /** 설정 탭 구역을 사람이 펼치거나 접은 기록(`프로젝트:구역`). 없으면 문제가 있을 때만 펼친다. */
 const sectionOpen = atom<Record<string, boolean>>({});
@@ -182,7 +200,9 @@ let transferTimer: ReturnType<typeof setTimeout> | undefined;
 const TRANSFER_NOTICE_MS = 10_000;
 
 let visible: ReadonlyAtom<boolean>;
+let panelSignal = new AbortController().signal;
 let visibility = createVisibilityReporter();
+let hideTimers = createHideTimers();
 let disarmTimer: ReturnType<typeof setTimeout> | undefined;
 
 function cancelDisarm(): void {
@@ -316,9 +336,47 @@ function createVisibilityReporter(): VisibilityReporter {
   };
 }
 
+type DrawnPlace = Exclude<TabKey, "run"> | `run:${string}`;
+const drawnPlace = (current: TabKey, state: RunnerSnapshot | null): DrawnPlace =>
+  current === "run" ? `run:${state?.selected?.workspaceKey ?? ""}` : current;
+
+/** Orca 패널 API에는 렌더 밖의 효과·구독이 없어, 패널을 그릴 때 지금 화면에 보이는 열쇠에 맞춘다. */
+function createHideTimers(): { track(notices: readonly StateNotice[], countFrom: DrawnPlace): void; close(): void } {
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  let closed = false;
+  return {
+    track(notices, countFrom) {
+      if (closed) return;
+      const drawn = new Map(notices.map(({ key }) => [`${countFrom}\n${key}`, key]));
+      for (const [id, timer] of timers) {
+        if (drawn.has(id)) continue;
+        clearTimeout(timer);
+        timers.delete(id);
+      }
+      for (const [id, key] of drawn) {
+        if (timers.has(id)) continue;
+        timers.set(
+          id,
+          setTimeout(() => {
+            timers.delete(id);
+            hideNotices([key]);
+          }, NOTICE_MS),
+        );
+      }
+    },
+    close() {
+      closed = true;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    },
+  };
+}
+
 export function setup(ctx: PanelContext): () => void {
   visible = ctx.visible;
+  panelSignal = ctx.signal;
   visibility = createVisibilityReporter();
+  hideTimers = createHideTimers();
   lastProdProblem = {};
   lastPathProblem = {};
   lastPortProblem = {};
@@ -358,7 +416,11 @@ export function setup(ctx: PanelContext): () => void {
     cancelDisarm();
     clearTimeout(saveTimer);
     clearTimeout(transferTimer);
+    clearTimeout(saveNoticeTimer);
+    hideTimers.close();
     awaitingToken = null;
+    awaitingArm = null;
+    awaitingRemove = null;
     visibility.close();
   };
 }
@@ -378,9 +440,10 @@ function shownValues(values: Record<string, JsonValue>, project: Project): Setti
 /** 설정을 다시 읽는다. 고치는 중이 아닌 칸은 새 값으로 바꾸고, 고치는 칸은 입력을 그대로 둔다. 응답 순서가 뒤바뀌어도 최신 요청만 반영한다. */
 async function loadSettings(): Promise<void> {
   const seq = (settingsLoadSeq += 1);
+  const open = requestingPanelOpen();
   try {
     const values = await settings.get();
-    if (seq !== settingsLoadSeq) return;
+    if (!open() || seq !== settingsLoadSeq) return;
     const before = read(forms);
     const next = Object.fromEntries(
       PROJECTS.map((project) => {
@@ -397,10 +460,9 @@ async function loadSettings(): Promise<void> {
     set(loadError, null);
     const currentState = read(snapshot);
     if (currentState !== null) syncAutoOpen(currentState);
-    keepCurrentTipsSeen();
     if (read(openedImport) === null) restoreImport();
   } catch (error) {
-    if (seq !== settingsLoadSeq) return;
+    if (!open() || seq !== settingsLoadSeq) return;
     set(loadError, `설정을 읽지 못했습니다: ${messageOf(error)}`);
   }
 }
@@ -432,7 +494,13 @@ function updateForm(project: Project, change: (form: ProjectForm) => ProjectForm
   const all = read(forms);
   if (all === null) return;
   set(forms, { ...all, [project]: change(all[project]) });
-  set(saveNotice, null);
+  notifySaved(null);
+}
+
+function notifySaved(message: string | null): void {
+  clearTimeout(saveNoticeTimer);
+  set(saveNotice, message);
+  if (message !== null) saveNoticeTimer = setTimeout(() => set(saveNotice, null), NOTICE_MS);
 }
 
 function editSetting(project: Project, key: EditableKey, value: string): void {
@@ -505,7 +573,7 @@ async function saveSettings(project: Project): Promise<void> {
   if (form === undefined || read(saving)) return;
   setFieldErrors(project, {});
   set(saveError, null);
-  set(saveNotice, null);
+  notifySaved(null);
   set(saving, true);
   const payload = { project, ...changedSettings(form), passwords: passwordChanges(form), prodView: form.draft.prodDatabases };
   await armSettings(
@@ -518,32 +586,35 @@ async function saveSettings(project: Project): Promise<void> {
   );
 }
 
+function requestingPanelOpen(): () => boolean {
+  const signal = panelSignal;
+  return () => !signal.aborted;
+}
+
 async function submitSettings(token: string, payload: Omit<SettingsSave, "token">): Promise<void> {
   const { project } = payload;
+  const open = requestingPanelOpen();
   try {
     const reply: SettingsReply = await plugin.request("runner.saveSettings", { token, ...payload });
+    if (!open()) return;
     if (reply.ok) {
       updateForm(project, (form) => ({ ...form, bases: {}, passwords: {} }));
       await loadSettings();
-      set(saveNotice, `${project} 설정을 저장했습니다. 바뀐 설정으로 점검을 다시 돌립니다.`);
+      if (open()) notifySaved(`${project} 설정을 저장했습니다. 바뀐 설정으로 점검을 다시 돌립니다.`);
     } else {
       setFieldErrors(project, reply.fields ?? {});
       set(saveError, reply.message);
     }
   } catch (error) {
-    set(saveError, messageOf(error));
+    if (open()) set(saveError, messageOf(error));
   } finally {
-    set(saving, false);
+    if (open()) set(saving, false);
   }
 }
 
 export function tipKey(id: string, text: string): string {
-  let hash = 0x811c9dc5;
-  for (const char of text) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193) >>> 0;
-  return `${id}:${hash.toString(16).padStart(8, "0")}`;
+  return `${id}:${textHash(text)}`;
 }
-
-const keyOfTip = (id: TipId) => tipKey(id, TIPS[id].text);
 
 function prodProblemSignature(state: RunnerSnapshot, project: Project): string | null {
   const list = state.prodAllowlist[project];
@@ -560,7 +631,7 @@ function prodProblemSignature(state: RunnerSnapshot, project: Project): string |
       })
       .filter(Boolean)
       .join("\n");
-    return tipKey("prod", `blocked:${secrets.blocked}\n${missing}`);
+    return tipKey("prod", `blocked:${secrets.blocked.message}\n${missing}`);
   }
   return null;
 }
@@ -618,7 +689,6 @@ function syncAutoOpen(state: RunnerSnapshot): void {
 function applySnapshot(next: RunnerSnapshot): void {
   set(snapshot, next);
   syncAutoOpen(next);
-  keepCurrentTipsSeen();
 }
 
 function hasProdFieldErrors(project: Project): boolean {
@@ -630,44 +700,129 @@ function isProdSectionOpen(state: RunnerSnapshot, project: Project): boolean {
   return isOpen(project, "prod", problemsOf(state, project).prod);
 }
 
-function drawableTips(): TipId[] {
+function isPortSectionOpen(state: RunnerSnapshot, project: Project): boolean {
+  const saved = read(forms)?.[project].baseline.httpPortRange ?? "";
+  const problem = !parseHttpPortRange(saved).ok || (state.selected?.erpType === project && state.selected.dbPreflight.portIssue === true);
+  return isOpen(project, "ports", problem);
+}
+
+function draftPortOverlap(all: Record<Project, ProjectForm>, project: Project): string | null {
+  const ranges = Object.fromEntries(PROJECTS.map((entry) => [entry, entry === project ? all[entry].draft.httpPortRange : all[entry].baseline.httpPortRange]));
+  return portOverlapWarningText(overlappingHttpPortProjects(project, ranges as Record<Project, string>));
+}
+
+function notice(id: NoticeId, text: string, { project, keyText = text }: { project?: Project; keyText?: string } = {}): StateNotice {
+  return { id, key: noticeKey(id, project, keyText), text };
+}
+
+const tip = (id: TipId): StateNotice => notice(id, TIPS[id]);
+
+const TRUNCATED = "작업공간 목록이 잘려 일부 작업트리가 빠졌을 수 있습니다.";
+
+function missingPasswords(state: RunnerSnapshot, project: Project): StateNotice[] {
+  const { blocked } = state.prodSecrets[project];
+  return blocked?.cause === "missing-passwords" ? [notice("prodBlocked", blocked.message, { project })] : [];
+}
+
+function runNotices(state: RunnerSnapshot): StateNotice[] {
+  const { selected } = state;
+  const list = [
+    ...(state.workspacesError === null ? [] : [notice("workspacesError", state.workspacesError)]),
+    ...(state.workspacesTruncated ? [notice("workspacesTruncated", TRUNCATED)] : []),
+  ];
+  if (selected === null) return list;
+  const project = selected.erpType;
+  const { warnings, portWarnings = [] } = selected.dbPreflight;
+  return [
+    ...list,
+    ...warnings.map((line) => notice("dbWarnings", line, { project })),
+    ...portWarnings.map((line) => notice("portWarnings", line, { project })),
+    ...(prodReady(state.prodAllowlist[project]) ? missingPasswords(state, project) : []),
+  ];
+}
+
+function instanceNotices({ cleanup, readError }: RunnerSnapshot): StateNotice[] {
+  return [
+    ...(cleanup.count === 0 ? [] : [notice("cleanup", cleanupTitle(cleanup), { keyText: String(cleanup.count) })]),
+    ...(readError === null ? [] : [notice("readError", `${readError} 확인되지 않은 인스턴스는 마지막 상태로 보입니다.`)]),
+  ];
+}
+
+const PROD_LIST_EMPTY =
+  "어느 프로젝트에도 운영 DB 접속이 없어, 작업트리 DB 설정이 운영 DB를 가리켜도 알아보지 못합니다. 패널에서 누른 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 막습니다. 아래 운영 DB 접속을 적으세요.";
+const RESTORED_IMPORT = "미리보기 확인과 저장·취소는 공유 탭에서 합니다.";
+
+function settingsNotices(state: RunnerSnapshot): StateNotice[] {
+  const project = projectShown(state);
+  const all = read(forms);
+  const opened = read(openedImport);
+  const notices = [
+    tip("sameValues"),
+    ...(opened === null ? [] : [notice("restoredImport", RESTORED_IMPORT, { keyText: opened.text })]),
+    ...(state.dbGuard.prodListEmpty ? [notice("prodListEmpty", PROD_LIST_EMPTY)] : []),
+  ];
+  if (all === null) return notices;
+  if (isProdSectionOpen(state, project)) {
+    notices.push(tip("prodPurpose"), ...(state.prodAllowlist[project] === null ? [] : missingPasswords(state, project)));
+  }
+  const overlap = isPortSectionOpen(state, project) ? draftPortOverlap(all, project) : null;
+  return overlap === null ? notices : [...notices, notice("portOverlap", overlap, { project })];
+}
+
+const drawnNotices = derived((): StateNotice[] => {
   const state = read(snapshot);
   if (state === null) return [];
+  const stored = read(hiddenNotices);
+  const here = read(hiddenUntilClosed);
   const current = tabOf(read(tab));
-  if (current === "share") return ["transfer"];
-  if (current !== "settings") return [];
-  return read(forms) !== null && isProdSectionOpen(state, projectShown(state)) ? ["sameValues", "prodPurpose"] : ["sameValues"];
+  const notices = { run: runNotices, instances: instanceNotices, settings: settingsNotices, share: () => [tip("transfer")] }[current](state);
+  return notices.filter(({ key }) => !Object.hasOwn(stored, key) && !Object.hasOwn(here, key));
+});
+
+const shownNotices = (id: NoticeId): StateNotice[] => read(drawnNotices).filter((entry) => entry.id === id);
+
+const keepHiddenUntilClosed = (): void => undefined;
+
+function hideNotices(keys: readonly string[]): void {
+  set(hiddenUntilClosed, { ...read(hiddenUntilClosed), ...Object.fromEntries(keys.map((key) => [key, true] as const)) });
+  for (let start = 0; start < keys.length; start += HIDE_REQUEST_LIMIT) {
+    plugin.request("runner.hideNotices", { keys: keys.slice(start, start + HIDE_REQUEST_LIMIT) }).catch(keepHiddenUntilClosed);
+  }
 }
 
-function keepCurrentTipsSeen(): void {
-  const drawable = drawableTips();
-  const before = read(tipMemory);
-  const now = Date.now();
-  const next = Object.fromEntries(
-    (Object.keys(TIPS) as TipId[]).flatMap((id) => {
-      const seen = before[keyOfTip(id)] ?? (drawable.includes(id) ? { firstSeen: now } : undefined);
-      return seen === undefined ? [] : [[keyOfTip(id), seen]];
-    }),
+function CloseNotices({ id, notices }: { id: NoticeId; notices: readonly StateNotice[] }) {
+  return <IconButton icon="close" label={NOTICES[id]} size="xs" variant="ghost" onPress={() => hideNotices(notices.map(({ key }) => key))} />;
+}
+
+function NoticeLines({ id, title, children }: { id: NoticeId; title?: string; children?: OrcaNode }) {
+  const notices = shownNotices(id);
+  if (notices.length === 0) return null;
+  return (
+    <Callout tone="warning" title={title}>
+      <Row gap="xs" align="start" justify="between">
+        <Stack gap="xs">
+          {notices.map(({ key, text }) => (
+            <Text key={key} size="sm">
+              {text}
+            </Text>
+          ))}
+          {children}
+        </Stack>
+        <CloseNotices id={id} notices={notices} />
+      </Row>
+    </Callout>
   );
-  if (JSON.stringify(next) !== JSON.stringify(before)) set(tipMemory, next);
-}
-
-function dismissTip(id: TipId): void {
-  const key = keyOfTip(id);
-  const before = read(tipMemory);
-  set(tipMemory, { ...before, [key]: { firstSeen: before[key]?.firstSeen ?? Date.now(), dismissed: true } });
 }
 
 function Tip({ id }: { id: TipId }) {
-  if (!drawableTips().includes(id)) return null;
-  const seen = read(tipMemory)[keyOfTip(id)];
-  if (seen !== undefined && (seen.dismissed === true || Date.now() - seen.firstSeen >= TIP_DAYS_MS)) return null;
+  const notices = shownNotices(id);
+  if (notices.length === 0) return null;
   return (
     <Row gap="xs" align="start" justify="between">
       <Text muted size="xs">
-        {TIPS[id].text}
+        {TIPS[id]}
       </Text>
-      <IconButton icon="close" label={TIPS[id].close} size="xs" variant="ghost" onPress={() => dismissTip(id)} />
+      <CloseNotices id={id} notices={notices} />
     </Row>
   );
 }
@@ -675,7 +830,6 @@ function Tip({ id }: { id: TipId }) {
 function showTab(value: TabKey): void {
   set(tab, value);
   if (value === "share") set(restoredImportError, false);
-  keepCurrentTipsSeen();
 }
 
 function notifyTransfer(notice: TransferNotice | null): void {
@@ -704,15 +858,17 @@ async function exportSettings(scope: ExportScope): Promise<void> {
   const { json, notes } = content;
   if (json === null) return notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: notes });
   const suggestedName = `tomcat-runner-settings-${scope}.json`;
+  const open = requestingPanelOpen();
   try {
     const { status } = await host.call("files.saveAs", { suggestedName, mimeType: "application/json", data: json });
+    if (!open()) return;
     notifyTransfer(
       status === "saved"
         ? { tone: "success", title: "설정을 내보냈습니다", lines: [`제안한 파일 이름 ${suggestedName}(으)로 저장했습니다. 저장 위치는 저장 창에서 고른 곳입니다.`, ...notes] }
         : { tone: "neutral", title: "내보내기 취소", lines: ["내보내기를 취소했습니다. 파일을 만들지 않았습니다."] },
     );
   } catch (error) {
-    notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [messageOf(error)] });
+    if (open()) notifyTransfer({ tone: "danger", title: "내보내지 못했습니다", lines: [messageOf(error)] });
   }
 }
 
@@ -786,11 +942,14 @@ async function confirmImport(shown: Project): Promise<void> {
 
 async function submitImport(token: string, pending: OpenedImport, shown: Project): Promise<void> {
   const projects = PROJECTS.filter((project) => pending.base[project] !== undefined);
+  const open = requestingPanelOpen();
   try {
     const reply = await plugin.request("runner.importSettings", { token, text: pending.text, base: pending.base });
+    if (!open()) return;
     closeImport();
     if (!reply.ok && reply.code === "SETTINGS_RELOAD_FAILED") {
       await loadSettings();
+      if (!open()) return;
       notifyTransfer({ tone: "danger", title: "저장했지만 운영 DB 차단 기준을 맞추지 못했을 수 있습니다", lines: [reply.message] });
       return;
     }
@@ -800,6 +959,7 @@ async function submitImport(token: string, pending: OpenedImport, shown: Project
       return;
     }
     await loadSettings();
+    if (!open()) return;
     if (!projects.includes(shown)) selectProject(projects[0] ?? shown);
     notifyTransfer({
       tone: "success",
@@ -807,54 +967,63 @@ async function submitImport(token: string, pending: OpenedImport, shown: Project
       lines: [`${projects.join(", ")} 운영 DB 접속을 파일의 목록으로 바꿨습니다.`, "운영 비밀번호는 각자 설정 탭에서 입력하세요. 비밀번호가 없는 운영 접속은 설정 탭의 비밀번호 칸에 없음으로 보입니다."],
     });
   } catch (error) {
+    if (!open()) return;
     closeImport();
     set(importText, pending.text);
     notifyTransfer(importFailed(messageOf(error)));
   } finally {
-    set(saving, false);
+    if (open()) set(saving, false);
   }
 }
 
 async function load(name: "runner.snapshot" | "runner.refresh", input?: { opened: boolean }): Promise<void> {
+  const open = requestingPanelOpen();
   try {
-    applySnapshot(name === "runner.snapshot" ? await plugin.request(name, input) : await plugin.request(name));
+    const next = name === "runner.snapshot" ? await plugin.request(name, input) : await plugin.request(name);
+    if (!open()) return;
+    applySnapshot(next);
     set(failure, null);
   } catch (error) {
-    set(failure, messageOf(error));
+    if (open()) set(failure, messageOf(error));
   }
 }
 
 async function send(request: () => Promise<ActionReply>, from: Origin = "card"): Promise<void> {
   set(sending, true);
   set(failure, null);
+  const open = requestingPanelOpen();
   try {
     const reply = await request();
+    if (!open()) return;
     if (!reply.ok) set(failure, reply.message);
     else if (from === "list") set(listActions, [...read(listActions).slice(-19), reply.actionId]);
   } catch (error) {
-    set(failure, messageOf(error));
+    if (open()) set(failure, messageOf(error));
   } finally {
-    set(sending, false);
+    if (open()) set(sending, false);
   }
 }
 
 async function choose(workspaceKey: string): Promise<void> {
   if (workspaceKey === read(snapshot)?.selected?.workspaceKey) return;
   set(failure, null);
+  const open = requestingPanelOpen();
   try {
     const reply = await plugin.request("runner.selectWorkspace", { workspaceKey });
+    if (!open()) return;
     if (!("ok" in reply)) applySnapshot(reply);
     else if (!reply.ok) set(failure, reply.message);
   } catch (error) {
-    set(failure, messageOf(error));
+    if (open()) set(failure, messageOf(error));
   }
 }
 
 async function openUrl(url: string): Promise<void> {
+  const open = requestingPanelOpen();
   try {
     await host.call("shell.openExternal", { url });
   } catch (error) {
-    set(failure, messageOf(error));
+    if (open()) set(failure, messageOf(error));
   }
 }
 
@@ -914,6 +1083,7 @@ function OpenButton({ instance, from }: { instance: InstanceCore; from: Origin }
 
 async function armProd(workspaceKey: string, kind: "start" | "restart", instanceUuid?: string): Promise<void> {
   set(failure, null);
+  const open = requestingPanelOpen();
   try {
     set(armedProd, null);
     const requestId = `arm-${Date.now().toString(36)}-${(armCounter += 1)}`;
@@ -924,12 +1094,13 @@ async function armProd(workspaceKey: string, kind: "start" | "restart", instance
       kind,
       ...(instanceUuid === undefined ? {} : { instanceUuid }),
     });
+    if (!open()) return;
     if (!reply.ok) {
       if (awaitingArm === requestId) awaitingArm = null;
       set(failure, reply.message);
     }
   } catch (error) {
-    set(failure, messageOf(error));
+    if (open()) set(failure, messageOf(error));
   }
 }
 
@@ -1003,7 +1174,7 @@ function ProdControls({ workspace, state, busy }: CardProps) {
   const secrets = state.prodSecrets[project];
   const control = controlOf(instance, busy);
   const disabled = read(sending);
-  const tooltip = secrets.blocked ?? undefined;
+  const tooltip = secrets.blocked?.message;
   if (control === "busy" || control === "unverified") return null;
   const starting = control === "start" || instance === null;
   const showStart = prodReady(list) && starting;
@@ -1138,11 +1309,12 @@ function Details({ instance }: { instance: CardInstance }) {
 }
 
 async function dismissNotice(actionId: string): Promise<void> {
+  const open = requestingPanelOpen();
   try {
     const reply = await plugin.request("runner.dismissNotice", { actionId });
-    if (!("ok" in reply)) applySnapshot(reply);
+    if (open() && !("ok" in reply)) applySnapshot(reply);
   } catch (error) {
-    set(failure, messageOf(error));
+    if (open()) set(failure, messageOf(error));
   }
 }
 
@@ -1240,29 +1412,10 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
           </Stack>
         </Callout>
       )}
-      {preflight.warnings.length === 0 ? null : (
-        <Callout tone="warning" title="DB 설정 경고">
-          <Stack gap="xs">
-            {preflight.warnings.map((warning) => (
-              <Text key={warning} size="sm">
-                {warning}
-              </Text>
-            ))}
-          </Stack>
-        </Callout>
-      )}
-      {(preflight.portWarnings?.length ?? 0) === 0 ? null : (
-        <Callout tone="warning" title="HTTP 포트 대역 경고">
-          <Stack gap="xs">
-            {preflight.portWarnings!.map((warning) => (
-              <Text key={warning} size="sm">
-                {warning}
-              </Text>
-            ))}
-            <SettingsButton project={project} focus="ports" />
-          </Stack>
-        </Callout>
-      )}
+      <NoticeLines id="dbWarnings" title="DB 설정 경고" />
+      <NoticeLines id="portWarnings" title="HTTP 포트 대역 경고">
+        <SettingsButton project={project} focus="ports" />
+      </NoticeLines>
       {list !== null && list.error !== null ? (
         <Callout tone="warning" title={`${project} 운영 DB 접속 형식이 틀렸습니다`}>
           <Stack gap="xs">
@@ -1270,10 +1423,14 @@ function Problems({ workspace, state }: { workspace: SelectedWorkspace; state: R
             <SettingsButton project={project} focus="prod" />
           </Stack>
         </Callout>
+      ) : prodReady(list) && secrets.blocked?.cause === "missing-passwords" ? (
+        <NoticeLines id="prodBlocked" title={`${project} 운영 DB로 기동할 수 없습니다`}>
+          <SettingsButton project={project} focus="prod" />
+        </NoticeLines>
       ) : prodReady(list) && secrets.blocked !== null ? (
         <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
           <Stack gap="xs">
-            <Text size="sm">{secrets.blocked}</Text>
+            <Text size="sm">{secrets.blocked.message}</Text>
             <SettingsButton project={project} focus="prod" />
           </Stack>
         </Callout>
@@ -1418,19 +1575,11 @@ function PickerNotes({ state }: { state: RunnerSnapshot }) {
   );
 }
 
-function ListWarnings({ state }: { state: RunnerSnapshot }) {
+function ListWarnings() {
   return (
     <>
-      {state.workspacesError === null ? null : (
-        <Callout tone="warning">
-          <Text size="sm">{state.workspacesError}</Text>
-        </Callout>
-      )}
-      {state.workspacesTruncated ? (
-        <Callout tone="warning">
-          <Text size="sm">작업공간 목록이 잘려 일부 작업트리가 빠졌을 수 있습니다.</Text>
-        </Callout>
-      ) : null}
+      <NoticeLines id="workspacesError" />
+      <NoticeLines id="workspacesTruncated" />
     </>
   );
 }
@@ -1448,7 +1597,7 @@ function Current({ state }: { state: RunnerSnapshot }): OrcaNode {
           <Row justify="end">
             <RefreshButton />
           </Row>
-          <ListWarnings state={state} />
+          <ListWarnings />
           <EmptyState icon="rocket" title="열려 있는 로컬 ERP 작업트리가 없습니다" description={whyEmpty(state)} />
         </>
       ) : (
@@ -1458,7 +1607,7 @@ function Current({ state }: { state: RunnerSnapshot }): OrcaNode {
             <RefreshButton />
           </Row>
           <PickerNotes state={state} />
-          <ListWarnings state={state} />
+          <ListWarnings />
           <ErpCard workspace={selected} state={state} />
         </>
       )}
@@ -1477,13 +1626,16 @@ async function armRemove(instance: InstanceSummary): Promise<void> {
   disarm();
   const requestId = `remove-${Date.now().toString(36)}-${(armCounter += 1)}`;
   awaitingRemove = requestId;
+  const open = requestingPanelOpen();
   try {
     const reply = await plugin.request("runner.armRemove", { ...targetOf(instance), requestId });
+    if (!open()) return;
     if (!reply.ok) {
       if (awaitingRemove === requestId) awaitingRemove = null;
       set(failure, reply.message);
     }
   } catch (error) {
+    if (!open()) return;
     if (awaitingRemove === requestId) awaitingRemove = null;
     set(failure, messageOf(error));
   }
@@ -1569,10 +1721,7 @@ function RemoveConfirm({ instances }: { instances: InstanceSummary[] }) {
   );
 }
 
-/** 제목 아래의 정리 대상 합계. 행을 자르기 전 전체에서 센 값이다. */
-function CleanupSummary({ cleanup }: { cleanup: CleanupTotals }) {
-  if (cleanup.count === 0) return null;
-  const { count, bytes, measuring, unknown } = cleanup;
+function cleanupTitle({ count, bytes, measuring, unknown }: CleanupTotals): string {
   const excluded = [...(measuring === 0 ? [] : [`확인 중 ${measuring}개`]), ...(unknown === 0 ? [] : [`확인 불가 ${unknown}개`])];
   const size =
     measuring + unknown === count
@@ -1580,16 +1729,25 @@ function CleanupSummary({ cleanup }: { cleanup: CleanupTotals }) {
         ? "용량 확인 중"
         : "용량 확인 불가"
       : `${formatBytes(bytes)}${excluded.length === 0 ? "" : ` (${excluded.join("·")} 제외)`}`;
+  return `정리 대상 ${count}개 · ${size}`;
+}
+
+function CleanupSummary() {
+  const notices = shownNotices("cleanup");
+  if (notices.length === 0) return null;
   return (
-    <Callout tone="neutral" title={`정리 대상 ${cleanup.count}개 · ${size}`}>
-      <Text size="sm">작업트리가 지워지고 중지된 인스턴스입니다. 아래 줄의 정리 버튼으로 하나씩 지웁니다.</Text>
+    <Callout tone="neutral" title={notices[0]!.text}>
+      <Row gap="xs" align="start" justify="between">
+        <Text size="sm">작업트리가 지워지고 중지된 인스턴스입니다. 아래 줄의 정리 버튼으로 하나씩 지웁니다.</Text>
+        <CloseNotices id="cleanup" notices={notices} />
+      </Row>
     </Callout>
   );
 }
 
 /** 인스턴스 탭. 제목 → 정리 합계 → 이 탭에서 누른 명령의 결과 → 프로젝트별 묶음(실제 erpType 기준) 순서다. */
 function Instances({ state }: { state: RunnerSnapshot }) {
-  const { instances, pending, notices, invalidStates, readError, totals } = state;
+  const { instances, pending, notices, invalidStates, totals } = state;
   const omitted = totals.instances - instances.length;
   const mine = new Set(read(listActions));
   return (
@@ -1598,12 +1756,8 @@ function Instances({ state }: { state: RunnerSnapshot }) {
         <Heading level={3}>{`인스턴스 ${totals.instances} · 실행 중 ${totals.active}`}</Heading>
         <RefreshButton />
       </Row>
-      <CleanupSummary cleanup={state.cleanup} />
-      {readError === null ? null : (
-        <Callout tone="warning" title="상태를 확인하지 못함">
-          <Text size="sm">{`${readError} 확인되지 않은 인스턴스는 마지막 상태로 보입니다.`}</Text>
-        </Callout>
-      )}
+      <CleanupSummary />
+      <NoticeLines id="readError" title="상태를 확인하지 못함" />
       {notices
         .filter((notice) => mine.has(notice.actionId))
         .map((notice) => (
@@ -1781,23 +1935,10 @@ function toggle(project: Project, section: string, open: boolean): void {
   const key = `${project}:${section}`;
   if (read(sectionOpen)[key] === open) return;
   set(sectionOpen, { ...read(sectionOpen), [key]: open });
-  keepCurrentTipsSeen();
 }
 
 function selectProject(project: Project): void {
   set(chosenProject, project);
-  keepCurrentTipsSeen();
-}
-
-function DbGuardNotice({ state }: { state: RunnerSnapshot }) {
-  if (!state.dbGuard.prodListEmpty) return null;
-  return (
-    <Callout tone="warning" title="운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다">
-      <Text size="sm">
-        어느 프로젝트에도 운영 DB 접속이 없어, 작업트리 DB 설정이 운영 DB를 가리켜도 알아보지 못합니다. 패널에서 누른 기동은 경고 후 띄우고, 에이전트·CLI 직접 실행은 막습니다. 아래 운영 DB 접속을 적으세요.
-      </Text>
-    </Callout>
-  );
 }
 
 function LegacyNotice({ state }: { state: RunnerSnapshot }) {
@@ -1860,10 +2001,7 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
   const rawPortsSaved = Object.fromEntries(
     PROJECTS.map((entry) => [entry, all[entry].baseline.httpPortRange]),
   ) as Record<Project, string>;
-  const rawPortsDraft = { ...rawPortsSaved, [project]: draft.httpPortRange } as Record<Project, string>;
   const savedPortOverlaps = overlappingHttpPortProjects(project, rawPortsSaved);
-  const portOverlaps = overlappingHttpPortProjects(project, rawPortsDraft);
-  const portOverlapNotice = portOverlapWarningText(portOverlaps);
   const portFieldError = errors.httpPortRange ?? (portEdited && !parsedDraftPort.ok ? parsedDraftPort.message : undefined);
   const portSummary = !parsedSavedPort.ok
     ? "형식 오류"
@@ -1876,8 +2014,7 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
     ...(portFieldError !== undefined ? ["오류 확인 필요"] : []),
     ...(portEdited ? ["고침 1"] : []),
   ].join(" · ");
-  const hasPortProblem = !parsedSavedPort.ok || (state.selected?.erpType === project && state.selected.dbPreflight.portIssue === true);
-  const portOpen = isOpen(project, "ports", hasPortProblem);
+  const portOpen = isPortSectionOpen(state, project);
   const problem = read(saveError);
   const notice = read(saveNotice);
   return (
@@ -1895,9 +2032,11 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
               <Text size="sm">{list.error}</Text>
             </Callout>
           ) : null}
-          {secrets.blocked === null || list === null ? null : (
+          {secrets.blocked === null || list === null ? null : secrets.blocked.cause === "missing-passwords" ? (
+            <NoticeLines id="prodBlocked" title={`${project} 운영 DB로 기동할 수 없습니다`} />
+          ) : (
             <Callout tone="warning" title={`${project} 운영 DB로 기동할 수 없습니다`}>
-              <Text size="sm">{secrets.blocked}</Text>
+              <Text size="sm">{secrets.blocked.message}</Text>
             </Callout>
           )}
           <Field
@@ -1982,11 +2121,7 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
               <Text size="sm">{parsedSavedPort.message}</Text>
             </Callout>
           )}
-          {portOverlapNotice === null ? null : (
-            <Callout tone="warning" title="다른 프로젝트 HTTP 포트 대역과 겹칩니다">
-              <Text size="sm">{portOverlapNotice}</Text>
-            </Callout>
-          )}
+          <NoticeLines id="portOverlap" title="다른 프로젝트 HTTP 포트 대역과 겹칩니다" />
           <Field
             label="HTTP 포트 대역"
             description={`비우면 기본 대역(${defaultPortText})을 씁니다. 1024~65535 단일 포트(예: 8082) 또는 시작-끝(예: ${defaultPortText}), shutdown(18500~18599)·JDWP(15005~15104) 제외.`}
@@ -2011,7 +2146,10 @@ function SettingsForm({ state, project }: { state: RunnerSnapshot; project: Proj
       )}
       {notice === null ? null : (
         <Callout tone="success">
-          <Text size="sm">{notice}</Text>
+          <Row gap="xs" align="center" justify="between">
+            <Text size="sm">{notice}</Text>
+            <IconButton icon="close" label="저장 안내 닫기" size="xs" variant="ghost" onPress={() => notifySaved(null)} />
+          </Row>
         </Callout>
       )}
       <Separator />
@@ -2200,16 +2338,13 @@ function SettingsTransfer({ state, shown }: { state: RunnerSnapshot; shown: Proj
 function RestoredImportBanner() {
   if (read(openedImport) !== null) {
     return (
-      <Callout tone="warning" title="가져오기 미리보기가 공유 탭에 열려 있습니다">
-        <Stack gap="xs">
-          <Text size="sm">미리보기 확인과 저장·취소는 공유 탭에서 합니다.</Text>
-          <Row>
-            <Button size="xs" variant="outline" onPress={() => showTab("share")}>
-              공유 탭 열기
-            </Button>
-          </Row>
-        </Stack>
-      </Callout>
+      <NoticeLines id="restoredImport" title="가져오기 미리보기가 공유 탭에 열려 있습니다">
+        <Row>
+          <Button size="xs" variant="outline" onPress={() => showTab("share")}>
+            공유 탭 열기
+          </Button>
+        </Row>
+      </NoticeLines>
     );
   }
   const notice = read(transferNotice);
@@ -2261,7 +2396,7 @@ function SettingsTab({ state }: { state: RunnerSnapshot }) {
       <Tip id="sameValues" />
       <RestoredImportBanner />
       <LegacyNotice state={state} />
-      <DbGuardNotice state={state} />
+      <NoticeLines id="prodListEmpty" title="운영 DB 접속이 비어 있어 운영 DB 차단을 할 수 없습니다" />
       <SettingsForm state={state} project={project} />
     </Stack>
   );
@@ -2287,8 +2422,12 @@ function ShareTab({ state }: { state: RunnerSnapshot }) {
 const tabOf = (value: string): TabKey => ((TABS as readonly string[]).includes(value) ? (value as TabKey) : "run");
 
 export default function Panel() {
-  visibility.want(read(visible));
+  const seen = read(visible);
+  const drawn = read(drawnNotices);
+  visibility.want(seen);
   const state = read(snapshot);
+  const current = tabOf(read(tab));
+  hideTimers.track(seen ? drawn : [], drawnPlace(current, state));
   const problem = read(failure);
   return (
     <Stack gap="md">

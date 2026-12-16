@@ -1,4 +1,4 @@
-import type { ErpType, ErrorInfo, InstancePorts, InstanceStatus, Phase } from "./contract.ts";
+import { ERP_TYPES, type ErpType, type ErrorInfo, type InstancePorts, type InstanceStatus, type Phase } from "./contract.ts";
 import type { EditableKey, SettingsField, SettingsValues } from "./settings-format.ts";
 
 /** 목록 한 줄과 제어 판정에 필요한 요약. 브리지로 보내므로 순수 JSON만 담는다. */
@@ -150,7 +150,13 @@ export type SecretProtection = "os-keyring" | "unavailable" | "unknown";
  * 운영 비밀번호 보관 상태. saved는 운영 설정 항목 순서대로 보관함에 비밀번호가 있는지다(값은 싣지 않는다).
  * blocked가 있으면 운영 기동 버튼을 막고 설정 탭에 이유를 보인다.
  */
-export type ProdSecretsView = { protection: SecretProtection; saved: boolean[]; blocked: string | null };
+export type ProdSecretsView = { protection: SecretProtection; saved: boolean[]; blocked: ProdBlock | null };
+
+/**
+ * 운영 기동을 막는 이유. missing-passwords(보관함에 비밀번호가 없는 운영 접속이 있음)만 사람이 비밀번호를 입력해 푸는 상태 안내이고,
+ * vault(보관함을 쓸 수 없거나 확인·읽기 실패)와 migration(예전 설정·보관함 이전 실패)은 패널에서 숨기지 않는다.
+ */
+export type ProdBlock = { cause: "missing-passwords" | "vault" | "migration"; message: string };
 
 /**
  * 예전 전역 설정·보관함 키를 erp-gg로 옮기는 일의 상태. pending은 옮기지 못한 칸(다음에 다시 옮김), conflicts는 예전 칸과
@@ -193,6 +199,39 @@ export type SettingsImport = { token: string; text: string; base: Partial<Record
 export type SettingsReply =
   | { ok: true }
   | { ok: false; code: string; message: string; fields?: Partial<Record<SettingsField, string>> };
+
+export const NOTICE_IDS = [
+  "sameValues",
+  "prodPurpose",
+  "transfer",
+  "dbWarnings",
+  "portWarnings",
+  "prodBlocked",
+  "workspacesError",
+  "workspacesTruncated",
+  "cleanup",
+  "readError",
+  "prodListEmpty",
+  "portOverlap",
+  "restoredImport",
+] as const;
+export type NoticeId = (typeof NOTICE_IDS)[number];
+
+export function textHash(text: string): string {
+  let hash = 0x811c9dc5;
+  for (const char of text) hash = Math.imul(hash ^ char.codePointAt(0)!, 0x01000193) >>> 0;
+  return hash.toString(16).padStart(8, "0");
+}
+
+export function noticeKey(id: NoticeId, project: ErpType | undefined, text: string): string {
+  return `${project === undefined ? id : `${id}:${project}`}:${textHash(text)}`;
+}
+
+const NOTICE_KEY = new RegExp(`^(?:${NOTICE_IDS.join("|")})(?::(?:${ERP_TYPES.join("|")}))?:[0-9a-f]{8}$`);
+
+export const isNoticeKey = (key: unknown): key is string => typeof key === "string" && NOTICE_KEY.test(key);
+export const HIDE_REQUEST_LIMIT = 50;
+export type HideReply = { ok: true } | { ok: false; message: string };
 
 /**
  * 패널의 운영 기동 1단계(runner.armProd)가 받는 답. 확인 토큰은 싣지 않는다.
@@ -410,6 +449,8 @@ declare module "orca" {
     "runner.saveSettings": { input: SettingsSave; output: SettingsReply };
     /** 설정 가져오기. 파일에 있는 프로젝트의 운영 접속 목록을 바꾸고, 기존 규칙대로 그 프로젝트 보관함을 정리한다. */
     "runner.importSettings": { input: SettingsImport; output: SettingsReply };
+    /** 패널이 숨긴 경고·팁 열쇠를 숨김 기록에 더한다. 기록은 worker만 쓴다. */
+    "runner.hideNotices": { input: { keys: string[] }; output: HideReply };
   }
   interface PluginPanelEvents {
     "runner.changed": RunnerSnapshot;

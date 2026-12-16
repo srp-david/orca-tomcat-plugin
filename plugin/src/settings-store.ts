@@ -39,6 +39,7 @@ import {
 import { importBase, parseImport, type ImportedProject } from "./settings-transfer.ts";
 import type {
   LegacyMigrationView,
+  ProdBlock,
   ProdSecretsView,
   SecretProtection,
   SettingsArmed,
@@ -521,19 +522,23 @@ export function createSettingsStore({ orca, now, log, announce, saved }: Setting
     const prodDatabases = parsed.error === null ? composeProd(parsed.entries, passwordOf) : raw;
     const saved = parsed.entries.map((entry) => storedFor(entry) !== null);
     const missing = saved.filter((has) => !has).length;
-    const problem = migrationError;
+    const problem: ProdBlock | null = migrationError === null ? null : { cause: "migration", message: migrationError };
+    const vault = (message: string): ProdBlock => ({ cause: "vault", message });
     const blocked =
       parsed.error !== null || parsed.entries.length === 0
         ? problem
         : (problem ??
           (protection === "unavailable"
-            ? UNAVAILABLE
+            ? vault(UNAVAILABLE)
             : protection === "unknown"
-              ? UNKNOWN
+              ? vault(UNKNOWN)
               : passwords[project] === null
-                ? UNREADABLE
+                ? vault(UNREADABLE)
                 : missing > 0
-                  ? `${project} 운영 접속 ${missing}건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 ${project}을(를) 고르고 입력하세요.`
+                  ? {
+                      cause: "missing-passwords",
+                      message: `${project} 운영 접속 ${missing}건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 ${project}을(를) 고르고 입력하세요.`,
+                    }
                   : null));
     return { prodDatabases, prodSecrets: { protection, saved, blocked } };
   }

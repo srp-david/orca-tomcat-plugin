@@ -26,8 +26,9 @@ import {
   type SettingsReply,
 } from "./protocol.ts";
 import { maskDeep } from "./output-mask.ts";
+import { NOTICE_IDS, isNoticeKey, noticeKey } from "./protocol.ts";
 import { createSettingsStore } from "./settings-store.ts";
-import { LEGACY_PASSWORDS_KEY, passwordsKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
+import { LEGACY_PASSWORDS_KEY, PROJECTS, passwordsKey, UNSUPPORTED_PROJECTS, type Project } from "./projects.ts";
 
 const PASSWORDS_KEY = passwordsKey("erp-gg");
 import { prodTargets, stripProdPasswords } from "./settings-format.ts";
@@ -4449,8 +4450,9 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     const { prodSecrets: { "erp-gg": prodSecrets }, prodAllowlist: { "erp-gg": prodAllowlist } } = await h.snapshot();
     assert.equal(prodAllowlist?.count, 1);
     assert.equal(prodSecrets.protection, "unavailable");
-    assert.match(prodSecrets.blocked ?? "", /암호화 보관함\(OS 키링\)을 쓸 수 없어/);
-    assert.match(prodSecrets.blocked ?? "", /설정에 남은 운영 비밀번호는 쓰지 않으니/);
+    assert.match(prodSecrets.blocked?.message ?? "", /암호화 보관함\(OS 키링\)을 쓸 수 없어/);
+    assert.match(prodSecrets.blocked?.message ?? "", /설정에 남은 운영 비밀번호는 쓰지 않으니/);
+    assert.equal(prodSecrets.blocked?.cause, "migration", "설정에 남은 비밀번호를 보관함으로 옮기지 못한 이유는 비밀번호 입력으로 풀리지 않는다");
     const refused = await armProd(h, dir);
     assert.equal(refused.ok ? null : refused.code, "PROD_SECRET_BLOCKED");
     assert.deepEqual(announcedProd(h), []);
@@ -4468,7 +4470,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     await h.start();
     const { prodSecrets: { "erp-gg": prodSecrets } } = await h.snapshot();
     assert.equal(prodSecrets.protection, "unknown");
-    assert.match(prodSecrets.blocked ?? "", /상태를 확인하지 못해/);
+    assert.match(prodSecrets.blocked?.message ?? "", /상태를 확인하지 못해/);
+    assert.equal(prodSecrets.blocked?.cause, "vault");
     const refused = await armProd(h, dir);
     assert.equal(refused.ok ? null : refused.code, "PROD_SECRET_BLOCKED");
   });
@@ -4479,7 +4482,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     await h.start();
     assert.equal(await settingOf(h, "prodDatabases"), LEGACY);
     const { prodSecrets: { "erp-gg": prodSecrets } } = await h.snapshot();
-    assert.match(prodSecrets.blocked ?? "", /옮기지 못해 운영 DB로 기동하지 않습니다/);
+    assert.match(prodSecrets.blocked?.message ?? "", /옮기지 못해 운영 DB로 기동하지 않습니다/);
+    assert.equal(prodSecrets.blocked?.cause, "migration");
     const refused = await armProd(h, dir);
     assert.equal(refused.ok ? null : refused.code, "PROD_SECRET_BLOCKED");
     const snapshot = JSON.stringify(await h.snapshot());
@@ -4491,7 +4495,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     await h.start();
     const { prodSecrets: { "erp-gg": prodSecrets } } = await h.snapshot();
     assert.deepEqual(prodSecrets.saved, [false]);
-    assert.match(prodSecrets.blocked ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/);
+    assert.match(prodSecrets.blocked?.message ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/);
+    assert.equal(prodSecrets.blocked?.cause, "missing-passwords", "비밀번호 미등록만 사람이 입력해 풀 수 있는 이유다");
     const refused = await armProd(h, dir);
     assert.equal(refused.ok ? null : refused.code, "PROD_SECRET_BLOCKED");
     assert.ok((await h.worker.request("runner.start", startOf(dir))).ok);
@@ -4608,7 +4613,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     assert.deepEqual(stored(h), { HYPERTEXERP: "fake-a" });
     const { prodSecrets: { "erp-gg": prodSecrets } } = await h.snapshot();
     assert.deepEqual(prodSecrets.saved, [true, false]);
-    assert.match(prodSecrets.blocked ?? "", /1건/);
+    assert.match(prodSecrets.blocked?.message ?? "", /1건/);
     assert.deepEqual(await save(h, { values: { prodDatabases: "" } }), { ok: true });
     assert.equal(stored(h), null, "운영 접속을 모두 지우면 보관함 항목도 지운다");
     assert.deepEqual((await h.snapshot()).prodSecrets["erp-gg"], { protection: "os-keyring", saved: [], blocked: null });
@@ -4683,7 +4688,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     const broken = await save(h, { values: { prodDatabases: moved }, passwords: { HYPERTEXERP: "fake-new-pass" } });
     assert.equal(broken.ok ? null : broken.code, "SETTINGS_WRITE_FAILED");
     const { prodSecrets: { "erp-gg": prodSecrets } } = await h.snapshot();
-    assert.match(prodSecrets.blocked ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/, "새 비밀번호는 새 접속 대상에 묶여 옛 접속에는 없다");
+    assert.match(prodSecrets.blocked?.message ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/, "새 비밀번호는 새 접속 대상에 묶여 옛 접속에는 없다");
     assert.equal(await settingOf(h, "prodDatabases"), STRIPPED);
     const refused = await armProd(h, dir);
     assert.equal(refused.ok ? null : refused.code, "PROD_SECRET_BLOCKED");
@@ -4807,7 +4812,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     await h.orca.settings.set("erp-gg.prodDatabases", "HYPERTEXERP=prod-db8.fake.example:1521:PROD8|fake-prod-user");
     const { prodSecrets: { "erp-gg": prodSecrets } } = await settle(h);
     assert.deepEqual(prodSecrets.saved, [false]);
-    assert.match(prodSecrets.blocked ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/);
+    assert.match(prodSecrets.blocked?.message ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/);
+    assert.equal(prodSecrets.blocked?.cause, "missing-passwords", "비밀번호 미등록만 사람이 입력해 풀 수 있는 이유다");
     assert.equal(stored(h), null, "대상이 바뀐 이름의 예전 비밀번호는 지운다");
     const refused = await armProd(h, dir);
     assert.equal(refused.ok ? null : refused.code, "PROD_SECRET_BLOCKED");
@@ -4851,7 +4857,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
     const { prodSecrets: { "erp-gg": prodSecrets } } = await settle(h);
     assert.equal(await settingOf(h, "prodDatabases"), moved);
     assert.deepEqual(prodSecrets.saved, [false]);
-    assert.match(prodSecrets.blocked ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/);
+    assert.match(prodSecrets.blocked?.message ?? "", /운영 접속 1건의 비밀번호가 보관함에 없어/);
+    assert.equal(prodSecrets.blocked?.cause, "missing-passwords", "비밀번호 미등록만 사람이 입력해 풀 수 있는 이유다");
   });
 
   test("로드 때 보관함 정리가 실패해도 같은 이름을 다른 대상으로 다시 넣으면 예전 비밀번호를 쓰지 않는다", async () => {
@@ -5116,7 +5123,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], legacy, "복사를 확인하지 못했으면 예전 키를 지우지 않는다");
       assert.equal(vaultOf(h, "erp-gg"), null);
       const blocked = await settle(h);
-      assert.match(blocked.prodSecrets["erp-gg"].blocked ?? "", /옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다.*다시 입력하지 않아도 됩니다/);
+      assert.match(blocked.prodSecrets["erp-gg"].blocked?.message ?? "", /옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다.*다시 입력하지 않아도 됩니다/);
+      assert.equal(blocked.prodSecrets["erp-gg"].blocked?.cause, "migration", "보관함 이전 실패는 비밀번호를 다시 입력해도 풀리지 않는다");
       assert.equal(blocked.prodSecrets["erp-ggfac"].blocked, null, "다른 프로젝트의 운영 기동은 막지 않는다");
       assert.match(blocked.legacy.error ?? "", /옮기지 못해/);
       const refused = await prodStart(h, dir);
@@ -5306,7 +5314,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       await h.start();
       assert.deepEqual(stored(h), { HYPERTEXERP: "fake-newer-pass" }, "확인이 어긋나도 새 키를 되돌리지 않는다");
       assert.notEqual(h.secrets[LEGACY_PASSWORDS_KEY], undefined, "확인하지 못했으면 예전 키를 둔다");
-      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked ?? "", /옮기지 못해/);
+      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked?.message ?? "", /옮기지 못해/);
 
       await h.orca.settings.set("pollIntervalSeconds", 15);
       const recovered = await settle(h);
@@ -5326,7 +5334,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       await h.start();
       assert.equal(h.secrets[LEGACY_PASSWORDS_KEY], undefined);
       assert.deepEqual(stored(h) ?? {}, {}, "지운 비밀번호를 되살리지 않는다");
-      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked ?? "", /비밀번호가 보관함에 없어/);
+      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked?.message ?? "", /비밀번호가 보관함에 없어/);
     });
 
     test("끝나지 않은 이전의 복사본이 예전 키에 없으면 다시 읽을 때 지우고, 사람이 저장한 값은 둔다", async () => {
@@ -5355,7 +5363,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       await h.start();
       assert.deepEqual(stored(h) ?? {}, {}, "지운 비밀번호를 되살리지 않는다");
       assert.equal(h.storage.legacyVaultMigrated, "done");
-      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked ?? "", /비밀번호가 보관함에 없어/);
+      assert.match((await settle(h)).prodSecrets["erp-gg"].blocked?.message ?? "", /비밀번호가 보관함에 없어/);
     });
 
     test("이전 기록 없이 예전 키가 사라지고 복사본만 남았으면 다시 읽을 때 복사본을 지우고, 사람이 저장한 값은 둔다", async () => {
@@ -5416,7 +5424,8 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       const snapshot = await settle(h);
       assert.deepEqual(snapshot.legacy.conflicts.toSorted(), ["prodDatabases", "tomcatHome"]);
       assert.equal(await h.orca.settings.get("tomcatHome"), "C:\\old\\tomcat", "충돌한 예전 칸은 지우지 않는다");
-      assert.match(snapshot.prodSecrets["erp-gg"].blocked ?? "", /예전 운영 DB 접속 칸\(prodDatabases\)에 erp-gg 운영 접속과 다른 값이 남아/);
+      assert.match(snapshot.prodSecrets["erp-gg"].blocked?.message ?? "", /예전 운영 DB 접속 칸\(prodDatabases\)에 erp-gg 운영 접속과 다른 값이 남아/);
+      assert.equal(snapshot.prodSecrets["erp-gg"].blocked?.cause, "migration");
       assert.equal(JSON.stringify(snapshot).includes("other.fake.example"), false, "예전 칸의 값은 패널에 싣지 않는다");
       await h.worker.request("runner.start", startOf(dir));
       assert.equal(envOf(h.commandRuns.at(-1)!).OTR_TOMCAT_HOME, "C:\\new\\tomcat", "erp-gg 칸 값을 쓴다");
@@ -5492,7 +5501,7 @@ describe("설정 탭 저장과 운영 비밀번호 보관함", () => {
       assert.equal(JSON.parse(facVault(h)!).CONTROL.password, "fake-f-pass", "다른 프로젝트 보관함도 그대로다");
       const { prodSecrets } = await settle(h);
       assert.deepEqual(prodSecrets["erp-gg"].saved, [true, false, false], "비밀번호가 없는 운영 접속은 없음으로 보인다");
-      assert.match(prodSecrets["erp-gg"].blocked ?? "", /운영 접속 2건의 비밀번호가 보관함에 없어/);
+      assert.match(prodSecrets["erp-gg"].blocked?.message ?? "", /운영 접속 2건의 비밀번호가 보관함에 없어/);
     });
 
     test("가져온 뒤 운영 지문 파일은 가져온 접속을 넣은 모든 프로젝트의 합집합이다", async () => {
@@ -5756,7 +5765,7 @@ describe("예전 개발 DB 허용 목록 비우기와 다른 이전 실패가 �
     const snapshot = await settle(h);
     assert.equal(await h.orca.settings.get("erp-gg.devDatabases"), "", "개발 목록 값은 비운다");
     assert.match(snapshot.legacy.error ?? "", /옮기지 못해/, "예전 보관함 이전 실패를 알린다");
-    assert.match(snapshot.prodSecrets["erp-gg"].blocked ?? "", /옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다/);
+    assert.match(snapshot.prodSecrets["erp-gg"].blocked?.message ?? "", /옮기지 못해 erp-gg 운영 DB로 기동하지 않습니다/);
     assert.equal(h.secrets[LEGACY_PASSWORDS_KEY] !== undefined, true, "예전 키는 그대로 둔다");
   });
 });
@@ -6208,5 +6217,108 @@ describe("프로젝트별 HTTP 포트 대역 설정(OTR_HTTP_PORT_RANGE)", () =>
     const reply = await h.worker.request("runner.importSettings", { token: token.token, text, base: { "erp-gg": "" } }, { panel: { id: "panel-1" } });
     assert.deepEqual(reply, { ok: true });
     assert.equal(await h.orca.settings.get("erp-gg.httpPortRange"), "8082-8090", "가져오기 뒤에도 httpPortRange는 보존된다");
+  });
+});
+
+describe("패널 경고·팁 숨김 기록(runner.hideNotices)", () => {
+  test("NOTICE_IDS마다 프로젝트가 있을 때와 없을 때 만든 열쇠를 검사가 받고, 글이나 호스트를 붙인 열쇠는 거절한다", () => {
+    for (const id of NOTICE_IDS) {
+      assert.ok(isNoticeKey(noticeKey(id, undefined, "fake 안내 글")), id);
+      for (const project of PROJECTS) assert.ok(isNoticeKey(noticeKey(id, project, "fake 안내 글")), `${id}:${project}`);
+    }
+    const jndi = "보조 JNDI CONTROL의 Resource가 작업트리 context.xml에 없습니다. 그 연결을 쓰는 화면은 오류가 날 수 있습니다.";
+    assert.equal(noticeKey("dbWarnings", "erp-gg", jndi), "dbWarnings:erp-gg:e28a3697", "열쇠 값은 지금까지와 같다");
+    assert.equal(noticeKey("workspacesTruncated", undefined, "작업공간 목록이 잘려 일부 작업트리가 빠졌을 수 있습니다."), "workspacesTruncated:d1b60bc9");
+    for (const bad of [
+      "dbWarnings:erp-gg:prod-db.fake.example",
+      "dbWarnings:prod-db.fake.example:e28a3697",
+      `dbWarnings:erp-gg:e28a3697:${jndi}`,
+      `dbWarnings:erp-gg:${jndi}`,
+      "dbWarnings:erp-gg:e28a3697 ",
+      "host:erp-gg:e28a3697",
+      "dbWarnings:erp-x:e28a3697",
+      "dbWarnings:erp-gg:E28A3697",
+      7,
+      null,
+    ]) {
+      assert.equal(isNoticeKey(bad), false, String(bad));
+    }
+  });
+
+  const key = (name: string, n: number, project = "erp-gg") => `${name}:${project}:${n.toString(16).padStart(8, "0")}`;
+  const tips = (h: Harness) => (h.storage as Record<string, unknown>).settingsTips as Record<string, unknown> | undefined;
+  const hide = (h: Harness, keys: unknown) => h.worker.request("runner.hideNotices", { keys } as never);
+
+  test("동시에 온 두 요청의 열쇠를 모두 남긴다", async () => {
+    const h = harness();
+    await h.start();
+    const replies = await Promise.all([hide(h, [key("dbWarnings", 1)]), hide(h, [key("dbWarnings", 2)])]);
+    assert.deepEqual(replies, [{ ok: true }, { ok: true }]);
+    assert.deepEqual(Object.keys(tips(h) ?? {}).sort(), [key("dbWarnings", 1), key("dbWarnings", 2)]);
+    assert.ok(Object.values(tips(h) ?? {}).every((value) => typeof value === "number"), "열쇠와 숨긴 시각만 둔다");
+  });
+
+  test("예전 판의 팁 기억은 모양 그대로 두고 새 열쇠만 더한다", async () => {
+    const h = harness();
+    const legacy: Record<string, { firstSeen: number; dismissed?: true }> = {
+      "sameValues:78f89636": { firstSeen: 1_000, dismissed: true },
+      "transfer:da013406": { firstSeen: 2_000 },
+    };
+    (h.storage as Record<string, unknown>).settingsTips = legacy;
+    await h.start();
+    assert.deepEqual(await hide(h, ["prodPurpose:28606a9f"]), { ok: true });
+    const after = tips(h)!;
+    assert.deepEqual(after["sameValues:78f89636"], legacy["sameValues:78f89636"]);
+    assert.deepEqual(after["transfer:da013406"], legacy["transfer:da013406"]);
+    assert.equal(typeof after["prodPurpose:28606a9f"], "number");
+  });
+
+  test("기록은 200개까지만 두고, 넘으면 예전 판 기억까지 숨긴 시각 순으로 오래된 것부터 버린다", async () => {
+    const h = harness();
+    const old: Record<string, unknown> = Object.fromEntries(Array.from({ length: 199 }, (_, n) => [key("dbWarnings", n), 10_000 + n]));
+    old["sameValues:78f89636"] = { firstSeen: 5_000, dismissed: true };
+    old["transfer:da013406"] = { firstSeen: 20_000 };
+    (h.storage as Record<string, unknown>).settingsTips = old;
+    await h.start();
+    await hide(h, [key("portWarnings", 1)]);
+    const after = tips(h)!;
+    assert.equal(Object.keys(after).length, 200);
+    assert.equal(Object.hasOwn(after, "sameValues:78f89636"), false, "가장 오래 숨긴 예전 기억부터 버린다");
+    assert.equal(Object.hasOwn(after, key("dbWarnings", 0)), false);
+    assert.deepEqual(after["transfer:da013406"], { firstSeen: 20_000 });
+    assert.equal(typeof after[key("portWarnings", 1)], "number");
+  });
+
+  test("안내 이름[:프로젝트]:해시 모양이 아닌 열쇠나 한도를 넘는 묶음은 거절하고 아무것도 쓰지 않는다", async () => {
+    const h = harness();
+    await h.start();
+    const LIMIT = 50;
+    for (const bad of [
+      "dbWarnings",
+      [],
+      ["dbWarnings:erp-gg:prod-db.fake.example"],
+      ["dbWarnings:erp-gg:ABCDEF12"],
+      ["host:erp-gg:abcdef12"],
+      ["dbWarnings:erp-x:abcdef12"],
+      ["dbWarnings:erp-gg:abcdef12:fake-u"],
+      [key("dbWarnings", 1), 7],
+      Array.from({ length: LIMIT + 1 }, (_, n) => key("dbWarnings", n)),
+    ]) {
+      const reply = await hide(h, bad);
+      assert.equal((reply as { ok: boolean }).ok, false, JSON.stringify(bad).slice(0, 80));
+    }
+    assert.equal(tips(h), undefined);
+    assert.deepEqual(h.storageSets, []);
+    assert.deepEqual(await hide(h, Array.from({ length: LIMIT }, (_, n) => key("dbWarnings", n))), { ok: true }, "한도만큼은 받는다");
+  });
+
+  test("저장에 실패한 요청은 실패로 답하고, 뒤 요청은 막지 않는다", async () => {
+    const h = harness();
+    await h.start();
+    h.failingSets = 1;
+    const [failed, next] = await Promise.all([hide(h, [key("dbWarnings", 1)]), hide(h, [key("dbWarnings", 2)])]);
+    assert.equal((failed as { ok: boolean }).ok, false);
+    assert.deepEqual(next, { ok: true });
+    assert.deepEqual(Object.keys(tips(h) ?? {}), [key("dbWarnings", 2)]);
   });
 });

@@ -6,6 +6,7 @@ import {
   type EnvironmentView,
   type InstanceDetail,
   type ProdAllowlistView,
+  type ProdBlock,
   type ProdSecretsView,
   type RunnerSnapshot,
   type SelectedWorkspace,
@@ -304,7 +305,10 @@ export function dcodeInstance(patch: Partial<InstanceDetail> = {}): InstanceDeta
   });
 }
 
-const GGFAC_PROD_BLOCKED = "erp-ggfac 운영 접속 1건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 erp-ggfac을(를) 고르고 입력하세요.";
+const GGFAC_PROD_BLOCKED: ProdBlock = {
+  cause: "missing-passwords",
+  message: "erp-ggfac 운영 접속 1건의 비밀번호가 보관함에 없어 운영 DB로 기동할 수 없습니다. 설정 탭에서 erp-ggfac을(를) 고르고 입력하세요.",
+};
 
 export function multiProject(dbPreflight: DbPreflight = DEV_READY): RunnerSnapshot {
   const ggRunning = instance();
@@ -442,7 +446,7 @@ export const scenarios = {
       "erp-gg": {
         protection: "unavailable",
         saved: [false],
-        blocked: "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다.",
+        blocked: { cause: "vault", message: "이 PC에서는 Orca 암호화 보관함(OS 키링)을 쓸 수 없어 운영 비밀번호를 저장하지 않습니다. 운영 DB로 기동할 수 없습니다." },
       },
     }),
   }),
