@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "tomcat-runner",
   "name": "Tomcat Runner",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Start, stop and inspect the isolated per-worktree Tomcat instances that the orca-tomcat-runner CLI manages.",
   "engines": { "orca": ">=1.4.259" },
   "execution": "trusted-worker",
